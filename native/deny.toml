@@ -1,0 +1,35 @@
+# cargo-deny configuration for the native crate.
+#
+# The exemption situation: the Windows-only BSL-1.0 leaves under arboard
+# (clipboard-win, error-code) are in the lock but never reach the Linux
+# release target.
+#
+# Run in CI:
+#   cargo deny --manifest-path native/Cargo.toml check licenses
+#
+# The local check `npm run audit:licenses` (scripts/license-audit.mjs)
+# is target-scoped: it only sees crates compiled into the macOS/Linux
+# release artifacts and is therefore stricter (it does not need the
+# BSL-1.0 exemption below).
+#
+# `cargo deny` checks the full Cargo.lock (all targets), so the two
+# Windows-only BSL-1.0 leaves under arboard (clipboard-win, error-code)
+# are allowed here. They are never compiled into a macOS/Linux
+# artifact. If any other BSL/SSPL/proprietary crate enters the tree,
+# reject it.
+[licenses]
+allow = [
+  # permissive
+  "MIT", "MIT-0", "ISC", "BSD-2-Clause", "BSD-3-Clause", "BSD-4-Clause",
+  "0BSD", "Apache-1.1", "Apache-2.0", "Zlib", "Unlicense", "CC0-1.0",
+  "Unicode-3.0", "BlueOak-1.0.0", "CDLA-Permissive-2.0",
+  # permissive extension (cargo-deny needs the WITH form explicitly)
+  "Apache-2.0 WITH LLVM-exception",
+  # weak copyleft (file-level / dynamic linking; the product is MIT)
+  "MPL-2.0",
+  "LGPL-2.1", "LGPL-2.1-only", "LGPL-2.1-or-later",
+  "LGPL-3.0", "LGPL-3.0-only", "LGPL-3.0-or-later",
+  # documented exception: Windows-only leaves (clipboard-win, error-code)
+  "BSL-1.0",
+]
+confidence-threshold = 0.69

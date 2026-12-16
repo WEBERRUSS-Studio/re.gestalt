@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-test:
+    name: Gates (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The native cargo gates (fmt/clippy/test) are NOT CI legs: the crate
+      # needs GTK4/libadwaita headers the runner image lacks. The local suite
+      # is the merge gate; these steps are the header-free cross-checks that
+      # run on every push and PR.
+
+      # --- Debt gate (prettier; the native fmt/clippy gates run in every
+      #     task session) ---
+      - name: Format check (prettier)
+        run: npm run format:check
+
+      # --- Language audits (a passing audit prints nothing, so each step
+      #     fails on any hit). po/ is the gettext exception and is out of
+      #     scan scope by construction. ---
+      - name: Language audit (umlaut scan)
+        run: |
+          out=$(LC_ALL=C.UTF-8 grep -rn --include='*.rs' --include='*.toml' \
+            --include='*.json' --include='*.mjs' --include='*.sh' \
+            '[äöüÄÖÜß]' native/src native/build.rs native/Cargo.toml \
+            native/deny.toml scripts package.json | grep -v 'Binary file' || true)
+          if [ -n "$out" ]; then echo "$out"; exit 1; fi
+
+      - name: Language audit (German-word scan)
+        run: |
+          out=$(LC_ALL=C.UTF-8 grep -rn --include='*.rs' --include='*.toml' \
+            --include='*.json' --include='*.mjs' --include='*.sh' -E \
+            '\b(und|oder|nicht|für|mit|auf|bei|eine|einen|einem|keine|kein|wird|sind|ist|als|nach|durch|ohne|wenn|dass|auch|noch|während|können|muss|soll|darf|speichert|schreibt|sendet|erfasst|zeigt|schließt|öffnet|lädt|setzt|holt|prüft|startet|stoppt|versucht|fehlgeschlagen|erfolgreich|Einstellungen|Aktion|Antwort|Fehler|Fenster|Taste|Tasten|Zeile|Auswahl|Markierung|Verzeichnis|Zustand|Verlauf|Berechtigung|Berechtigungen|Zwischenablage|Löschen)\b' \
+            native/src native/build.rs native/Cargo.toml native/deny.toml \
+            scripts package.json || true)
+          if [ -n "$out" ]; then echo "$out"; exit 1; fi
+
+      # --- License gate (open-source dependencies only) ---
+      - name: License audit (npm dev tree + native Rust release target)
+        run: npm run audit:licenses
+
+      - name: License audit (full Cargo.lock, all targets)
+        run: |
+          cargo install cargo-deny --locked
+          cargo deny --manifest-path native/Cargo.toml check licenses
+
+      # --- Security (advisory only; the license gate is the hard one) ---
+      - name: Security scan (advisory)
+        run: |
+          cargo install cargo-audit --locked
+          (cd native && cargo audit) || true
+          npm audit || true
+
+  package-release:
+    name: Package release (native)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # The native build needs the GTK4/libadwaita headers (system packages
+      # on the runner); the loop picks up a custom pkg-config directory when set.
+      - name: Build the release binary
+        run: |
+          for d in /usr/lib64/pkgconfig "$HOME/local/lib64/pkgconfig"; do
+            [ -d "$d" ] && export PKG_CONFIG_PATH="$d${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          done
+          cd native && cargo build --release
+
+      - name: Package the tarball
+        run: scripts/package-native.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: re-gestalt-release
+          path: build/re-gestalt-*-x86_64.tar.gz
+
+  secret-scan:
+    name: Secret scan (tree + history + messages)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The scan's history scope walks the revisions the push carries; a
+          # shallow checkout would blind it (the script says so instead of
+          # scanning nothing silently).
+          fetch-depth: 0
+
+      - name: Scan
+        # Self-test first, then tree + history + messages; masked output —
+        # a violation reports location, shape and value length, never the
+        # value. Exit 1 refuses the push.
+        run: bash scripts/secret-scan.sh

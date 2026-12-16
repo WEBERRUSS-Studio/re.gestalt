@@ -1,0 +1,355 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: re-gestalt\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"PO-Revision-Date: 2026-12-16 05:00+0100\n"
+"Last-Translator: re-gestalt maintainers\n"
+"Language-Team: re-gestalt <mail@gestalt-ops.com>\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+
+msgid "No text selection detected."
+msgstr "No se detectó ninguna selección de texto."
+
+msgid "The copy was empty — select the text, press Ctrl+C, then trigger again."
+msgstr "La copia estaba vacía — selecciona el texto, pulsa Ctrl+C y vuelve a activar."
+
+msgid "Copy the text yourself first."
+msgstr "Copia el texto tú mismo primero."
+
+msgid "Select the text, press Ctrl+C in that app, then trigger again."
+msgstr "Selecciona el texto, pulsa Ctrl+C en esa aplicación y vuelve a activar."
+
+msgid "Error"
+msgstr "Error"
+
+msgid "From your clipboard ({count} characters)"
+msgstr "Desde tu portapapeles ({count} caracteres)"
+
+msgid "Processing…"
+msgstr "Procesando…"
+
+msgid "Copied to clipboard"
+msgstr "Copiado al portapapeles"
+
+msgid "Copied to clipboard · {stats}"
+msgstr "Copiado al portapapeles · {stats}"
+
+msgid "The AI request failed — your text selection is unchanged. Check your API settings (provider, model, URL, key) and try again."
+msgstr "La solicitud a la IA falló — tu selección de texto no cambió. Revisa tu configuración de API (proveedor, modelo, URL, clave) e inténtalo de nuevo."
+
+msgid "≈ {rate} tok/s"
+msgstr "≈ {rate} tok/s"
+
+msgid "Sending…"
+msgstr "Enviando…"
+
+msgid "Send"
+msgstr "Enviar"
+
+msgid "Model"
+msgstr "Modelo"
+
+msgid "Models could not be loaded: {error}"
+msgstr "No se pudieron cargar los modelos: {error}"
+
+msgid "Dismiss"
+msgstr "Descartar"
+
+msgid "Save Prompt"
+msgstr "Guardar prompt"
+
+msgid "Prompt Name"
+msgstr "Nombre del prompt"
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgid "Save"
+msgstr "Guardar"
+
+msgid "Saved Prompts"
+msgstr "Prompts guardados"
+
+msgid "Close"
+msgstr "Cerrar"
+
+msgid "No saved prompts yet. Use the first toolbar icon to save the current prompt."
+msgstr "Aún no hay prompts guardados. Usa el primer icono de la barra de herramientas para guardar el prompt actual."
+
+msgid "Use"
+msgstr "Usar"
+
+msgid "Delete"
+msgstr "Eliminar"
+
+msgid "Saved prompts"
+msgstr "Prompts guardados"
+
+msgid "Save prompt"
+msgstr "Guardar prompt"
+
+msgid "What would you like to do..."
+msgstr "¿Qué te gustaría hacer..."
+
+msgid "Response:"
+msgstr "Respuesta:"
+
+msgid "Clear"
+msgstr "Limpiar"
+
+msgid "Copy Response"
+msgstr "Copiar respuesta"
+
+msgid "Live output speed while the response streams (≈4 chars per token)"
+msgstr "Velocidad de salida en vivo mientras se transmite la respuesta (≈4 caracteres por token)"
+
+msgid "Welcome to re.gestalt"
+msgstr "Bienvenido a re.gestalt"
+
+msgid "Three steps — first, create your shortcut:"
+msgstr "Tres pasos — primero, crea tu atajo de teclado:"
+
+msgid "Create a GNOME custom shortcut (Settings → Keyboard → Custom Shortcuts) with its Command set to:"
+msgstr "Crea un atajo personalizado de GNOME (Configuración → Teclado → Atajos personalizados) con su orden establecida en:"
+
+msgid "the re-gestalt binary"
+msgstr "el binario de re-gestalt"
+
+msgid "Select text in any application and copy it (Ctrl+C)."
+msgstr "Selecciona texto en cualquier aplicación y cópialo (Ctrl+C)."
+
+msgid "Press your shortcut to open the prompt, type your request, press Enter — the answer goes to your clipboard; paste it where you need it."
+msgstr "Pulsa tu atajo para abrir el prompt, escribe tu solicitud, pulsa Enter — la respuesta va al portapapeles; pégala donde la necesites."
+
+msgid "The tray icon needs the \"AppIndicator Support\" GNOME extension — the shortcut works even without it."
+msgstr "El icono de la bandeja necesita la extensión de GNOME \"AppIndicator Support\": el atajo funciona incluso sin ella."
+
+msgid "Get started"
+msgstr "Comenzar"
+
+msgid "This window appears only on the first run."
+msgstr "Esta ventana aparece solo la primera vez."
+
+msgid "Open re.gestalt"
+msgstr "Abrir re.gestalt"
+
+msgid "Editor"
+msgstr "Editor"
+
+msgid "Quit"
+msgstr "Salir"
+
+msgid "Untitled"
+msgstr "Sin título"
+
+msgid "{name} •"
+msgstr "{name} •"
+
+msgid "Untitled •"
+msgstr "Sin título •"
+
+msgid "{name} • — re.gestalt Editor"
+msgstr "{name} • — re.gestalt Editor"
+
+msgid "{name} — re.gestalt Editor"
+msgstr "{name} — re.gestalt Editor"
+
+msgid "Untitled • — re.gestalt Editor"
+msgstr "Sin título • — re.gestalt Editor"
+
+msgid "Untitled — re.gestalt Editor"
+msgstr "Sin título — re.gestalt Editor"
+
+msgid "Discard"
+msgstr "Descartar"
+
+msgid "Discard unsaved changes?"
+msgstr "¿Descartar los cambios sin guardar?"
+
+msgid "OK"
+msgstr "OK"
+
+msgid "Saved"
+msgstr "Guardado"
+
+msgid "Could not save"
+msgstr "No se pudo guardar"
+
+msgid "Open a Markdown file or start typing…"
+msgstr "Abre un archivo Markdown o empieza a escribir…"
+
+msgid "Close document"
+msgstr "Cerrar documento"
+
+msgid "Instruct the AI…"
+msgstr "Instruye a la IA…"
+
+msgid "Instruction (Ctrl+I opens, Enter proposes)"
+msgstr "Instrucción (Ctrl+I abre, Enter propone)"
+
+msgid "Proposed change"
+msgstr "Cambio propuesto"
+
+msgid "Accept"
+msgstr "Aceptar"
+
+msgid "Accept (Alt+Y)"
+msgstr "Aceptar (Alt+Y)"
+
+msgid "Reject"
+msgstr "Rechazar"
+
+msgid "Reject (Esc)"
+msgstr "Rechazar (Esc)"
+
+msgid "Describe the changes for the whole document…"
+msgstr "Describe los cambios para todo el documento…"
+
+msgid "Edit plan"
+msgstr "Plan de cambios"
+
+msgid "Apply all unique (Alt+A)"
+msgstr "Aplicar los únicos (Alt+A)"
+
+msgid "Unique"
+msgstr "Único"
+
+msgid "Ambiguous"
+msgstr "Ambiguo"
+
+msgid "Not found"
+msgstr "No encontrado"
+
+msgid "Undo (Ctrl+Z)"
+msgstr "Deshacer (Ctrl+Z)"
+
+msgid "Redo (Ctrl+Shift+Z)"
+msgstr "Rehacer (Ctrl+Shift+Z)"
+
+msgid "Plan"
+msgstr "Plan"
+
+msgid "Describe changes for the whole document (Ctrl+Shift+I)"
+msgstr "Describe los cambios para todo el documento (Ctrl+Shift+I)"
+
+msgid "Propose"
+msgstr "Proponer"
+
+msgid "Create plan"
+msgstr "Crear plan"
+
+msgid "Apply all unique"
+msgstr "Aplicar los únicos"
+
+msgid "Open file…"
+msgstr "Abrir archivo…"
+
+msgid "Save (Ctrl+S)"
+msgstr "Guardar (Ctrl+S)"
+
+msgid "Save as…"
+msgstr "Guardar como…"
+
+msgid "Close editor"
+msgstr "Cerrar editor"
+
+msgid "Rendered"
+msgstr "Renderizado"
+
+msgid "Switch to the rendered view"
+msgstr "Cambiar a la vista renderizada"
+
+msgid "Source"
+msgstr "Fuente"
+
+msgid "Switch back to the source editor"
+msgstr "Volver al editor de fuente"
+
+msgid "The AI returned no usable edit proposal — try a clearer instruction."
+msgstr "La IA no devolvió una propuesta de cambio utilizable — prueba con una instrucción más clara."
+
+msgid "Asking the AI…"
+msgstr "Consultando a la IA…"
+
+msgid "Could not open"
+msgstr "No se pudo abrir"
+
+msgid "Settings"
+msgstr "Ajustes"
+
+msgid "System default"
+msgstr "Valor del sistema"
+
+msgid "General"
+msgstr "General"
+
+msgid "General Settings"
+msgstr "Ajustes generales"
+
+msgid "Language"
+msgstr "Idioma"
+
+msgid "GNOME Custom Shortcut"
+msgstr "Atajo personalizado de GNOME"
+
+msgid "Copy the command"
+msgstr "Copiar la orden"
+
+msgid "Start re.gestalt at login"
+msgstr "Iniciar re.gestalt al iniciar sesión"
+
+msgid "API"
+msgstr "API"
+
+msgid "AI Provider"
+msgstr "Proveedor de IA"
+
+msgid "API Endpoint"
+msgstr "Endpoint de API"
+
+msgid "API Key"
+msgstr "Clave de API"
+
+msgid "Load from API server"
+msgstr "Cargar desde el servidor API"
+
+msgid "Loaded models"
+msgstr "Modelos cargados"
+
+msgid "Temperature"
+msgstr "Temperatura"
+
+msgid "Max Tokens"
+msgstr "Tokens máx."
+
+msgid "Manage prompts from the assistant window."
+msgstr "Gestiona los prompts desde la ventana del asistente."
+
+msgid "About"
+msgstr "Acerca de"
+
+msgid "Version {version}"
+msgstr "Versión {version}"
+
+msgid "Commit {commit}"
+msgstr "Commit {commit}"
+
+msgid ""
+"AI text assistant for GNOME: copy text, press your shortcut, paste the "
+"answer."
+msgstr "Asistente de texto con IA para GNOME: copia el texto, pulsa tu atajo y pega la respuesta."
+
+msgid "Debug Logs"
+msgstr "Registros de depuración"
+
+msgid "Refresh"
+msgstr "Actualizar"
+
+
+msgid "No logs available."
+msgstr "No hay registros disponibles."
+
+msgid "Enable debug logging"
+msgstr "Activar registro de depuración"

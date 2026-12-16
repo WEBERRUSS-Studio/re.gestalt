@@ -1,0 +1,26 @@
+# The bare pattern matches the directory AND any file/symlink of that name.
+# The old directory-only pattern (`node_modules/`) missed a symlink: one got
+# committed from a worktree and a later pull replaced the real
+# directory with it — a self-referential link that broke npm.
+node_modules
+native/target/
+.idea/
+.vscode/
+*.suo
+*.user
+.DS_Store
+Thumbs.db
+
+# build logs
+build-*.log
+
+# Agent-generated goal state (machine/session-local)
+.pi/
+
+# scratch state: probe scripts, log tails, one-off patchers (task R / audit U3)
+.tmp-debug/
+build/
+
+# Python tooling caches (probe scripts)
+.ruff_cache/
+

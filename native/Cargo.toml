@@ -1,0 +1,63 @@
+[package]
+name = "re-gestalt"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.93"
+description = "re.gestalt — the AI text assistant, native GTK4 + libadwaita build"
+license = "MIT"
+
+[dependencies]
+relm4 = { version = "0.11", features = ["libadwaita"] }
+gtk4 = "0.11"
+# v1_4 exposes AdwToolbarView — the libadwaita window-chrome pattern
+# (AdwApplicationWindow aborts on a replaced gtk titlebar, measured
+# 2026-12-15; the runtime is 1.10.0, v1_4 is the minimum for the chrome).
+# v1_5 exposes AdwAlertDialog — the refusal dialog (AdwMessageDialog
+# is deprecated since libadwaita 1.6; the runtime 1.10.0 carries the 1.5
+# symbols).
+# AdwPreferencesDialog (the settings dialog — PreferencesWindow is
+# deprecated since 1.6) needs NO new feature flag: the 0.9 bindings expose
+# it unconditionally (measured 2026-12-16 — v1_6 would only raise
+# availability, it is not required to compile or run it).
+libadwaita = { version = "0.9", features = ["v1_4", "v1_5"] }
+ksni = "0.3"
+# relm4 already depends on tokio (its component runtime); the tray's retry
+# scheduler reuses it — no new weight in the tree.
+tokio = { version = "1", features = ["time"] }
+# The interim JSON store for first-run/onboarding until settings migrate
+# to GSettings. serde 1.0 is already in the tree (via relm4/zbus);
+# serde_json (MIT) adds itself + iters/memchr — no new weight class.
+serde_json = "1"
+# The ai.rs port: tokio + reqwest + futures-util — the SSE AI client.
+# serde's derive feature is pinned explicitly so the port's
+# #[derive(Serialize/Deserialize)] never depends on feature unification
+# (serde itself is already in the tree — no new weight).
+serde = { version = "1", features = ["derive"] }
+# reqwest mirrors the original build's HTTP stack (same version + features;
+# default TLS = native-tls, present on this machine — the original build
+# compiles openssl-sys here). MIT OR Apache-2.0.
+reqwest = { version = "0.13", features = ["json", "stream", "gzip"] }
+# futures-util: the SSE stream iterator — already in the tree via relm4,
+# pinned so the port never depends on relm4's feature choices.
+futures-util = "0.3"
+# regex: strip_thinking_tags keeps the proven implementation (6 tests);
+# it is kept because the ported logic uses it.
+regex = "1"
+# similar: the diff hunks (diff_selection) — used by the ai.rs port and the
+# editor diff rendering. Apache-2.0.
+similar = "3.3"
+# The clipboard — the original build's crate + feature set (continuity:
+# wayland-data-control is the Wayland capture path). MIT OR Apache-2.0,
+# measured from the crates.io API 2026-12-15.
+arboard = { version = "3", features = ["wayland-data-control"] }
+# The prompts library keeps the original build's id generation (v4 UUIDs
+# for SavedPrompt ids — the ported logic uses it). Apache-2.0 OR MIT,
+# measured from the crates.io API 2026-12-15.
+uuid = { version = "1", features = ["v4"] }
+# The Rendered view's parser. The original build rendered with marked (a JS
+# dependency of the webview — retired with it); the native renderer parses
+# with pulldown-cmark. MIT, measured from the crates.io API 2026-12-16;
+# default-features off drops the crate's `getopts` CLI helper (unused here),
+# and the GFM tables/strikethrough/tasklist options are enabled per-parse
+# (they are parser Options, not crate features — measured 0.13.6).
+pulldown-cmark = { version = "0.13", default-features = false }

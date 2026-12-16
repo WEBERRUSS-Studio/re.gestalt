@@ -1,0 +1,5 @@
+# Agent-generated goal state (machine/session-local)
+.pi/
+
+# build output
+native/target/

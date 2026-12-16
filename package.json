@@ -1,0 +1,14 @@
+{
+  "name": "re.gestalt",
+  "version": "1.0.0",
+  "description": "AI-powered text assistant for GNOME Linux (native: GTK4 + libadwaita + relm4)",
+  "private": true,
+  "scripts": {
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "audit:licenses": "node scripts/license-audit.mjs"
+  },
+  "devDependencies": {
+    "prettier": "^3.3.3"
+  }
+}

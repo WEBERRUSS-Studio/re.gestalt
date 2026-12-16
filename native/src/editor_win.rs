@@ -1,0 +1,2166 @@
+// editor_win.rs — the editor window. The editor mode's
+// contract, ported to a native window: open / edit / save round-trip, the
+// dirty marker + the discard guard for every path that would drop unsaved
+// text (the original EditorView: confirm, then decide), save (Ctrl+S) with
+// save-target memory, save-as, close — and close only HIDES the window
+// (the pattern: the next tray "Editor" re-presents the same
+// instance, document and all).
+//
+// It is a lib module built fully imperatively (the onboarding pattern):
+// relm4 0.11 has no secondary-window support (no AppWindow/AppStart —
+// measured 2026-12-16), and the window is owned by main()'s tray wiring,
+// not by the component loop. All file I/O goes through the editor module's
+// guards; the discard/error dialogs are AdwAlertDialogs.
+//
+// Scope boundary: the Source↔Rendered toggle, the instruct→diff→accept
+// flow, the plan surface, the tabs and the undo stack each landed in an
+// earlier step.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+// The lib target sees the raw crate names (the bin's adw/gtk come from
+// relm4's prelude re-exports — measured 2026-12-16).
+use gtk4 as gtk;
+use libadwaita as adw;
+
+use adw::prelude::*;
+use gtk4::glib::Propagation;
+
+use crate::ai;
+use crate::editor;
+use crate::i18n;
+use crate::render;
+
+/// The shared editor instance (None until the first tray "Editor" opens
+/// it; then the SAME window is re-presented — hidden on close, never
+/// destroyed).
+pub type EditorState = Rc<RefCell<Option<Rc<EditorDoc>>>>;
+
+/// A pending edit proposal: the replacement, its diff hunks, and
+/// THE RANGE IT WAS MADE FOR — captured at propose time as gtk text-buffer
+/// offsets. Accept splices exactly this range (the `proposalRange`
+/// contract: a later selection must not redirect it); any document edit
+/// drops the proposal instead of splicing into shifted text ("anchors
+/// never guess").
+/// The instruct round-trip message: the outcome plus the captured
+/// selection range plus the tab index at send time (the proposal
+/// must land on the document it was made for, never the one that happens
+/// to be selected when the AI answers).
+type ProposeMsg = (Result<ai::EditProposal, String>, usize, usize, Option<u32>);
+
+/// The plan round-trip message: the outcome plus the tab index at send
+/// time (same landing rule as the proposal).
+type PlanMsg = (Result<Vec<ai::ResolvedEdit>, String>, Option<u32>);
+
+/// The typing burst boundary for the snapshot stack: an edit
+/// that comes this long after the previous one starts a new undo step —
+/// typing folds in per burst, not per character.
+const TYPING_BURST_MS: u128 = 750;
+
+/// The per-tab snapshot stack ("undo at gate events"). Every
+/// PROGRAMMATIC change (AI accept, plan apply, load-over) pushes the
+/// exact pre-change text as a gate snapshot; manual typing joins the
+/// stack at burst boundaries (GtkTextView has no native undo — measured:
+/// the textarea's native undo has no GTK twin, so this stack IS
+/// the undo for both, per tab). A fresh gate CLEARS the redo branch —
+/// the text forked, the redo states of the old branch no longer apply.
+#[derive(Default)]
+struct SnapshotStack {
+    undo: Vec<String>,
+    redo: Vec<String>,
+}
+
+/// Bounded history — an editor, not a time machine.
+const SNAPSHOT_CAP: usize = 200;
+
+impl SnapshotStack {
+    fn gate(&mut self, before: String) {
+        self.redo.clear();
+        self.undo.push(before);
+        while self.undo.len() > SNAPSHOT_CAP {
+            self.undo.remove(0);
+        }
+    }
+
+    fn undo(&mut self, current: String) -> Option<String> {
+        let prev = self.undo.pop()?;
+        self.redo.push(current);
+        Some(prev)
+    }
+
+    fn redo(&mut self, current: String) -> Option<String> {
+        let next = self.redo.pop()?;
+        self.undo.push(current);
+        Some(next)
+    }
+}
+
+#[derive(Clone)]
+struct PendingProposal {
+    replacement: String,
+    diff: Vec<ai::DiffHunk>,
+    start: usize,
+    end: usize,
+}
+
+/// The live document behind the editor window — a TAB HOST:
+/// each open document is a `Tab` (its own buffer + save state) in a
+/// GtkNotebook inside the source page — one window, many documents.
+pub struct EditorDoc {
+    window: adw::ApplicationWindow,
+    toast: adw::ToastOverlay,
+    /// Source ↔ Rendered: the two surfaces swap without ever
+    /// touching the buffer (the toggle only switches the surface).
+    stack: gtk::Stack,
+    rendered: gtk::Box,
+    /// The document tabs: the notebook page order is the `tabs`
+    /// order (add/remove always touch both).
+    notebook: gtk::Notebook,
+    tabs: Rc<RefCell<Vec<Rc<Tab>>>>,
+    /// The Undo/Redo pair: sensitivity follows the CURRENT tab's
+    /// snapshot stack.
+    undo_button: gtk::Button,
+    redo_button: gtk::Button,
+    // --- Instruct → diff → accept/reject ---
+    instruct_bar: gtk::Box,
+    instruct_entry: gtk::Entry,
+    instruct_status: gtk::Label,
+    /// The LIVE suggestion view — the model's streamed text while
+    /// it writes (both edit and plan rounds paint their own preview).
+    instruct_preview: gtk::Label,
+    plan_preview: gtk::Label,
+    propose_button: gtk::Button,
+    diff_panel: gtk::Box,
+    diff_rows: gtk::Box,
+    proposal: Rc<RefCell<Option<PendingProposal>>>,
+    /// True while accept splices the buffer — the buffer's changed handler
+    /// must not drop the very proposal being applied (or mark it stale).
+    applying: Rc<Cell<bool>>,
+    /// One request in flight (the `proposing` guard: no re-entry
+    /// while the AI round-trip runs).
+    inflight: Rc<Cell<bool>>,
+    // --- Plan mode: whole-document edits with anchored
+    // resolution; the checklist re-resolves after every apply, stale
+    // anchors stay unclear. ---
+    plan_mode: Rc<Cell<bool>>,
+    /// The header Plan toggle: a field so the keyboard can flip
+    /// it — `set_active` runs the same toggled handler the click does.
+    plan_toggle: gtk::ToggleButton,
+    plan_bar: gtk::Box,
+    plan_input: gtk::Entry,
+    plan_run: gtk::Button,
+    plan_status: gtk::Label,
+    plan_panel: gtk::Box,
+    plan_items: gtk::Box,
+    plan_apply_all: gtk::Button,
+    plan_edits: Rc<RefCell<Vec<ai::ResolvedEdit>>>,
+    plan_busy: Rc<Cell<bool>>,
+}
+
+/// One open document: the per-tab surface and save state. The
+/// dirty marker and the save-target memory are PER TAB — switching tabs
+/// never loses them, closing a tab runs its own discard guard.
+struct Tab {
+    buffer: gtk::TextBuffer,
+    /// The notebook page child (the look-up key for the tab index).
+    page: gtk::ScrolledWindow,
+    title_label: gtk::Label,
+    placeholder: gtk::Label,
+    path: RefCell<Option<String>>,
+    dirty: Cell<bool>,
+    /// This document's undo/redo history (gate snapshots +
+    /// typing bursts) and when the typing burst last fired.
+    snapshots: RefCell<SnapshotStack>,
+    last_edit: RefCell<std::time::Instant>,
+}
+
+/// The CURRENT tab (the notebook's page, the shared bars operate on it).
+fn current_tab(doc: &EditorDoc) -> Option<Rc<Tab>> {
+    let num = doc.notebook.current_page()? as usize;
+    doc.tabs.borrow().get(num).cloned()
+}
+
+/// Any unsaved text anywhere (the window-close guard sees all tabs).
+fn any_dirty(doc: &EditorDoc) -> bool {
+    doc.tabs.borrow().iter().any(|t| t.dirty.get())
+}
+
+/// The tab strip label: the file name + the dirty marker (never the
+/// directory — same rule as the window title). Pure + unit-tested.
+#[cfg(test)] // the shipped path is `apply_tab_label` (registry + template)
+fn tab_label_text(path: Option<&str>, dirty: bool) -> String {
+    let name = match path {
+        Some(p) => p
+            .rsplit('/')
+            .next()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(p)
+            .to_string(),
+        None => i18n::tr("Untitled"),
+    };
+    if dirty {
+        i18n::t_fmt("{name} \u{2022}", &[("name", name.as_str())])
+    } else {
+        name
+    }
+}
+
+/// The tab label as a msgid template + data arguments: the
+/// "Untitled" word is a msgid, the file name is data — the live locale
+/// switch re-renders one without touching the other.
+fn apply_tab_label(label: &gtk::Label, path: Option<&str>, dirty: bool) {
+    match (path, dirty) {
+        (None, true) => i18n::label(label, "Untitled \u{2022}"),
+        (None, false) => i18n::label(label, "Untitled"),
+        (Some(p), true) => i18n::label_fmt(
+            label,
+            "{name} \u{2022}",
+            vec![("name".to_string(), file_name(p))],
+        ),
+        (Some(p), false) => i18n::label(label, &file_name(p)),
+    }
+}
+
+fn file_name(p: &str) -> String {
+    p.rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(p)
+        .to_string()
+}
+
+/// Sync the window title from the CURRENT tab (the title follows
+/// the selected document).
+fn update_title(doc: &EditorDoc) {
+    match current_tab(doc) {
+        Some(tab) => apply_editor_title(doc, tab.path.borrow().as_deref(), tab.dirty.get()),
+        None => apply_editor_title(doc, None, false),
+    }
+}
+
+/// Where an opened file lands (pure + unit-tested): a tab that
+/// already shows the file is SWITCHED TO (one tab per file); else the
+/// current blank tab (untitled, empty, clean) loads it IN PLACE (no tab
+/// spam from the first Open); else a NEW tab opens it.
+enum OpenTarget {
+    Switch(usize),
+    InPlace,
+    New,
+}
+
+fn open_target(paths: &[Option<String>], path: &str, current_blank: bool) -> OpenTarget {
+    if let Some(i) = paths.iter().position(|p| p.as_deref() == Some(path)) {
+        return OpenTarget::Switch(i);
+    }
+    if current_blank {
+        OpenTarget::InPlace
+    } else {
+        OpenTarget::New
+    }
+}
+
+/// The line context window around a selection (the `contextAround`
+/// with CONTEXT_LINES=10, ported line-for-line): whole lines around
+/// the lines the selection touches, at most CONTEXT_LINES per side. The
+/// backend contract wants surrounding TEXT, never raw offsets. The offsets
+/// are gtk text-buffer offsets — those count UTF-8 CHARACTERS, not bytes
+/// (measured 2026-12-16), so the function works in the char domain.
+fn context_around(content: &str, start: usize, end: usize) -> (String, String) {
+    const CONTEXT_LINES: usize = 10;
+    let chars: Vec<char> = content.chars().collect();
+    // The line the selection starts on: after the last '\n' BEFORE start.
+    let line_start = chars[..start]
+        .iter()
+        .rposition(|c| *c == '\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    // The line the selection ends on: up to the next '\n' at/after end.
+    let line_end = chars[end..]
+        .iter()
+        .position(|c| *c == '\n')
+        .map(|i| end + i)
+        .unwrap_or(chars.len());
+    let lines = |range: &[char], strip_trailing_newline: bool| -> Vec<String> {
+        if range.is_empty() {
+            return Vec::new();
+        }
+        // The BEFORE window drops the '\n' that ends its last line (the
+        // original `slice(0, -1)`); the AFTER window keeps its shape — a
+        // trailing '\n' yields the trailing empty piece of JS `split`, so
+        // the joined text ends in a newline, exactly like the original.
+        let body = if strip_trailing_newline && range.last() == Some(&'\n') {
+            &range[..range.len() - 1]
+        } else {
+            range
+        };
+        let mut out: Vec<String> = vec![String::new()];
+        for c in body {
+            if *c == '\n' {
+                out.push(String::new());
+            } else {
+                out.last_mut().unwrap().push(*c);
+            }
+        }
+        out
+    };
+    let before_lines = lines(&chars[..line_start], true);
+    let after_lines = if line_end < chars.len() {
+        lines(&chars[line_end + 1..], false)
+    } else {
+        Vec::new()
+    };
+    let before = before_lines[before_lines.len().saturating_sub(CONTEXT_LINES)..].join("\n");
+    let after = after_lines[..CONTEXT_LINES.min(after_lines.len())].join("\n");
+    (before, after)
+}
+
+/// The window title: the file name (never the directory) + the dirty
+/// marker, "Untitled" without a target. Pure + unit-tested — the title is
+/// the dirty marker's visible surface.
+#[cfg(test)] // the shipped path is `apply_editor_title` (registry + template)
+fn editor_title(path: Option<&str>, dirty: bool) -> String {
+    let name = match path {
+        Some(p) => file_name(p),
+        None => i18n::tr("Untitled"),
+    };
+    if dirty {
+        i18n::t_fmt(
+            "{name} \u{2022} \u{2014} re.gestalt Editor",
+            &[("name", name.as_str())],
+        )
+    } else {
+        i18n::t_fmt(
+            "{name} \u{2014} re.gestalt Editor",
+            &[("name", name.as_str())],
+        )
+    }
+}
+
+/// The window title registered as a msgid template: the file name
+/// is data, the "Untitled"/suffix words translate and re-render live.
+fn apply_editor_title(doc: &EditorDoc, path: Option<&str>, dirty: bool) {
+    match (path, dirty) {
+        (None, true) => {
+            i18n::window_title(
+                &doc.window,
+                "Untitled \u{2022} \u{2014} re.gestalt Editor",
+                &[],
+            );
+        }
+        (None, false) => {
+            i18n::window_title(&doc.window, "Untitled \u{2014} re.gestalt Editor", &[]);
+        }
+        (Some(p), true) => i18n::window_title(
+            &doc.window,
+            "{name} \u{2022} \u{2014} re.gestalt Editor",
+            &[("name", file_name(p).as_str())],
+        ),
+        (Some(p), false) => i18n::window_title(
+            &doc.window,
+            "{name} \u{2014} re.gestalt Editor",
+            &[("name", file_name(p).as_str())],
+        ),
+    }
+}
+
+/// Save-target decision: a known path writes directly, none goes through
+/// the save-as chooser (pure, unit-tested).
+enum SaveTarget<'a> {
+    Write(&'a str),
+    SaveAs,
+}
+
+fn save_target(path: Option<&str>) -> SaveTarget<'_> {
+    match path {
+        Some(p) => SaveTarget::Write(p),
+        None => SaveTarget::SaveAs,
+    }
+}
+
+/// The discard guard (the `confirmDiscard` contract): every path
+/// that would drop unsaved text asks first — "Discard unsaved changes?".
+/// Cancel (and Escape via close_response) stays; Discard runs `on_yes`.
+/// Clean buffers never ask.
+fn confirm_discard(parent: &adw::ApplicationWindow, dirty: bool, on_yes: impl FnOnce() + 'static) {
+    if !dirty {
+        on_yes();
+        return;
+    }
+    let dlg = adw::AlertDialog::new(None, None);
+    i18n::dialog_heading(
+        &dlg,
+        "Discard unsaved changes?",
+        &[
+            i18n::resp("cancel", "Cancel"),
+            i18n::resp("discard", "Discard"),
+        ],
+    );
+    dlg.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+    dlg.set_default_response(Some("discard"));
+    dlg.set_close_response("cancel");
+    // The signal handler is an Fn — the FnOnce action rides a Cell
+    // (take = exactly one outcome, the chooser pattern).
+    let on_yes = std::cell::Cell::new(Some(on_yes));
+    dlg.connect_response(None, move |_dlg, response| {
+        if response == "discard"
+            && let Some(action) = on_yes.take()
+        {
+            action();
+        }
+    });
+    dlg.present(Some(parent));
+}
+
+/// The honest failure surface for I/O errors (the dialog shape:
+/// heading + body naming the reason — never silent).
+fn present_error(parent: &adw::ApplicationWindow, heading: &str, body: &str) {
+    eprintln!("[re-gestalt] editor: {heading}: {body}");
+    let dlg = adw::AlertDialog::new(None, None);
+    i18n::dialog(&dlg, heading, body, &[i18n::resp("ok", "OK")]);
+    dlg.set_default_response(Some("ok"));
+    dlg.set_close_response("ok");
+    dlg.present(Some(parent));
+}
+
+fn buffer_text(buffer: &gtk::TextBuffer) -> String {
+    let (start, end) = buffer.bounds();
+    buffer.text(&start, &end, true).to_string()
+}
+
+/// Load a document into a tab and remember it as the save target. The
+/// changed signal fires while setting the text (marking it dirty —
+/// the signal cannot tell programmatic loads from typing); the explicit
+/// reset afterwards is what makes a LOAD clean (the load itself is the
+/// baseline).
+fn set_document(doc: &EditorDoc, tab: &Tab, path: Option<String>, content: &str) {
+    // The load gate: a load-over is a gate event — undo crosses
+    // it back to the replaced text. applying keeps the buffer's
+    // insert/delete signals from ALSO folding a burst snapshot.
+    let before = buffer_text(&tab.buffer);
+    if before != content {
+        tab.snapshots.borrow_mut().gate(before);
+    }
+    doc.applying.set(true);
+    tab.buffer.set_text(content);
+    doc.applying.set(false);
+    *tab.path.borrow_mut() = path;
+    tab.dirty.set(false);
+    apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), false);
+    update_title(doc);
+}
+
+/// Update title + tab label + dirty after a successful write.
+fn mark_saved(doc: &Rc<EditorDoc>) {
+    if let Some(tab) = current_tab(doc) {
+        tab.dirty.set(false);
+        apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), false);
+    }
+    update_title(doc);
+    doc.toast.add_toast(adw::Toast::new(&i18n::tr("Saved")));
+}
+
+/// Save to the remembered target, or route through save-as without one
+/// (the Ctrl+S contract: the first Ctrl+S on an untitled document
+/// opens the chooser exactly once, later ones write silently). Per-tab
+/// target: every tab remembers its own file.
+fn save_document(doc: &Rc<EditorDoc>) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let path = tab.path.borrow().clone();
+    let content = buffer_text(&tab.buffer);
+    match save_target(path.as_deref()) {
+        SaveTarget::Write(p) => match editor::save_markdown_file(p, &content) {
+            Ok(()) => mark_saved(doc),
+            Err(e) => present_error(&doc.window, "Could not save", &e),
+        },
+        SaveTarget::SaveAs => {
+            // The chooser is async — the content rides this snapshot
+            // (typing while the chooser is open lands in the buffer and
+            // marks the doc dirty again after the write; the guard on the
+            // next close catches it honestly).
+            present_save_as(doc, content);
+        }
+    }
+}
+
+/// The save-as chooser: remember the picked path as the new target (the
+/// save-target-memory contract — later Ctrl+S goes there silently).
+fn present_save_as(doc: &Rc<EditorDoc>, content: String) {
+    let default_name = current_tab(doc)
+        .and_then(|t| t.path.borrow().clone())
+        .map(|p| p.rsplit('/').next().unwrap_or("untitled.md").to_string())
+        .unwrap_or_else(|| "untitled.md".to_string());
+    let doc_for_result = doc.clone();
+    editor::present_save_chooser(&doc.window, &default_name, &content, move |outcome| {
+        match outcome {
+            Ok(Some(path)) => {
+                if let Some(tab) = current_tab(&doc_for_result) {
+                    *tab.path.borrow_mut() = Some(path);
+                }
+                mark_saved(&doc_for_result);
+            }
+            Ok(None) => {} // the user stepped back — the document stays as it is
+            Err(e) => present_error(&doc_for_result.window, "Could not save", &e),
+        }
+    });
+}
+
+/// The current tab's text (the shared bars always operate on the
+/// selected document).
+fn current_text(doc: &EditorDoc) -> Option<String> {
+    current_tab(doc).map(|tab| buffer_text(&tab.buffer))
+}
+
+/// Open a document as a NEW tab: its own TextView/buffer surface
+/// with the placeholder overlay (the `editor.placeholder` idiom),
+/// a tab-strip label (name + dirty dot + close button) and its own
+/// changed/selection wiring. Notebook pages and `doc.tabs` move in
+/// lockstep — here and only in close_tab_now.
+fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> {
+    let text_view = gtk::TextView::new();
+    text_view.set_wrap_mode(gtk::WrapMode::WordChar);
+    text_view.set_left_margin(12);
+    text_view.set_right_margin(12);
+    text_view.set_top_margin(8);
+    text_view.set_bottom_margin(8);
+
+    let placeholder = gtk::Label::new(None);
+    i18n::label(&placeholder, "Open a Markdown file or start typing\u{2026}");
+    placeholder.add_css_class("dim-label");
+    placeholder.set_halign(gtk::Align::Start);
+    placeholder.set_valign(gtk::Align::Start);
+    placeholder.set_margin_start(16);
+    placeholder.set_margin_top(12);
+
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&text_view));
+    overlay.add_overlay(&placeholder);
+
+    let page = gtk::ScrolledWindow::new();
+    page.set_hexpand(true);
+    page.set_vexpand(true);
+    page.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    page.set_child(Some(&overlay));
+
+    let title_label = gtk::Label::new(None);
+    title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title_label.set_max_width_chars(24);
+    let close_button = gtk::Button::from_icon_name("window-close-symbolic");
+    close_button.add_css_class("flat");
+    i18n::tooltip(&close_button, "Close document");
+    let tab_label = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    tab_label.append(&title_label);
+    tab_label.append(&close_button);
+
+    let tab = Rc::new(Tab {
+        buffer: text_view.buffer(),
+        page: page.clone(),
+        title_label: title_label.clone(),
+        placeholder: placeholder.clone(),
+        path: RefCell::new(path),
+        dirty: Cell::new(false),
+        snapshots: RefCell::new(SnapshotStack::default()),
+        // One burst-length in the PAST: the first typed burst after the
+        // load is always a boundary, so the loaded state stays reachable
+        // (an immediate start of typing would otherwise fold into a
+        // burst that was never snapshotted).
+        last_edit: RefCell::new(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(
+                    (TYPING_BURST_MS + 10) as u64,
+                ))
+                .unwrap_or_else(std::time::Instant::now),
+        ),
+    });
+
+    doc.notebook.append_page(&page, Some(&tab_label));
+    doc.tabs.borrow_mut().push(tab.clone());
+    doc.notebook
+        .set_current_page(doc.notebook.n_pages().checked_sub(1));
+    // Cloned BEFORE the call: set_document borrow_muts that same RefCell,
+    // and an argument `borrow()` temporary lives across the whole call —
+    // overlapping panics "RefCell already borrowed" (caught live 2026-12-16).
+    let loaded_path = tab.path.borrow().clone();
+    set_document(doc, &tab, loaded_path, content);
+    placeholder.set_visible(content.is_empty());
+
+    // The tab's buffer (the old single-document changed handler, per tab
+    // now): typing marks the tab dirty (its strip label gets the dot),
+    // the placeholder follows emptiness, and the staleness rule runs —
+    // a fresh edit drops a pending proposal/plan rather than splice into
+    // shifted text (the `applying` guard covers accept splices and plan
+    // applies). The window title follows only the CURRENT tab.
+    let doc_for_changed = doc.clone();
+    let tab_for_changed = tab.clone();
+    tab.buffer.connect_changed(move |_buffer| {
+        tab_for_changed.dirty.set(true);
+        apply_tab_label(
+            &tab_for_changed.title_label,
+            tab_for_changed.path.borrow().as_deref(),
+            true,
+        );
+        tab_for_changed
+            .placeholder
+            .set_visible(buffer_text(&tab_for_changed.buffer).is_empty());
+        let doc = &doc_for_changed;
+        if !doc.applying.get() {
+            if doc.proposal.borrow().is_some() {
+                drop_proposal(doc);
+            }
+            if !doc.plan_edits.borrow().is_empty() {
+                doc.plan_edits.borrow_mut().clear();
+                render_plan(doc);
+            }
+        }
+        let page_num = doc.notebook.page_num(&tab_for_changed.page);
+        if page_num.is_some_and(|n| doc.notebook.current_page() == Some(n)) {
+            update_title(doc);
+        }
+        // A burst snapshot may have just been pushed (insert/delete
+        // fired first) — the Undo/Redo pair follows the stacks.
+        refresh_undo_ui(doc);
+    });
+
+    // Gate-event undo: the insert/delete signals fire BEFORE
+    // the change and feed the burst boundary.
+    let doc_for_gate = doc.clone();
+    let tab_for_gate = tab.clone();
+    tab.buffer
+        .connect_insert_text(move |_buffer, _iter, _chars| {
+            typing_boundary(&doc_for_gate, &tab_for_gate);
+        });
+    let doc_for_del = doc.clone();
+    let tab_for_del = tab.clone();
+    tab.buffer
+        .connect_delete_range(move |_buffer, _start, _end| {
+            typing_boundary(&doc_for_del, &tab_for_del);
+        });
+
+    // The instruct bar reveal (the hasSelection rule): the
+    // buffer's HAS-SELECTION property is the exact counterpart — and
+    // only the CURRENT tab's selection may show the shared bar.
+    let doc_for_sel = doc.clone();
+    let page_for_sel = tab.page.clone();
+    tab.buffer.connect_has_selection_notify(move |buffer| {
+        let has = buffer
+            .selection_bounds()
+            .is_some_and(|(s, e)| e.offset() > s.offset());
+        let page_num = doc_for_sel.notebook.page_num(&page_for_sel);
+        doc_for_sel
+            .instruct_bar
+            .set_visible(has && page_num == doc_for_sel.notebook.current_page());
+    });
+
+    // The tab close button: the per-tab dirty guard (the
+    // confirmDiscard contract — unsaved text is never dropped silently).
+    let doc_for_close = doc.clone();
+    let tab_for_close = tab.clone();
+    close_button.connect_clicked(move |_| {
+        let doc = doc_for_close.clone();
+        let tab = tab_for_close.clone();
+        let dirty = tab.dirty.get();
+        let parent = doc.window.clone();
+        confirm_discard(&parent, dirty, move || {
+            close_tab_now(&doc, &tab);
+        });
+    });
+
+    eprintln!(
+        "[re-gestalt] editor: tab opened ({} documents)",
+        doc.tabs.borrow().len()
+    );
+    tab
+}
+
+/// Tear a tab down (after its dirty guard ran): notebook page and tabs
+/// list in lockstep, the window-level AI state dropped (it belonged to
+/// closed text), and a fresh blank tab when the last one went — the
+/// editor never shows an empty shell.
+fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
+    let index = doc.tabs.borrow().iter().position(|t| Rc::ptr_eq(t, tab));
+    if let Some(index) = index {
+        doc.notebook.remove_page(Some(index as u32));
+        doc.tabs.borrow_mut().remove(index);
+        eprintln!(
+            "[re-gestalt] editor: tab closed ({} documents left)",
+            doc.tabs.borrow().len()
+        );
+    }
+    drop_proposal(doc);
+    doc.plan_edits.borrow_mut().clear();
+    render_plan(doc);
+    if doc.tabs.borrow().is_empty() {
+        add_tab(doc, None, "");
+    }
+    update_title(doc);
+    refresh_undo_ui(doc);
+}
+
+// ---------------------------------------------------------------------------
+// Instruct → diff → accept/reject — the widget builders
+// ---------------------------------------------------------------------------
+
+/// The instruct bar (the `instruct` bar): an entry + the Propose
+/// button, with the status line below. Hidden until a selection exists.
+fn build_instruct_bar(doc: &EditorDoc) {
+    doc.instruct_bar.set_margin_start(12);
+    doc.instruct_bar.set_margin_end(12);
+    doc.instruct_bar.set_margin_bottom(8);
+
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    i18n::placeholder(&doc.instruct_entry, "Instruct the AI\u{2026}");
+    i18n::tooltip(
+        &doc.instruct_entry,
+        "Instruction (Ctrl+I opens, Enter proposes)",
+    );
+    doc.instruct_entry.set_hexpand(true);
+    row.append(&doc.instruct_entry);
+    row.append(&doc.propose_button);
+    doc.instruct_bar.append(&row);
+
+    doc.instruct_status.set_xalign(0.0);
+    doc.instruct_status.set_wrap(true);
+    doc.instruct_status.add_css_class("dim-label");
+    doc.instruct_status.set_visible(false);
+    doc.instruct_bar.append(&doc.instruct_status);
+
+    // The live suggestion view: the streamed text while the
+    // model writes — clipped, dim, monospace; extraction still happens
+    // only on completion.
+    style_preview(&doc.instruct_preview);
+    doc.instruct_bar.append(&doc.instruct_preview);
+
+    doc.instruct_bar.set_visible(false);
+}
+
+/// The streaming preview label shared look.
+fn style_preview(label: &gtk::Label) {
+    label.set_xalign(0.0);
+    // One clipped line (measured: this GTK build has no label max-lines
+    // — set_wrap+set_max_lines unavailable): the live tail of the
+    // model's writing, ellipsized.
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label.set_single_line_mode(true);
+    label.add_css_class("monospace");
+    label.add_css_class("dim-label");
+    label.set_visible(false);
+}
+
+fn set_instruct_status(doc: &EditorDoc, msgid: &str, error: bool) {
+    i18n::label(&doc.instruct_status, msgid);
+    doc.instruct_status.set_visible(!msgid.is_empty());
+    doc.instruct_status.remove_css_class("error");
+    if error {
+        doc.instruct_status.add_css_class("error");
+    }
+}
+
+/// The diff panel: the hunk list (the paint-the-hunks contract
+/// — the UI never diffs, it shows what `diff_selection` computed) plus
+/// Accept/Reject. Built once; rows are refilled per proposal. Returns the
+/// two action buttons (main()'s wiring connects them).
+fn build_diff_panel(doc: &EditorDoc) -> (gtk::Button, gtk::Button) {
+    doc.diff_panel.set_margin_start(12);
+    doc.diff_panel.set_margin_end(12);
+    doc.diff_panel.set_margin_bottom(8);
+
+    let title = gtk::Label::new(None);
+    i18n::label(&title, "Proposed change");
+    title.set_xalign(0.0);
+    title.add_css_class("heading");
+    doc.diff_panel.append(&title);
+
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    scroller.set_max_content_height(220);
+    scroller.set_min_content_height(60);
+    scroller.set_vexpand(true);
+    scroller.set_child(Some(&doc.diff_rows));
+    doc.diff_panel.append(&scroller);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let accept = gtk::Button::new();
+    i18n::button(&accept, "Accept");
+    accept.add_css_class("suggested-action");
+    i18n::tooltip(&accept, "Accept (Alt+Y)");
+    let reject = gtk::Button::new();
+    i18n::button(&reject, "Reject");
+    i18n::tooltip(&reject, "Reject (Esc)");
+    actions.append(&accept);
+    actions.append(&reject);
+    doc.diff_panel.append(&actions);
+
+    doc.diff_panel.set_visible(false);
+    (accept, reject)
+}
+
+/// Paint one diff line (the paint-the-hunks shape: "+ "/"- " marker, equal
+/// dim, monospace) — shared by the proposal panel and the plan
+/// checklist. The complement: inside a CHANGED line the words that
+/// actually moved are UNDERLINED (the word spans the ai core computed —
+/// the line hunks stay the structure, the UI still never diffs).
+fn hunk_label(hunk: &ai::DiffHunk) -> gtk::Label {
+    let (marker, text, css, spans, moved): (&str, &String, &str, &[ai::WordSpan], &str) =
+        match hunk.kind.as_str() {
+            "removed" => (
+                "-",
+                &hunk.old,
+                "error",
+                hunk.words_old.as_slice(),
+                "removed",
+            ),
+            "added" => (
+                "+",
+                &hunk.new,
+                "success",
+                hunk.words_new.as_slice(),
+                "added",
+            ),
+            _ => (" ", &hunk.new, "dim-label", &[], ""),
+        };
+    let body = if text.is_empty() {
+        String::new()
+    } else {
+        text.trim_end().to_string()
+    };
+    let label = gtk::Label::new(Some(&format!("{marker} {body}")));
+    label.set_xalign(0.0);
+    label.set_selectable(true);
+    label.add_css_class("monospace");
+    label.add_css_class(css);
+    if !spans.is_empty() && !body.is_empty() {
+        let attrs = gtk::pango::AttrList::new();
+        // The spans cover the hunk body BEFORE trimming; the label shows
+        // "{marker} " (2 bytes) + the trimmed body — clamp to what is
+        // actually on screen.
+        let prefix = 2i32;
+        let mut offset = 0usize;
+        for span in spans {
+            let start = offset;
+            offset += span.text.len();
+            if span.kind != moved || start >= body.len() {
+                continue;
+            }
+            let end = offset.min(body.len());
+            // pango 0.22 API (measured): typed attributes are one
+            // AttrInt with constructors; the range setters live on the
+            // Attribute base.
+            let underline = gtk::pango::AttrInt::new_underline(gtk::pango::Underline::Single);
+            let mut attr: gtk::pango::Attribute = underline.into();
+            attr.set_start_index((start + prefix as usize) as u32);
+            attr.set_end_index((end + prefix as usize) as u32);
+            attrs.insert(attr);
+        }
+        label.set_attributes(Some(&attrs));
+    }
+    label
+}
+
+/// Paint the proposal's hunks.
+fn render_diff(doc: &EditorDoc, proposal: &PendingProposal) {
+    while let Some(old) = doc.diff_rows.first_child() {
+        doc.diff_rows.remove(&old);
+    }
+    for hunk in &proposal.diff {
+        doc.diff_rows.append(&hunk_label(hunk));
+    }
+}
+
+/// Drop the pending proposal and hide the panel (reject — the document
+/// changes nothing — and every staleness path).
+fn drop_proposal(doc: &EditorDoc) {
+    *doc.proposal.borrow_mut() = None;
+    doc.diff_panel.set_visible(false);
+}
+
+/// Accept: splice EXACTLY the captured range (the `proposalRange`
+/// contract — a later selection never redirects it) and put the caret
+/// after the replacement. A range the buffer outgrew is dropped, never
+/// guessed at.
+fn accept_proposal(doc: &EditorDoc) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let Some(pending) = doc.proposal.borrow().clone() else {
+        return;
+    };
+    if pending.end > tab.buffer.end_iter().offset() as usize {
+        eprintln!("[re-gestalt] editor: proposal range is stale — dropped, not spliced");
+        drop_proposal(doc);
+        return;
+    }
+    // Guard the changed handler: this splice must not drop the proposal
+    // it is applying (or treat the document as externally edited). The
+    // pre-splice text is a gate snapshot: undo crosses the
+    // accept back.
+    doc.applying.set(true);
+    tab.snapshots.borrow_mut().gate(buffer_text(&tab.buffer));
+    let mut start = tab.buffer.iter_at_offset(pending.start as i32);
+    let mut end = tab.buffer.iter_at_offset(pending.end as i32);
+    tab.buffer.delete(&mut start, &mut end);
+    // gtk_text_buffer_insert MOVES the &mut iter past the inserted text
+    // (measured 2026-12-16 — the caret landed one replacement-length too
+    // far when advancing again).
+    let mut caret = tab.buffer.iter_at_offset(pending.start as i32);
+    tab.buffer.insert(&mut caret, &pending.replacement);
+    tab.buffer.place_cursor(&caret);
+    doc.applying.set(false);
+    eprintln!(
+        "[re-gestalt] editor: proposal accepted ({} characters replaced)",
+        pending.replacement.chars().count()
+    );
+    drop_proposal(doc);
+}
+
+// ---------------------------------------------------------------------------
+// Plan mode — the checklist
+// ---------------------------------------------------------------------------
+
+/// The plan instruction bar (input + Create plan + its own status line)
+/// and the checklist panel (title, per-edit items, Apply all unique).
+/// Both start hidden; the header's Plan toggle reveals them.
+fn build_plan_ui(doc: &EditorDoc) {
+    doc.plan_bar.set_margin_start(12);
+    doc.plan_bar.set_margin_end(12);
+    doc.plan_bar.set_margin_bottom(8);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    i18n::placeholder(
+        &doc.plan_input,
+        "Describe the changes for the whole document\u{2026}",
+    );
+    doc.plan_input.set_hexpand(true);
+    row.append(&doc.plan_input);
+    row.append(&doc.plan_run);
+    doc.plan_bar.append(&row);
+    doc.plan_status.set_xalign(0.0);
+    doc.plan_status.set_wrap(true);
+    doc.plan_status.add_css_class("dim-label");
+    doc.plan_status.set_visible(false);
+    doc.plan_bar.append(&doc.plan_status);
+    style_preview(&doc.plan_preview);
+    doc.plan_bar.append(&doc.plan_preview);
+    doc.plan_bar.set_visible(false);
+
+    doc.plan_panel.set_margin_start(12);
+    doc.plan_panel.set_margin_end(12);
+    doc.plan_panel.set_margin_bottom(8);
+    let title = gtk::Label::new(None);
+    i18n::label(&title, "Edit plan");
+    title.set_xalign(0.0);
+    title.add_css_class("heading");
+    doc.plan_panel.append(&title);
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    scroller.set_max_content_height(260);
+    scroller.set_min_content_height(80);
+    scroller.set_vexpand(true);
+    scroller.set_child(Some(&doc.plan_items));
+    doc.plan_panel.append(&scroller);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    doc.plan_apply_all.add_css_class("suggested-action");
+    i18n::tooltip(&doc.plan_apply_all, "Apply all unique (Alt+A)");
+    doc.plan_apply_all.set_sensitive(false);
+    actions.append(&doc.plan_apply_all);
+    doc.plan_panel.append(&actions);
+    doc.plan_panel.set_visible(false);
+}
+
+fn set_plan_status(doc: &EditorDoc, msgid: &str, error: bool) {
+    i18n::label(&doc.plan_status, msgid);
+    doc.plan_status.set_visible(!msgid.is_empty());
+    doc.plan_status.remove_css_class("error");
+    if error {
+        doc.plan_status.add_css_class("error");
+    }
+}
+
+/// The status chip text (the statusLabel: Unique / Ambiguous /
+/// Not found).
+fn status_label_text(status: &str) -> String {
+    match status {
+        "unique" => i18n::msg("Unique"),
+        "ambiguous" => i18n::msg("Ambiguous"),
+        _ => i18n::msg("Not found"),
+    }
+}
+
+/// Paint the checklist (every list change re-renders — the captured row
+/// indices stay valid until the next repaint, which every change
+/// triggers). Visibility follows the rule: the instruction bar
+/// shows while PLAN MODE is on and the checklist is empty.
+fn render_plan(doc: &Rc<EditorDoc>) {
+    while let Some(old) = doc.plan_items.first_child() {
+        doc.plan_items.remove(&old);
+    }
+    let edits = doc.plan_edits.borrow().clone();
+    for (index, resolved) in edits.iter().enumerate() {
+        let item = gtk::Box::new(gtk::Orientation::Vertical, 4);
+
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let chip = gtk::Label::new(None);
+        i18n::label(&chip, &status_label_text(&resolved.status));
+        chip.add_css_class(match resolved.status.as_str() {
+            "unique" => "success",
+            "ambiguous" => "warning",
+            _ => "error",
+        });
+        head.append(&chip);
+        let old_label = gtk::Label::new(Some(resolved.edit.old.trim_end()));
+        old_label.set_xalign(0.0);
+        old_label.set_hexpand(true);
+        old_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        old_label.add_css_class("monospace");
+        head.append(&old_label);
+        item.append(&head);
+
+        for hunk in &resolved.diff {
+            item.append(&hunk_label(hunk));
+        }
+
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let accept = gtk::Button::new();
+        i18n::button(&accept, "Accept");
+        accept.add_css_class("suggested-action");
+        // Only unique edits are applyable — unclear ones STAY unclear
+        // until the user re-prompts or re-anchors (never a guess).
+        accept.set_sensitive(resolved.status == "unique");
+        let reject = gtk::Button::new();
+        i18n::button(&reject, "Reject");
+        let doc_for_accept = doc.clone();
+        accept.connect_clicked(move |_| accept_plan_edit(&doc_for_accept, index));
+        let doc_for_reject = doc.clone();
+        reject.connect_clicked(move |_| {
+            doc_for_reject.plan_edits.borrow_mut().remove(index);
+            render_plan(&doc_for_reject);
+        });
+        actions.append(&accept);
+        actions.append(&reject);
+        item.append(&actions);
+
+        doc.plan_items.append(&item);
+    }
+
+    let busy = doc.plan_busy.get();
+    let unique = edits.iter().any(|e| e.status == "unique");
+    doc.plan_apply_all.set_sensitive(unique && !busy);
+    doc.plan_run.set_sensitive(!busy);
+    doc.plan_input.set_sensitive(!busy);
+
+    let mode = doc.plan_mode.get();
+    let has_edits = !doc.plan_edits.borrow().is_empty();
+    doc.plan_bar.set_visible(mode && !has_edits);
+    doc.plan_panel.set_visible(mode && has_edits);
+}
+
+/// Programmatic document rewrite (plan applies): the applying guard keeps
+/// the changed handler from dropping the plan/proposal this very apply
+/// owns; dirty + title + placeholder still sync.
+fn write_document_text(doc: &EditorDoc, text: &str) {
+    doc.applying.set(true);
+    if let Some(tab) = current_tab(doc) {
+        // Every plan apply is a gate event: undo crosses it.
+        tab.snapshots.borrow_mut().gate(buffer_text(&tab.buffer));
+        tab.buffer.set_text(text);
+    }
+    doc.applying.set(false);
+}
+
+/// The burst boundary for typed text. The buffer's INSERT and
+/// DELETE signals fire BEFORE the change, so the state a burst must
+/// return to is captured exactly (the changed signal only knows the
+/// after). Programmatic writes gate themselves (set_document, accept,
+/// plan applies, the history writes) and never fold a burst here.
+fn typing_boundary(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
+    if doc.applying.get() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if now.duration_since(*tab.last_edit.borrow()).as_millis() >= TYPING_BURST_MS {
+        tab.snapshots.borrow_mut().gate(buffer_text(&tab.buffer));
+    }
+    *tab.last_edit.borrow_mut() = now;
+}
+
+/// The header Undo/Redo sensitivity follows the CURRENT tab's stacks.
+fn refresh_undo_ui(doc: &EditorDoc) {
+    match current_tab(doc) {
+        Some(tab) => {
+            let snapshots = tab.snapshots.borrow();
+            doc.undo_button.set_sensitive(!snapshots.undo.is_empty());
+            doc.redo_button.set_sensitive(!snapshots.redo.is_empty());
+        }
+        None => {
+            doc.undo_button.set_sensitive(false);
+            doc.redo_button.set_sensitive(false);
+        }
+    }
+}
+
+/// Undo across gate events: the stack is PER TAB — the write
+/// rides `applying` (it must not fold a burst snapshot of itself), and
+/// the stale AI state drops by hand (the applying guard suppressed the
+/// changed handler's staleness path — the text moved under any
+/// proposal/plan). Dirty stays honest: a history write is a text change
+/// against the saved baseline (recovering the exact saved state would
+/// need a saved-text copy — not in this scope).
+fn undo_tab(doc: &Rc<EditorDoc>) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let Some(prev) = tab.snapshots.borrow_mut().undo(buffer_text(&tab.buffer)) else {
+        refresh_undo_ui(doc);
+        return;
+    };
+    write_history_text(doc, &tab, &prev);
+    eprintln!(
+        "[re-gestalt] editor: undo ({} steps back)",
+        tab.snapshots.borrow().undo.len()
+    );
+}
+
+fn redo_tab(doc: &Rc<EditorDoc>) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let Some(next) = tab.snapshots.borrow_mut().redo(buffer_text(&tab.buffer)) else {
+        refresh_undo_ui(doc);
+        return;
+    };
+    write_history_text(doc, &tab, &next);
+    eprintln!(
+        "[re-gestalt] editor: redo ({} steps forward)",
+        tab.snapshots.borrow().redo.len()
+    );
+}
+
+fn write_history_text(doc: &Rc<EditorDoc>, tab: &Tab, text: &str) {
+    doc.applying.set(true);
+    tab.buffer.set_text(text);
+    doc.applying.set(false);
+    if doc.proposal.borrow().is_some() {
+        drop_proposal(doc);
+    }
+    if !doc.plan_edits.borrow().is_empty() {
+        doc.plan_edits.borrow_mut().clear();
+        render_plan(doc);
+    }
+    tab.dirty.set(true);
+    apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), true);
+    update_title(doc);
+    refresh_undo_ui(doc);
+}
+
+/// Accept ONE plan edit: apply through the resolver against the CURRENT
+/// text (a stored range would splice at shifted positions after earlier
+/// applies), then re-resolve the remaining anchors.
+fn accept_plan_edit(doc: &Rc<EditorDoc>, index: usize) {
+    let edits = doc.plan_edits.borrow().clone();
+    let Some(target) = edits.get(index) else {
+        return;
+    };
+    if target.status != "unique" {
+        return;
+    }
+    let document = match current_text(doc) {
+        Some(document) => document,
+        None => return,
+    };
+    let resolved = ai::resolve_anchor(&document, &target.edit);
+    let next = match ai::apply_resolved(&document, &resolved) {
+        Ok(next) => next,
+        Err(e) => {
+            // The resolver refused (stale/ambiguous since the last
+            // repaint) — name it, change nothing.
+            eprintln!("[re-gestalt] editor: plan apply refused: {e}");
+            set_plan_status(doc, &e, true);
+            return;
+        }
+    };
+    write_document_text(doc, &next);
+    let rest: Vec<ai::PlannedEdit> = edits
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != index)
+        .map(|(_, e)| e.edit.clone())
+        .collect();
+    *doc.plan_edits.borrow_mut() = if rest.is_empty() {
+        Vec::new()
+    } else {
+        ai::resolve_plan(&next, &rest)
+    };
+    set_plan_status(doc, "", false);
+    render_plan(doc);
+    eprintln!("[re-gestalt] editor: plan edit {index} applied, anchors re-resolved");
+}
+
+/// Apply all UNIQUE edits (unclear ones stay in the checklist for the
+/// user). Each apply runs on the document the previous apply produced;
+/// one refusal aborts the whole batch BEFORE touching the buffer (the
+/// applyAllUnique transaction shape).
+fn apply_all_unique(doc: &Rc<EditorDoc>) {
+    if doc.plan_busy.get() {
+        return;
+    }
+    let edits = doc.plan_edits.borrow().clone();
+    let unique: Vec<ai::PlannedEdit> = edits
+        .iter()
+        .filter(|e| e.status == "unique")
+        .map(|e| e.edit.clone())
+        .collect();
+    if unique.is_empty() {
+        return;
+    }
+    let mut text = match current_text(doc) {
+        Some(text) => text,
+        None => return,
+    };
+    for edit in &unique {
+        let resolved = ai::resolve_anchor(&text, edit);
+        text = match ai::apply_resolved(&text, &resolved) {
+            Ok(next) => next,
+            Err(e) => {
+                eprintln!("[re-gestalt] editor: plan batch refused: {e} — nothing applied");
+                set_plan_status(doc, &e, true);
+                return;
+            }
+        };
+    }
+    let rest: Vec<ai::PlannedEdit> = edits
+        .iter()
+        .filter(|e| e.status != "unique")
+        .map(|e| e.edit.clone())
+        .collect();
+    *doc.plan_edits.borrow_mut() = if rest.is_empty() {
+        Vec::new()
+    } else {
+        ai::resolve_plan(&text, &rest)
+    };
+    write_document_text(doc, &text);
+    set_plan_status(doc, "", false);
+    render_plan(doc);
+    eprintln!(
+        "[re-gestalt] editor: plan applied {} unique edits",
+        unique.len()
+    );
+}
+
+/// Open/present the editor window (created once, then re-presented). The
+/// tray "Editor" action's destination.
+pub fn open_editor(app: &gtk::Application, state: &EditorState) {
+    if state.borrow().is_none() {
+        let window = adw::ApplicationWindow::builder()
+            .application(app)
+            .default_width(720)
+            .default_height(480)
+            .build();
+        i18n::window_title(&window, "Untitled \u{2014} re.gestalt Editor", &[]);
+
+        // The document tabs: one Notebook, one Tab per document
+        // (each tab owns its TextView/buffer surface — a detached
+        // TextBuffer would keep the dirty flag off the visible text, the
+        // lesson the first editor probe measured 2026-12-16).
+        let notebook = gtk::Notebook::new();
+        notebook.set_scrollable(true);
+
+        // Source ↔ Rendered: a Stack swaps the two surfaces; the
+        // rendered page is REBUILT from the buffer on every switch (the
+        // document stays small — an editor card, not a file viewer — and
+        // the viewMode contract "the toggle only switches the
+        // surface" holds: the buffer is never touched).
+        let stack = gtk::Stack::new();
+        stack.set_transition_type(gtk::StackTransitionType::None);
+        let rendered = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        rendered.set_valign(gtk::Align::Start);
+        let rendered_scroll = gtk::ScrolledWindow::new();
+        rendered_scroll.set_hexpand(true);
+        rendered_scroll.set_vexpand(true);
+        rendered_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        rendered_scroll.set_child(Some(&rendered));
+
+        // The Undo/Redo pair — built before the doc (fields),
+        // packed into the header below.
+        let undo_button = gtk::Button::from_icon_name("edit-undo-symbolic");
+        i18n::tooltip(&undo_button, "Undo (Ctrl+Z)");
+        undo_button.set_sensitive(false);
+        let redo_button = gtk::Button::from_icon_name("edit-redo-symbolic");
+        i18n::tooltip(&redo_button, "Redo (Ctrl+Shift+Z)");
+        redo_button.set_sensitive(false);
+
+        // The Plan toggle — built before the doc (field),
+        // packed into the header below.
+        let plan_toggle = gtk::ToggleButton::new();
+        i18n::toggle(&plan_toggle, "Plan");
+        i18n::tooltip(
+            &plan_toggle,
+            "Describe changes for the whole document (Ctrl+Shift+I)",
+        );
+
+        let doc = Rc::new(EditorDoc {
+            window: window.clone(),
+            toast: adw::ToastOverlay::new(),
+            stack,
+            rendered,
+            notebook,
+            tabs: Rc::new(RefCell::new(Vec::new())),
+            undo_button: undo_button.clone(),
+            redo_button: redo_button.clone(),
+            instruct_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
+            instruct_entry: gtk::Entry::new(),
+            instruct_status: gtk::Label::new(None),
+            instruct_preview: gtk::Label::new(None),
+            plan_preview: gtk::Label::new(None),
+            propose_button: gtk::Button::new(),
+            diff_panel: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            diff_rows: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            proposal: Rc::new(RefCell::new(None)),
+            applying: Rc::new(Cell::new(false)),
+            inflight: Rc::new(Cell::new(false)),
+            plan_mode: Rc::new(Cell::new(false)),
+            plan_toggle: plan_toggle.clone(),
+            plan_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
+            plan_input: gtk::Entry::new(),
+            plan_run: gtk::Button::new(),
+            plan_status: gtk::Label::new(None),
+            plan_panel: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            plan_items: gtk::Box::new(gtk::Orientation::Vertical, 8),
+            plan_apply_all: gtk::Button::new(),
+            plan_edits: Rc::new(RefCell::new(Vec::new())),
+            plan_busy: Rc::new(Cell::new(false)),
+        });
+
+        // The struct-built action buttons carry their translated,
+        // registered labels right after construction.
+        i18n::button(&doc.propose_button, "Propose");
+        i18n::button(&doc.plan_run, "Create plan");
+        i18n::button(&doc.plan_apply_all, "Apply all unique");
+
+        // --- The chrome (the pattern: ToolbarView + HeaderBar as
+        // content). The document actions lead; the view toggle and the
+        // close action trail.
+        let header = adw::HeaderBar::new();
+        let open_button = gtk::Button::from_icon_name("folder-open-symbolic");
+        i18n::tooltip(&open_button, "Open file\u{2026}");
+        let save_button = gtk::Button::from_icon_name("document-save-symbolic");
+        i18n::tooltip(&save_button, "Save (Ctrl+S)");
+        let save_as_button = gtk::Button::from_icon_name("document-save-as-symbolic");
+        i18n::tooltip(&save_as_button, "Save as\u{2026}");
+        let close_button = gtk::Button::from_icon_name("window-close-symbolic");
+        i18n::tooltip(&close_button, "Close editor");
+        let toggle_button = gtk::Button::new();
+        i18n::button(&toggle_button, "Rendered");
+        i18n::tooltip(&toggle_button, "Switch to the rendered view");
+        header.pack_start(&open_button);
+        header.pack_start(&save_button);
+        header.pack_start(&save_as_button);
+        header.pack_start(&undo_button);
+        header.pack_start(&redo_button);
+        header.pack_end(&close_button);
+        header.pack_end(&toggle_button);
+        header.pack_end(&plan_toggle);
+
+        let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&header);
+
+        // The source page: the text surface + the instruct bar + the diff
+        // panel (the editor layout — both bars live BELOW the
+        // text and start hidden).
+        let source_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        source_page.append(&doc.notebook);
+        build_instruct_bar(&doc);
+        source_page.append(&doc.instruct_bar);
+        let (accept_button, reject_button) = build_diff_panel(&doc);
+        source_page.append(&doc.diff_panel);
+        // The plan surfaces: the instruction bar and the
+        // checklist — the layout, both below the text.
+        build_plan_ui(&doc);
+        source_page.append(&doc.plan_bar);
+        source_page.append(&doc.plan_panel);
+
+        doc.stack.add_named(&source_page, Some("source"));
+        doc.stack.add_named(&rendered_scroll, Some("rendered"));
+        doc.stack.set_visible_child_name("source");
+
+        doc.toast.set_child(Some(&doc.stack));
+        toolbar.set_content(Some(&doc.toast));
+        window.set_content(Some(&toolbar));
+
+        // The view toggle: switching to Rendered rebuilds the
+        // widget tree from the current buffer; switching back shows the
+        // untouched source. The button label states the NEXT view.
+        let toggle_for_handler = toggle_button.clone();
+        let doc_for_toggle = doc.clone();
+        toggle_button.connect_clicked(move |button| {
+            let current = doc_for_toggle
+                .stack
+                .visible_child_name()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "source".to_string());
+            if current == "source" {
+                let source = match current_text(&doc_for_toggle) {
+                    Some(source) => source,
+                    None => return,
+                };
+                let blocks = render::parse_markdown(&source);
+                let fresh = render::build_rendered(&blocks);
+                // Drop the previous rendered tree first (a rebuild must
+                // not append onto the old one — the toggle is idempotent).
+                while let Some(old) = doc_for_toggle.rendered.first_child() {
+                    doc_for_toggle.rendered.remove(&old);
+                }
+                while let Some(child) = fresh.first_child() {
+                    fresh.remove(&child);
+                    doc_for_toggle.rendered.append(&child);
+                }
+                doc_for_toggle.stack.set_visible_child_name("rendered");
+                i18n::button(button, "Source");
+                i18n::tooltip(button, "Switch back to the source editor");
+                eprintln!(
+                    "[re-gestalt] editor: rendered view ({} blocks)",
+                    blocks.len()
+                );
+            } else {
+                doc_for_toggle.stack.set_visible_child_name("source");
+                i18n::button(&toggle_for_handler, "Rendered");
+                i18n::tooltip(&toggle_for_handler, "Switch to the rendered view");
+            }
+        });
+
+        // --- Instruct → propose → diff → accept/reject. The AI
+        // round-trip runs on relm4's tokio runtime (relm4::spawn — the
+        // bridge, measured: reqwest needs the tokio reactor, glib's
+        // spawn_local has none); the RESULT crosses to the main thread
+        // over an mpsc channel a glib timeout drains (glib 0.22 removed
+        // MainContext::channel — measured; this is the tray's pattern,
+        // the same cross-thread rule: only main-context code touches the
+        // Rc widgets).
+        // The tab index travels with the result: a proposal
+        // belongs to the document it was proposed on — landing after a
+        // tab switch is stale, dropped rather than spliced.
+        let (tx, rx) = std::sync::mpsc::channel::<ProposeMsg>();
+        {
+            let doc = doc.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                while let Ok((outcome, start, end, tab_index)) = rx.try_recv() {
+                    doc.inflight.set(false);
+                    doc.propose_button.set_sensitive(true);
+                    doc.instruct_preview.set_visible(false);
+                    if doc.notebook.current_page() != tab_index {
+                        eprintln!("[re-gestalt] editor: proposal for another tab \u{2014} dropped");
+                        continue;
+                    }
+                    match outcome {
+                        Ok(proposal) => {
+                            let pending = PendingProposal {
+                                replacement: proposal.replacement,
+                                diff: proposal.diff,
+                                start,
+                                end,
+                            };
+                            eprintln!(
+                                "[re-gestalt] editor: proposal for offsets {start}..{end} ({} hunks)",
+                                pending.diff.len()
+                            );
+                            render_diff(&doc, &pending);
+                            *doc.proposal.borrow_mut() = Some(pending);
+                            doc.diff_panel.set_visible(true);
+                            set_instruct_status(&doc, "", false);
+                        }
+                        Err(e) => {
+                            // The edit contract's explicit failure case:
+                            // the model produced no usable JSON
+                            // object — name it, never guess. Other
+                            // errors (network, API) show verbatim.
+                            let text = if e.contains(ai::INVALID_EDIT_RESPONSE) {
+                                i18n::msg(
+                                    "The AI returned no usable edit proposal \u{2014} try a clearer instruction.",
+                                )
+                            } else {
+                                e
+                            };
+                            eprintln!("[re-gestalt] editor: propose failed: {text}");
+                            set_instruct_status(&doc, &text, true);
+                        }
+                    }
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        }
+
+        // The live deltas ride their OWN channel into the preview
+        // label (the same tray bridge). One channel per flow for the
+        // window's lifetime — the label is CLEARED at each round start,
+        // so rounds never mix.
+        let (idelta_tx, idelta_rx) = std::sync::mpsc::channel::<String>();
+        {
+            let doc = doc.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                while let Ok(chunk) = idelta_rx.try_recv() {
+                    let text = format!("{}{}", doc.instruct_preview.text(), chunk);
+                    doc.instruct_preview.set_text(&text);
+                    doc.instruct_preview.set_visible(true);
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        }
+
+        let idelta_for_propose = idelta_tx.clone();
+        let doc_for_propose = doc.clone();
+        let tx_for_propose = tx.clone();
+        let propose = move |doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<ProposeMsg>| {
+            if doc.inflight.get() {
+                return; // one round at a time (the `proposing` guard)
+            }
+            let instruction = doc.instruct_entry.text().trim().to_string();
+            if instruction.is_empty() {
+                return;
+            }
+            // Buffer iter offsets are CHARACTER offsets (gtk semantics —
+            // measured 2026-12-16), so the content windows below are cut
+            // in the char domain too.
+            let tab = match current_tab(doc) {
+                Some(tab) => tab,
+                None => return,
+            };
+            let tab_index = doc.notebook.page_num(&tab.page);
+            let (sel_start, sel_end) = match tab.buffer.selection_bounds() {
+                Some((s, e)) if e.offset() > s.offset() => {
+                    (s.offset() as usize, e.offset() as usize)
+                }
+                _ => return, // no selection: the bar could not be shown anyway
+            };
+            let chars: Vec<char> = buffer_text(&tab.buffer).chars().collect();
+            if sel_end > chars.len() {
+                return; // the buffer moved under us — drop, never guess
+            }
+            let selection: String = chars[sel_start..sel_end].iter().collect();
+            let content: String = chars.iter().collect();
+            let (before, after) = context_around(&content, sel_start, sel_end);
+            doc.inflight.set(true);
+            doc.propose_button.set_sensitive(false);
+            set_instruct_status(doc, "Asking the AI\u{2026}", false);
+            doc.instruct_preview.set_text("");
+            doc.instruct_preview.set_visible(false);
+            // The config comes from the store (GSettings, JSON
+            // fallback) — same bridge as the instruct bar; without a
+            // key the round still fails honestly in the status line.
+            let config = crate::settings::Store::open().ai_config();
+            let tx = tx.clone();
+            // Stream the suggestion live into the preview.
+            let delta_tx = idelta_for_propose.clone();
+            relm4::spawn(async move {
+                let outcome = ai::propose_edit_stream(
+                    &config,
+                    &selection,
+                    &before,
+                    &after,
+                    &instruction,
+                    Some(delta_tx),
+                )
+                .await;
+                let _ = tx.send((outcome, sel_start, sel_end, tab_index));
+            });
+        };
+        let propose_for_button = propose.clone();
+        doc.propose_button.connect_clicked(move |_| {
+            propose_for_button(&doc_for_propose, &tx_for_propose);
+        });
+        let doc_for_enter = doc.clone();
+        let tx_for_enter = tx.clone();
+        let propose_for_keys = propose.clone();
+        let propose_for_enter = propose;
+        doc.instruct_entry.connect_activate(move |_| {
+            // Enter in the instruction entry = the same propose (the
+            // form submit).
+            propose_for_enter(&doc_for_enter, &tx_for_enter);
+        });
+
+        // Accept: splice EXACTLY the captured range (a later selection
+        // never redirects it), then caret after the replacement. Reject:
+        // change nothing.
+        let doc_for_accept = doc.clone();
+        accept_button.connect_clicked(move |_| accept_proposal(&doc_for_accept));
+        let doc_for_reject = doc.clone();
+        reject_button.connect_clicked(move |_| {
+            drop_proposal(&doc_for_reject);
+        });
+
+        // Undo/Redo: the header pair and the accelerators below
+        // drive the CURRENT tab's snapshot stack.
+        let doc_for_undo = doc.clone();
+        undo_button.connect_clicked(move |_| undo_tab(&doc_for_undo));
+        let doc_for_redo = doc.clone();
+        redo_button.connect_clicked(move |_| redo_tab(&doc_for_redo));
+
+        // The has-selection reveal (the hasSelection bar) is wired
+        // per TAB now (add_tab) — only the current tab's selection
+        // shows the shared bar.
+
+        // --- Plan mode. The checklist: per-edit status chip,
+        // per-edit diff, accept/reject, apply-all-unique. Every apply
+        // goes THROUGH the resolver against the CURRENT text (never a
+        // stored range) and re-resolves the remaining anchors — a stale
+        // anchor surfaces as unclear instead of corrupting the text
+        // ("stale anchors stay unclear").
+        let (plan_tx, plan_rx) = std::sync::mpsc::channel::<PlanMsg>();
+        // The plan round streams into the plan bar's preview.
+        let (pdelta_tx, pdelta_rx) = std::sync::mpsc::channel::<String>();
+        {
+            let doc = doc.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                while let Ok(chunk) = pdelta_rx.try_recv() {
+                    let text = format!("{}{}", doc.plan_preview.text(), chunk);
+                    doc.plan_preview.set_text(&text);
+                    doc.plan_preview.set_visible(true);
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        }
+        {
+            let doc = doc.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                while let Ok((outcome, tab_index)) = plan_rx.try_recv() {
+                    doc.plan_busy.set(false);
+                    doc.plan_preview.set_visible(false);
+                    if doc.notebook.current_page() != tab_index {
+                        eprintln!("[re-gestalt] editor: plan for another tab \u{2014} dropped");
+                        continue;
+                    }
+                    match outcome {
+                        Ok(edits) => {
+                            eprintln!(
+                                "[re-gestalt] editor: plan resolved ({} edits, {} unique)",
+                                edits.len(),
+                                edits.iter().filter(|e| e.status == "unique").count()
+                            );
+                            *doc.plan_edits.borrow_mut() = edits;
+                            render_plan(&doc);
+                        }
+                        Err(e) => {
+                            let text = if e.contains(ai::INVALID_EDIT_RESPONSE) {
+                                i18n::msg(
+                                    "The AI returned no usable edit proposal \u{2014} try a clearer instruction.",
+                                )
+                            } else {
+                                e
+                            };
+                            eprintln!("[re-gestalt] editor: plan failed: {text}");
+                            set_plan_status(&doc, &text, true);
+                            render_plan(&doc);
+                        }
+                    }
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        }
+
+        let doc_for_plan_toggle = doc.clone();
+        let plan_button = plan_toggle.clone();
+        plan_button.connect_toggled(move |button| {
+            let on = button.is_active();
+            doc_for_plan_toggle.plan_mode.set(on);
+            if !on {
+                // Off clears the checklist (the togglePlan contract).
+                doc_for_plan_toggle.plan_edits.borrow_mut().clear();
+                doc_for_plan_toggle.plan_input.set_text("");
+            }
+            render_plan(&doc_for_plan_toggle);
+        });
+
+        let pdelta_for_run = pdelta_tx.clone();
+        let run_plan = move |doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<PlanMsg>| {
+            if doc.plan_busy.get() {
+                return; // one plan round at a time (the planBusy guard)
+            }
+            let instruction = doc.plan_input.text().trim().to_string();
+            if instruction.is_empty() {
+                return;
+            }
+            let tab = match current_tab(doc) {
+                Some(tab) => tab,
+                None => return,
+            };
+            let tab_index = doc.notebook.page_num(&tab.page);
+            let document = buffer_text(&tab.buffer);
+            doc.plan_busy.set(true);
+            doc.plan_run.set_sensitive(false);
+            set_plan_status(doc, "Asking the AI\u{2026}", false);
+            doc.plan_preview.set_text("");
+            doc.plan_preview.set_visible(false);
+            // The config comes from the store (GSettings, JSON
+            // fallback) — same bridge as the assistant.
+            let config = crate::settings::Store::open().ai_config();
+            let tx = tx.clone();
+            // Stream the plan live into the preview.
+            let delta_tx = pdelta_for_run.clone();
+            relm4::spawn(async move {
+                let outcome =
+                    ai::propose_plan_stream(&config, &document, &instruction, Some(delta_tx)).await;
+                let _ = tx.send((outcome, tab_index));
+            });
+            render_plan(doc); // re-paint the busy sensitivity
+        };
+        let run_for_button = run_plan.clone();
+        let doc_for_plan_run = doc.clone();
+        let plan_tx_for_run = plan_tx.clone();
+        doc.plan_run.connect_clicked(move |_| {
+            run_for_button(&doc_for_plan_run, &plan_tx_for_run);
+        });
+        let doc_for_plan_enter = doc.clone();
+        let plan_tx_for_enter = plan_tx;
+        let run_for_enter = run_plan;
+        doc.plan_input.connect_activate(move |_| {
+            // Enter in the plan instruction = Create plan (the
+            // form submit).
+            run_for_enter(&doc_for_plan_enter, &plan_tx_for_enter);
+        });
+
+        let doc_for_apply_all = doc.clone();
+        doc.plan_apply_all
+            .connect_clicked(move |_| apply_all_unique(&doc_for_apply_all));
+
+        // Tab switching: the window-level AI surfaces belong to
+        // the document they were resolved against — switching drops them
+        // (the same staleness rule as any edit), and the title follows the
+        // incoming tab. (Inside switch-page `current_page()` is STILL the
+        // old page — measured; the signal hands out the incoming index.)
+        let doc_for_switch = doc.clone();
+        doc.notebook.connect_switch_page(move |_nb, _page, num| {
+            let doc = &doc_for_switch;
+            if doc.proposal.borrow().is_some() {
+                drop_proposal(doc);
+            }
+            if !doc.plan_edits.borrow().is_empty() {
+                doc.plan_edits.borrow_mut().clear();
+                render_plan(doc);
+            }
+            set_instruct_status(doc, "", false);
+            doc.instruct_bar.set_visible(false);
+            if let Some(tab) = doc.tabs.borrow().get(num as usize).cloned() {
+                apply_editor_title(doc, tab.path.borrow().as_deref(), tab.dirty.get());
+            }
+            // Undo/Redo are PER TAB — the incoming tab's stacks
+            // drive the buttons.
+            refresh_undo_ui(doc);
+        });
+
+        // The first tab: the window always shows at least one document
+        // (a blank Untitled carries the placeholder hint; close_tab_now
+        // keeps that invariant when the last tab goes).
+        add_tab(&doc, None, "");
+
+        // --- The actions. Open routes through the decision table
+        // (open_target): an already-open file SWITCHES to its tab, the
+        // current blank tab loads it IN PLACE, otherwise a new tab opens.
+        // No discard guard is needed — a dirty document is never
+        // overwritten (the confirmDiscard contract survives as the
+        // tab close + window close guards).
+        let doc_for_open = doc.clone();
+        open_button.connect_clicked(move |_| {
+            let doc_for_result = doc_for_open.clone();
+            let chooser_parent = doc_for_result.window.clone();
+            editor::present_open_chooser(&chooser_parent, move |outcome| match outcome {
+                Ok(Some(file)) => {
+                    eprintln!(
+                        "[re-gestalt] editor: opened {} ({} characters)",
+                        file.path,
+                        file.content.chars().count()
+                    );
+                    let paths: Vec<Option<String>> = doc_for_result
+                        .tabs
+                        .borrow()
+                        .iter()
+                        .map(|t| t.path.borrow().clone())
+                        .collect();
+                    // Untitled + clean means empty (a load always carries
+                    // a path, typing always marks dirty).
+                    let current_blank = current_tab(&doc_for_result)
+                        .is_some_and(|t| t.path.borrow().is_none() && !t.dirty.get());
+                    match open_target(&paths, &file.path, current_blank) {
+                        OpenTarget::Switch(index) => {
+                            doc_for_result.notebook.set_current_page(Some(index as u32));
+                        }
+                        OpenTarget::InPlace => {
+                            if let Some(tab) = current_tab(&doc_for_result) {
+                                set_document(&doc_for_result, &tab, Some(file.path), &file.content);
+                            }
+                        }
+                        OpenTarget::New => {
+                            add_tab(&doc_for_result, Some(file.path), &file.content);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => present_error(&doc_for_result.window, "Could not open", &e),
+            });
+        });
+
+        let doc_for_save = doc.clone();
+        save_button.connect_clicked(move |_| save_document(&doc_for_save));
+        let doc_for_save_as = doc.clone();
+        save_as_button.connect_clicked(move |_| {
+            if let Some(content) = current_text(&doc_for_save_as) {
+                present_save_as(&doc_for_save_as, content);
+            }
+        });
+
+        // Close = hide (never destroy — the same document is waiting on
+        // the next tray "Editor"). Dirty first asks (the discard guard);
+        // the header button routes through the same guarded close.
+        let doc_for_close = doc.clone();
+        window.connect_close_request(move |win| {
+            let doc = doc_for_close.clone();
+            let win = win.clone();
+            let dirty = any_dirty(&doc);
+            confirm_discard(&doc.window, dirty, move || {
+                eprintln!("[re-gestalt] editor: window hidden");
+                win.hide();
+            });
+            // Stop either way: the default destroy never runs — the guard
+            // (or its cancel) decides.
+            Propagation::Stop
+        });
+        let win_for_button = window.clone();
+        close_button.connect_clicked(move |_| win_for_button.close());
+
+        // Ctrl+S (the editor accelerator; Ctrl+Shift+S = save-as —
+        // the same pair everywhere). The keyvals resolve once (gdk4 0.11:
+        // the key constants module is private).
+        let key_s = gtk::gdk::Key::from_name("s");
+        let key_upper_s = gtk::gdk::Key::from_name("S");
+        let key_z = gtk::gdk::Key::from_name("z");
+        let key_upper_z = gtk::gdk::Key::from_name("Z");
+        let key_y = gtk::gdk::Key::from_name("y");
+        let key_upper_y = gtk::gdk::Key::from_name("Y");
+        let key_t = gtk::gdk::Key::from_name("t");
+        let key_upper_t = gtk::gdk::Key::from_name("T");
+        let key_w = gtk::gdk::Key::from_name("w");
+        let key_upper_w = gtk::gdk::Key::from_name("W");
+        let key_i = gtk::gdk::Key::from_name("i");
+        let key_upper_i = gtk::gdk::Key::from_name("I");
+        let key_a = gtk::gdk::Key::from_name("a");
+        let key_upper_a = gtk::gdk::Key::from_name("A");
+        let tx_for_keys = tx.clone();
+        let doc_for_keys = doc.clone();
+        let key_controller = gtk::EventControllerKey::new();
+        key_controller.connect_key_pressed(move |_ctrl, key, _code, state| {
+            let control = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            let is_s = key_s.is_some_and(|k| k == key) || key_upper_s.is_some_and(|k| k == key);
+            if control && is_s {
+                if state.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+                    if let Some(content) = current_text(&doc_for_keys) {
+                        present_save_as(&doc_for_keys, content);
+                    }
+                } else {
+                    save_document(&doc_for_keys);
+                }
+                Propagation::Stop
+            } else if control
+                && (key_z.is_some_and(|k| k == key) || key_upper_z.is_some_and(|k| k == key))
+            {
+                // Ctrl+Z = undo, Ctrl+Shift+Z = redo (the editor
+                // accelerator pair).
+                if state.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+                    redo_tab(&doc_for_keys);
+                } else {
+                    undo_tab(&doc_for_keys);
+                }
+                Propagation::Stop
+            } else if control
+                && (key_y.is_some_and(|k| k == key) || key_upper_y.is_some_and(|k| k == key))
+            {
+                redo_tab(&doc_for_keys);
+                Propagation::Stop
+            } else if control
+                && (key_t.is_some_and(|k| k == key) || key_upper_t.is_some_and(|k| k == key))
+            {
+                // Ctrl+T = a new blank tab.
+                add_tab(&doc_for_keys, None, "");
+                Propagation::Stop
+            } else if control
+                && (key_w.is_some_and(|k| k == key) || key_upper_w.is_some_and(|k| k == key))
+            {
+                // Ctrl+W closes the CURRENT tab through the SAME dirty
+                // guard as the tab close button (unsaved text is never
+                // dropped silently; the last tab leaves a fresh blank).
+                if let Some(tab) = current_tab(&doc_for_keys) {
+                    let doc_c = doc_for_keys.clone();
+                    let parent = doc_c.window.clone();
+                    let dirty = tab.dirty.get();
+                    confirm_discard(&parent, dirty, move || close_tab_now(&doc_c, &tab));
+                }
+                Propagation::Stop
+            } else if control && key == gtk::gdk::Key::Tab {
+                // Ctrl+Tab / Ctrl+Shift+Tab cycle the tabs (wrap; the
+                // notebook also keeps its Ctrl+Page_Up/Down default).
+                let n = doc_for_keys.notebook.n_pages();
+                if n > 1 {
+                    let cur = doc_for_keys.notebook.current_page().unwrap_or(0);
+                    let next = if state.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+                        (cur + n - 1) % n
+                    } else {
+                        (cur + 1) % n
+                    };
+                    doc_for_keys.notebook.set_current_page(Some(next));
+                }
+                Propagation::Stop
+            } else if control
+                && (key_i.is_some_and(|k| k == key) || key_upper_i.is_some_and(|k| k == key))
+            {
+                if state.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+                    // Ctrl+Shift+I = plan mode: flip the header toggle
+                    // (its toggled handler reveals the bar exactly like
+                    // a click) and focus the input.
+                    doc_for_keys.plan_toggle.set_active(true);
+                    doc_for_keys.plan_input.grab_focus();
+                } else {
+                    // Ctrl+I = instruct: reveal the bar (writing the
+                    // instruction first is fine) and focus the entry.
+                    doc_for_keys.instruct_bar.set_visible(true);
+                    doc_for_keys.instruct_entry.grab_focus();
+                }
+                Propagation::Stop
+            } else if control && key == gtk::gdk::Key::Return {
+                // Ctrl+Enter = propose from anywhere (Enter in the
+                // entry runs the same closure).
+                propose_for_keys(&doc_for_keys, &tx_for_keys);
+                Propagation::Stop
+            } else if state.contains(gtk::gdk::ModifierType::ALT_MASK)
+                && !control
+                && (key_y.is_some_and(|k| k == key) || key_upper_y.is_some_and(|k| k == key))
+            {
+                // Alt+Y accepts a PENDING proposal (the Ctrl+Y redo
+                // branch runs first, so the two never collide).
+                if doc_for_keys.proposal.borrow().is_some() {
+                    accept_proposal(&doc_for_keys);
+                }
+                Propagation::Stop
+            } else if key == gtk::gdk::Key::Escape {
+                // Escape rejects what is on screen: the pending proposal
+                // first, then the plan checklist. With neither, the key
+                // is the user's.
+                if doc_for_keys.proposal.borrow().is_some() {
+                    drop_proposal(&doc_for_keys);
+                    Propagation::Stop
+                } else if !doc_for_keys.plan_edits.borrow().is_empty() {
+                    doc_for_keys.plan_edits.borrow_mut().clear();
+                    render_plan(&doc_for_keys);
+                    Propagation::Stop
+                } else {
+                    Propagation::Proceed
+                }
+            } else if state.contains(gtk::gdk::ModifierType::ALT_MASK)
+                && !control
+                && (key_a.is_some_and(|k| k == key) || key_upper_a.is_some_and(|k| k == key))
+            {
+                // Alt+A = Apply all unique, gated by the button's own
+                // sensitivity (nothing applicable, nothing happens).
+                if doc_for_keys.plan_apply_all.is_sensitive() {
+                    apply_all_unique(&doc_for_keys);
+                }
+                Propagation::Stop
+            } else {
+                Propagation::Proceed
+            }
+        });
+        window.add_controller(key_controller);
+
+        app.add_window(&window);
+        *state.borrow_mut() = Some(doc);
+        eprintln!("[re-gestalt] editor: window created");
+    }
+
+    // present(): show + raise + focus (the trigger UX).
+    if let Some(doc) = state.borrow().as_ref() {
+        doc.window.present();
+    }
+}
+
+/// The editor window if the window exists yet — main()'s assistant-window
+/// search excludes it (onboarding, assistant and editor are the
+/// three app windows).
+pub fn editor_window(state: &EditorState) -> Option<adw::ApplicationWindow> {
+    state.borrow().as_ref().map(|doc| doc.window.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_around_gives_the_neighbouring_lines() {
+        let content = "a\nb\nSEL\nd\ne\n";
+        let start = content.find("SEL").unwrap();
+        let end = start + 3;
+        let (before, after) = context_around(content, start, end);
+        assert_eq!(before, "a\nb");
+        assert_eq!(
+            after,
+            &content[end..][content[end..].find('\n').unwrap() + 1..]
+        );
+    }
+
+    #[test]
+    fn context_at_the_document_edges_stays_empty_on_that_side() {
+        let content = "SEL first\nsecond\n";
+        let (before, after) = context_around(content, 0, 9);
+        assert_eq!(before, "");
+        assert_eq!(after, "second\n");
+
+        let content = "first\nSEL last";
+        let start = content.find("SEL").unwrap();
+        let (before, after) = context_around(content, start, content.len());
+        assert_eq!(before, "first");
+        assert_eq!(after, "");
+    }
+
+    #[test]
+    fn context_caps_at_ten_lines_per_side() {
+        // 25 lines, the selection on the thirteenth (line index 12): 12
+        // candidate lines per side, the window keeps the ten closest (the
+        // CONTEXT_LINES contract).
+        let lines: Vec<String> = (0..25).map(|i| format!("line{i}")).collect();
+        let content = lines.join("\n") + "\n";
+        let start = content.find("line12").unwrap();
+        let end = start + 6;
+        let (before, after) = context_around(&content, start, end);
+        assert_eq!(
+            before,
+            (2..12)
+                .map(|i| format!("line{i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_eq!(
+            after,
+            (13..23)
+                .map(|i| format!("line{i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        // Exactly ten lines kept per side (the trailing empty split piece
+        // is cut by the cap — the ported shape of the computation).
+        assert_eq!(before.split('\n').count(), 10);
+        assert_eq!(after.split('\n').count(), 10);
+    }
+
+    #[test]
+    fn a_multiline_selection_exposes_only_its_bordering_lines() {
+        let content = "top\none\ntwo\nthree\nbottom\n";
+        let start = content.find("one").unwrap();
+        let end = content.find("three").unwrap() + 5;
+        let (before, after) = context_around(content, start, end);
+        assert_eq!(before, "top");
+        assert_eq!(after, "bottom\n");
+    }
+
+    #[test]
+    fn selection_offsets_are_characters_not_bytes() {
+        // gtk text-buffer offsets count characters — a multibyte line
+        // before the selection must not shift the window (the char-domain
+        // contract of context_around). The literals stay as \u escapes so
+        // the language audit (AGENTS.md) sees no raw non-ASCII in source.
+        let content = "\u{e4}\u{f6}\u{fc} \u{2014} \u{fc}\u{2026}\nSEL\nend\n";
+        let start = "\u{e4}\u{f6}\u{fc} \u{2014} \u{fc}\u{2026}\n"
+            .chars()
+            .count();
+        let end = start + 3;
+        let (before, after) = context_around(content, start, end);
+        assert_eq!(before, "\u{e4}\u{f6}\u{fc} \u{2014} \u{fc}\u{2026}");
+        assert_eq!(after, "end\n");
+    }
+
+    #[test]
+    fn title_shows_the_file_name_not_the_directory() {
+        assert_eq!(
+            editor_title(Some("/home/user/notes/todo.md"), false),
+            "todo.md \u{2014} re.gestalt Editor"
+        );
+    }
+
+    #[test]
+    fn title_marks_unsaved_changes() {
+        assert_eq!(
+            editor_title(Some("a.md"), true),
+            "a.md \u{2022} \u{2014} re.gestalt Editor"
+        );
+    }
+
+    #[test]
+    fn title_falls_back_to_untitled() {
+        assert_eq!(
+            editor_title(None, false),
+            "Untitled \u{2014} re.gestalt Editor"
+        );
+        assert!(editor_title(None, true).starts_with("Untitled \u{2022}"));
+    }
+
+    #[test]
+    fn save_target_writes_a_known_path_choosers_the_unknown_one() {
+        match save_target(Some("/tmp/x.md")) {
+            SaveTarget::Write(p) => assert_eq!(p, "/tmp/x.md"),
+            SaveTarget::SaveAs => panic!("known path must write directly"),
+        }
+        assert!(matches!(save_target(None), SaveTarget::SaveAs));
+    }
+
+    #[test]
+    fn tab_strip_label_shows_the_name_and_the_dirty_dot() {
+        assert_eq!(tab_label_text(Some("/tmp/todo.md"), false), "todo.md");
+        assert_eq!(
+            tab_label_text(Some("/tmp/todo.md"), true),
+            "todo.md \u{2022}"
+        );
+        assert_eq!(tab_label_text(None, false), "Untitled");
+        // Never the directory (the window title rule, same on the strip).
+        assert!(!tab_label_text(Some("/home/user/x/y.md"), false).contains('/'));
+    }
+
+    #[test]
+    fn a_gate_snapshot_clears_the_redo_branch() {
+        let mut stack = SnapshotStack::default();
+        stack.gate("v1".to_string());
+        assert_eq!(stack.undo("v2".to_string()), Some("v1".to_string()));
+        assert_eq!(stack.redo.as_slice(), &["v2".to_string()]);
+        // A fresh change forks the text: the redo branch is dead.
+        stack.gate("typed".to_string());
+        assert!(stack.redo.is_empty());
+        assert_eq!(stack.undo("typed2".to_string()), Some("typed".to_string()));
+    }
+
+    #[test]
+    fn the_snapshot_history_is_bounded_but_keeps_the_recent_states() {
+        let mut stack = SnapshotStack::default();
+        for i in 0..(SNAPSHOT_CAP + 25) {
+            stack.gate(format!("v{i}"));
+        }
+        assert_eq!(stack.undo.len(), SNAPSHOT_CAP);
+        // The OLDEST entries fell off; the recent states are intact.
+        assert_eq!(
+            stack.undo(SNAPSHOT_CAP.to_string()),
+            Some(format!("v{}", SNAPSHOT_CAP + 24))
+        );
+    }
+
+    #[test]
+    fn opening_a_file_switches_reuses_blank_or_opens_new() {
+        let paths = vec![Some("/a.md".to_string()), None, Some("/b.md".to_string())];
+        // Already open: the existing tab wins, never a second copy.
+        assert!(matches!(
+            open_target(&paths, "/b.md", false),
+            OpenTarget::Switch(2)
+        ));
+        // The current tab is the blank start tab: load in place (no tab
+        // spam from the first Open).
+        assert!(matches!(
+            open_target(&paths, "/c.md", true),
+            OpenTarget::InPlace
+        ));
+        // Anything else: a new tab.
+        assert!(matches!(
+            open_target(&paths, "/c.md", false),
+            OpenTarget::New
+        ));
+    }
+}

@@ -1,0 +1,477 @@
+// The native settings store.
+//
+// Primary backend: **GSettings** with the app's OWN schema (data/
+// com.gestalt.re.gschema.xml), compiled by build.rs and EMBEDDED in the
+// binary. The app is unpackaged (no root, nothing installed under
+// /usr/share/glib-2.0/schemas), so the schema cannot be registered
+// system-wide; instead the compiled blob is materialized to a per-user
+// cache dir at startup and the schema source is loaded from there
+// (measured gio 0.22 API: `SettingsSchemaSource::from_directory` +
+// `lookup` + `Settings::new_full` — the wrapper has no
+// `new_from_gvariant`). Writes land in dconf, reads see them from every
+// later process.
+//
+// Fallback (the contract, kept until the GSettings path is
+// designer-verified): the interim JSON file in the XDG config dir
+// (`~/.config/com.gestalt.re/settings.json`). If the embedded schema or
+// the backend cannot be opened, every get/set keeps working on the
+// JSON file — behavior unchanged, never a silent data loss. When the
+// GSettings path works, the one migration the interim store still owns
+// is carried over: a completed first run recorded in the JSON file is
+// copied into dconf (the onboarding must not reappear because of the
+// migration).
+//
+// Deliberately NOT the original settings.json (its data dir): the
+// original app owns that file and rewrites it from its in-memory map —
+// two writers would clobber each other (the reasoning holds).
+// The API key stays plaintext here — the SAME posture as the original
+// store (keychain integration is a separate, open improvement, not
+// something a migration changes silently).
+
+use gtk4::gio::{self, prelude::*};
+use std::path::{Path, PathBuf};
+
+/// The schema id (and the dconf path under it).
+pub const SCHEMA_ID: &str = "com.gestalt.re";
+
+/// The compiled schema blob, produced by build.rs. Empty when
+/// glib-compile-schemas was unavailable at build time — then every
+/// GSettings attempt fails and the JSON fallback takes over.
+const COMPILED_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/schemas/gschemas.compiled"));
+
+/// Key names (GSettings kebab-case — the dconf-visible spelling; the
+/// schema documents each).
+pub mod keys {
+    pub const API_ENDPOINT: &str = "api-endpoint";
+    pub const API_KEY: &str = "api-key";
+    pub const MODEL: &str = "model";
+    pub const TEMPERATURE: &str = "temperature";
+    pub const MAX_TOKENS: &str = "max-tokens";
+    pub const LANGUAGE: &str = "language";
+    pub const AUTO_LAUNCH: &str = "auto-launch";
+    pub const FIRST_RUN_COMPLETED: &str = "first-run-completed";
+    pub const DEBUG_LOGGING: &str = "debug-logging";
+}
+
+/// The store: GSettings when the schema + backend resolve, otherwise
+/// the interim JSON file. Callers never branch on the backend.
+#[derive(Clone)]
+pub enum Store {
+    GSettings(gio::Settings),
+    Json(Option<PathBuf>),
+}
+
+impl Store {
+    /// Open the best available backend (never fails — the fallback is
+    /// the point). A GSettings store also carries the first-run value
+    /// over from the interim JSON file when needed.
+    pub fn open() -> Store {
+        match gsettings_store() {
+            Some(settings) => {
+                migrate_first_run_from_json(&settings);
+                Store::GSettings(settings)
+            }
+            None => Store::Json(crate::config_dir().map(|dir| dir.join("settings.json"))),
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Store::GSettings(_) => "gsettings",
+            Store::Json(_) => "json",
+        }
+    }
+
+    pub fn bool(&self, key: &str) -> Option<bool> {
+        match self {
+            Store::GSettings(s) => Some(s.boolean(key)),
+            Store::Json(Some(path)) => json_bool_at(path, key),
+            Store::Json(None) => None,
+        }
+    }
+
+    pub fn set_bool(&self, key: &str, value: bool) -> Result<(), String> {
+        match self {
+            Store::GSettings(s) => s
+                .set_boolean(key, value)
+                .map_err(|e| format!("gsettings set {key}: {e}")),
+            Store::Json(Some(path)) => json_set_bool_at(path, key, value),
+            Store::Json(None) => Err("no config dir".to_string()),
+        }
+    }
+
+    pub fn string(&self, key: &str) -> Option<String> {
+        match self {
+            Store::GSettings(s) => Some(s.string(key).to_string()),
+            Store::Json(Some(path)) => json_string_at(path, key),
+            Store::Json(None) => None,
+        }
+    }
+
+    pub fn set_string(&self, key: &str, value: &str) -> Result<(), String> {
+        match self {
+            Store::GSettings(s) => s
+                .set_string(key, value)
+                .map_err(|e| format!("gsettings set {key}: {e}")),
+            Store::Json(Some(path)) => json_set_string_at(path, key, value),
+            Store::Json(None) => Err("no config dir".to_string()),
+        }
+    }
+
+    /// Watch one string key for changes (GSettings only — the JSON
+    /// fallback has no change signal; the return says whether the watch
+    /// is live). The live locale switch rides this.
+    pub fn watch_string(&self, key: &str, f: impl Fn(&str) + 'static) -> bool {
+        match self {
+            Store::GSettings(s) => {
+                // The signal detail is an 'a str the signature never
+                // copies — leaking the (one-time, startup) key keeps it
+                // alive for the connection's lifetime.
+                let detail: &'static str = Box::leak(key.to_string().into_boxed_str());
+                // The handler holds its own Settings reference: the
+                // connection lives ON the settings object, so the object
+                // must outlive it — a caller that drops its Store keeps
+                // watching (this watch is app-level by design: the
+                // cycle leaks for the process lifetime, deliberately).
+                let keeper = s.clone();
+                s.connect_changed(Some(detail), move |_, _| {
+                    // The GSettings read never fails on a schema key
+                    // (the schema default answers before any write).
+                    f(&keeper.string(detail))
+                });
+                true
+            }
+            Store::Json(_) => false,
+        }
+    }
+
+    /// Typed numeric reads (the schema stores `temperature` as `d` and
+    /// `max-tokens` as `u` — a string read on those keys would glib-
+    // critical, so the type is respected per backend).
+    /// Write a double key (the settings dialog's temperature).
+    pub fn set_number(&self, key: &str, value: f64) -> Result<(), String> {
+        match self {
+            Store::GSettings(s) => s
+                .set_double(key, value)
+                .map_err(|e| format!("gsettings set {key}: {e}")),
+            Store::Json(Some(path)) => json_set_number_at(path, key, value),
+            Store::Json(None) => Err("no config dir".to_string()),
+        }
+    }
+
+    /// Write an unsigned integer key (max tokens).
+    pub fn set_uint(&self, key: &str, value: u32) -> Result<(), String> {
+        match self {
+            Store::GSettings(s) => s
+                .set_uint(key, value)
+                .map_err(|e| format!("gsettings set {key}: {e}")),
+            Store::Json(Some(path)) => json_set_number_at(path, key, value as f64),
+            Store::Json(None) => Err("no config dir".to_string()),
+        }
+    }
+
+    pub fn number(&self, key: &str) -> Option<f64> {
+        match self {
+            Store::GSettings(s) => Some(s.double(key)),
+            Store::Json(Some(path)) => json_number_at(path, key),
+            Store::Json(None) => None,
+        }
+    }
+
+    pub fn uint(&self, key: &str) -> Option<u32> {
+        match self {
+            Store::GSettings(s) => Some(s.uint(key)),
+            Store::Json(Some(path)) => json_number_at(path, key).map(|v| v as u32),
+            Store::Json(None) => None,
+        }
+    }
+
+    /// The AI config (the `load_config` shape): every field read
+    /// from the store, falling back to the documented default only when
+    /// the store cannot answer at all (no config dir, damaged file).
+    pub fn ai_config(&self) -> crate::ai::AIConfig {
+        let defaults = crate::ai::AIConfig::default();
+        crate::ai::AIConfig {
+            api_endpoint: self
+                .string(keys::API_ENDPOINT)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(defaults.api_endpoint),
+            api_key: self.string(keys::API_KEY).unwrap_or(defaults.api_key),
+            model: self
+                .string(keys::MODEL)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(defaults.model),
+            temperature: self
+                .number(keys::TEMPERATURE)
+                .map(|v| v as f32)
+                .unwrap_or(defaults.temperature),
+            max_tokens: self.uint(keys::MAX_TOKENS).unwrap_or(defaults.max_tokens),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GSettings plumbing
+// ---------------------------------------------------------------------------
+
+/// The per-user cache dir holding the materialized schema. NOT the
+/// config dir — this is regenerable content, not user data.
+fn schema_cache_dir() -> Option<PathBuf> {
+    let cache_home = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(cache_home.join("com.gestalt.re").join("glib-schemas"))
+}
+
+/// Write the embedded blob into the cache dir (atomic; rewritten only
+/// when the content differs — the app updates, the blob changes, the
+/// file follows).
+fn materialize_schema() -> Option<PathBuf> {
+    if COMPILED_SCHEMA.is_empty() {
+        return None;
+    }
+    let dir = schema_cache_dir()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    let target = dir.join("gschemas.compiled");
+    if std::fs::read(&target).ok().as_deref() != Some(COMPILED_SCHEMA) {
+        let tmp = dir.join("gschemas.compiled.tmp");
+        std::fs::write(&tmp, COMPILED_SCHEMA).ok()?;
+        std::fs::rename(&tmp, &target).ok()?;
+    }
+    Some(dir)
+}
+
+fn gsettings_store() -> Option<gio::Settings> {
+    let dir = materialize_schema()?;
+    let source = gio::SettingsSchemaSource::from_directory(&dir, None, false).ok()?;
+    let schema = source.lookup(SCHEMA_ID, true)?;
+    // No path: the schema's own path (/com/gestalt/re/). No backend:
+    // the default (dconf).
+    Some(gio::Settings::new_full(
+        &schema,
+        None::<&gio::SettingsBackend>,
+        None,
+    ))
+}
+
+/// Carry the interim store's first-run completion into dconf — exactly
+/// once per value (only written while dconf still says false).
+fn migrate_first_run_from_json(settings: &gio::Settings) {
+    let Some(path) = crate::config_dir().map(|dir| dir.join("settings.json")) else {
+        return;
+    };
+    if json_bool_at(&path, "first_run_completed") != Some(true) {
+        return;
+    }
+    if settings.boolean(keys::FIRST_RUN_COMPLETED) {
+        return;
+    }
+    match settings.set_boolean(keys::FIRST_RUN_COMPLETED, true) {
+        Ok(()) => eprintln!(
+            "[re-gestalt] settings: first-run completed migrated from the interim JSON store"
+        ),
+        Err(e) => eprintln!("[re-gestalt] settings: first-run migration failed: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON fallback (the interim store's file semantics, unchanged: merged
+// map, atomic temp+rename write, a damaged file reads as empty keys)
+// ---------------------------------------------------------------------------
+
+fn json_map_at(path: &Path) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|content| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&content).ok()
+        })
+        .unwrap_or_default()
+}
+
+fn json_bool_at(path: &Path, key: &str) -> Option<bool> {
+    json_map_at(path).get(key).and_then(|v| v.as_bool())
+}
+
+fn json_number_at(path: &Path, key: &str) -> Option<f64> {
+    let value = json_map_at(path).get(key)?.clone();
+    match value {
+        serde_json::Value::Number(n) => n.as_f64(),
+        // The interim JSON store also held string-typed numbers
+        // (hand-edited "temperature": "0.7") — accept both.
+        serde_json::Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn json_string_at(path: &Path, key: &str) -> Option<String> {
+    json_map_at(path)
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+fn json_write(path: &Path, map: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create config dir: {e}"))?;
+    }
+    let body = serde_json::Value::Object(map.clone()).to_string();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body).map_err(|e| format!("write: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))?;
+    Ok(())
+}
+
+fn json_set_bool_at(path: &Path, key: &str, value: bool) -> Result<(), String> {
+    let mut map = json_map_at(path);
+    map.insert(key.to_string(), serde_json::Value::Bool(value));
+    json_write(path, &map)
+}
+
+fn json_set_number_at(path: &Path, key: &str, value: f64) -> Result<(), String> {
+    let mut map = json_map_at(path);
+    map.insert(key.to_string(), serde_json::Value::from(value));
+    json_write(path, &map)
+}
+
+fn json_set_string_at(path: &Path, key: &str, value: &str) -> Result<(), String> {
+    let mut map = json_map_at(path);
+    map.insert(
+        key.to_string(),
+        serde_json::Value::String(value.to_string()),
+    );
+    json_write(path, &map)
+}
+
+/// The first-run gate on the JSON fallback (`needs_onboarding`
+/// — `first_run_completed` unset). A missing or unreadable file counts
+/// as a first run: the safe default re-shows onboarding rather than
+/// skipping it on a parse error.
+pub fn needs_onboarding_at(path: &Path) -> bool {
+    json_bool_at(path, "first_run_completed") != Some(true)
+}
+
+/// Complete the first run on the JSON fallback (merges into any
+/// existing file so other keys survive).
+pub fn complete_first_run_at(path: &Path) -> Result<(), String> {
+    json_set_bool_at(path, "first_run_completed", true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("re-gestalt-settings-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // --- the schema itself (compiled by build.rs, loaded from OUT_DIR —
+    // this test IS the schema-validity gate: a broken XML fails here) ---
+
+    #[test]
+    fn the_embedded_schema_compiles_and_carries_every_key_with_the_original_defaults() {
+        assert!(
+            !COMPILED_SCHEMA.is_empty(),
+            "build.rs must compile the schema (glib-compile-schemas must be installed — it is a native build dependency)"
+        );
+        let compiled_dir = Path::new(env!("OUT_DIR")).join("schemas");
+        let source = gio::SettingsSchemaSource::from_directory(&compiled_dir, None, false)
+            .expect("the embedded schema compiles");
+        let schema = source.lookup(SCHEMA_ID, true).expect("schema id resolves");
+        // gio 0.22: SettingsSchema::key panics on a missing key — the
+        // has_key check keeps the failure a test assertion.
+        let key = |name: &str| {
+            assert!(schema.has_key(name), "key {name} exists");
+            schema.key(name).default_value()
+        };
+        assert_eq!(
+            key(keys::API_ENDPOINT).str().unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(key(keys::API_KEY).str().unwrap(), "");
+        assert_eq!(key(keys::MODEL).str().unwrap(), "gpt-4o-mini");
+        assert!((key(keys::TEMPERATURE).get::<f64>().unwrap() - 0.7).abs() < f64::EPSILON);
+        assert_eq!(key(keys::MAX_TOKENS).get::<u32>().unwrap(), 2048);
+        assert_eq!(key(keys::LANGUAGE).str().unwrap(), "system");
+        assert!(key(keys::AUTO_LAUNCH).get::<bool>().unwrap());
+        assert!(!key(keys::FIRST_RUN_COMPLETED).get::<bool>().unwrap());
+    }
+
+    // --- the JSON fallback (the interim store's contract, verbatim) ---
+
+    #[test]
+    fn json_first_run_gate_and_completion() {
+        let path = scratch("first-run").join("settings.json");
+        assert!(needs_onboarding_at(&path), "absent file = first run");
+        std::fs::write(&path, "not json").unwrap();
+        assert!(needs_onboarding_at(&path), "damaged file = first run");
+        std::fs::write(&path, r#"{"first_run_completed": false}"#).unwrap();
+        assert!(needs_onboarding_at(&path));
+        complete_first_run_at(&path).unwrap();
+        assert!(!needs_onboarding_at(&path));
+        // A second completion keeps other keys (the merge contract).
+        std::fs::write(&path, r#"{"model":"m","first_run_completed":true}"#).unwrap();
+        complete_first_run_at(&path).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["model"], "m");
+        assert_eq!(v["first_run_completed"], serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn the_json_fallback_store_round_trips_values_and_builds_the_ai_config() {
+        let dir = scratch("json-store");
+        let path = dir.join("settings.json");
+        let store = Store::Json(Some(path.clone()));
+        assert_eq!(store.string(keys::MODEL), None);
+        store.set_string(keys::MODEL, "gpt-4o").unwrap();
+        store
+            .set_string(keys::API_ENDPOINT, "http://127.0.0.1:1/v1")
+            .unwrap();
+        store.set_bool(keys::FIRST_RUN_COMPLETED, true).unwrap();
+        assert_eq!(store.string(keys::MODEL).as_deref(), Some("gpt-4o"));
+        assert_eq!(store.bool(keys::FIRST_RUN_COMPLETED), Some(true));
+        assert_eq!(store.backend_name(), "json");
+        let config = store.ai_config();
+        assert_eq!(config.model, "gpt-4o");
+        assert_eq!(config.api_endpoint, "http://127.0.0.1:1/v1");
+        // Unset numerics fall back to the documented defaults.
+        assert!((config.temperature - 0.7).abs() < f32::EPSILON);
+        assert_eq!(config.max_tokens, 2048);
+    }
+
+    // --- the migration decision (pure part) ---
+
+    #[test]
+    fn the_migration_reads_the_interim_json_value_it_migrates() {
+        let path = scratch("migrate").join("settings.json");
+        assert_ne!(json_bool_at(&path, "first_run_completed"), Some(true));
+        std::fs::write(&path, r#"{"first_run_completed": true}"#).unwrap();
+        assert_eq!(json_bool_at(&path, "first_run_completed"), Some(true));
+    }
+
+    // --- materialization (cache-dir plumbing, env-isolated) ---
+
+    #[test]
+    fn the_schema_blob_materializes_idempotently() {
+        // XDG_CACHE_HOME is process state — this test only owns it
+        // while it runs (measured fact recorded for the live probe: the
+        // backend resolves these env vars at construction).
+        let dir = scratch("cache");
+        // Edition 2024: env mutation is unsafe (it can race with reader
+        // threads). No other test in this suite touches XDG_CACHE_HOME.
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &dir) };
+        let first = materialize_schema().expect("the embedded blob materializes");
+        let target = first.join("gschemas.compiled");
+        assert_eq!(std::fs::read(&target).unwrap(), COMPILED_SCHEMA);
+        // Second pass must not rewrite (content-equal check).
+        let second = materialize_schema().expect("idempotent");
+        assert_eq!(first, second);
+        assert_eq!(std::fs::read(&target).unwrap(), COMPILED_SCHEMA);
+        unsafe { std::env::remove_var("XDG_CACHE_HOME") };
+    }
+}

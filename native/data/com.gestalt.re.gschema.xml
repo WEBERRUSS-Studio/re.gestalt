@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <!-- The native settings schema. The keys cover every setting the app
+       carries: trigger_key is retired (the trigger is the user's own
+       GNOME shortcut), auto_update has no native equivalent yet, and
+       debug_logging / system_prompt belong to the assistant contract.
+       The API key stays plaintext here — a known improvement point is
+       OS keychain integration, a separate decision rather than something
+       changed silently. -->
+  <schema id="com.gestalt.re" path="/com/gestalt/re/">
+    <key name="api-endpoint" type="s">
+      <default>'https://api.openai.com/v1'</default>
+      <summary>OpenAI-compatible API endpoint</summary>
+    </key>
+    <key name="api-key" type="s">
+      <default>''</default>
+      <summary>API key</summary>
+    </key>
+    <key name="model" type="s">
+      <default>'gpt-4o-mini'</default>
+      <summary>Chat model</summary>
+    </key>
+    <key name="temperature" type="d">
+      <default>0.7</default>
+      <summary>Sampling temperature</summary>
+    </key>
+    <key name="max-tokens" type="u">
+      <default>2048</default>
+      <summary>Max completion tokens</summary>
+    </key>
+    <key name="language" type="s">
+      <default>'system'</default>
+      <summary>UI language (system, en, de, fr, es, it, tr)</summary>
+    </key>
+    <key name="auto-launch" type="b">
+      <default>true</default>
+      <summary>Launch at login (XDG autostart entry)</summary>
+    </key>
+    <key name="debug-logging" type="b">
+      <default>false</default>
+      <summary>Write the debug log to debug_log.json</summary>
+    </key>
+    <key name="first-run-completed" type="b">
+      <default>false</default>
+      <summary>Whether onboarding has been completed</summary>
+    </key>
+  </schema>
+</schemalist>

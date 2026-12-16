@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- re.gestalt app icon: the GNOME accent rounded square carrying three
+       prompt lines — the assistant's text rows, third one short like a caret
+       trail. Hand-drawn, self-authored (no third-party artwork). -->
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="#3584e4"/>
+  <rect x="30" y="38" width="68" height="9" rx="4.5" fill="#ffffff"/>
+  <rect x="30" y="59" width="52" height="9" rx="4.5" fill="#ffffff"/>
+  <rect x="30" y="80" width="34" height="9" rx="4.5" fill="#ffffff"/>
+</svg>

@@ -1,0 +1,355 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: re-gestalt\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"PO-Revision-Date: 2026-12-16 05:00+0100\n"
+"Last-Translator: re-gestalt maintainers\n"
+"Language-Team: re-gestalt <mail@gestalt-ops.com>\n"
+"Language: tr\n"
+"MIME-Version: 1.0\n"
+
+msgid "No text selection detected."
+msgstr "Metin seçimi algılanmadı."
+
+msgid "The copy was empty — select the text, press Ctrl+C, then trigger again."
+msgstr "Kopyalama boştu — metni seçin, Ctrl+C’ye basın ve yeniden tetikleyin."
+
+msgid "Copy the text yourself first."
+msgstr "Önce metni kendin kopyala."
+
+msgid "Select the text, press Ctrl+C in that app, then trigger again."
+msgstr "Metni seçin, o uygulamada Ctrl+C’ye basın, sonra yeniden tetikleyin."
+
+msgid "Error"
+msgstr "Hata"
+
+msgid "From your clipboard ({count} characters)"
+msgstr "Panonuzdan ({count} karakter)"
+
+msgid "Processing…"
+msgstr "İşleniyor…"
+
+msgid "Copied to clipboard"
+msgstr "Panoya kopyalandı"
+
+msgid "Copied to clipboard · {stats}"
+msgstr "Panoya kopyalandı · {stats}"
+
+msgid "The AI request failed — your text selection is unchanged. Check your API settings (provider, model, URL, key) and try again."
+msgstr "Yapay zekâ isteği başarısız oldu — metin seçimin değişmedi. API ayarlarını (sağlayıcı, model, URL, anahtar) kontrol et ve yeniden dene."
+
+msgid "≈ {rate} tok/s"
+msgstr "≈ {rate} tok/s"
+
+msgid "Sending…"
+msgstr "Gönderiliyor…"
+
+msgid "Send"
+msgstr "Gönder"
+
+msgid "Model"
+msgstr "Model"
+
+msgid "Models could not be loaded: {error}"
+msgstr "Modeller yüklenemedi: {error}"
+
+msgid "Dismiss"
+msgstr "Kapat"
+
+msgid "Save Prompt"
+msgstr "İstemi kaydet"
+
+msgid "Prompt Name"
+msgstr "İstem adı"
+
+msgid "Cancel"
+msgstr "İptal"
+
+msgid "Save"
+msgstr "Kaydet"
+
+msgid "Saved Prompts"
+msgstr "Kayıtlı istemler"
+
+msgid "Close"
+msgstr "Kapat"
+
+msgid "No saved prompts yet. Use the first toolbar icon to save the current prompt."
+msgstr "Henüz kayıtlı istem yok. Geçerli istemi kaydetmek için araç çubuğundaki ilk simgeyi kullan."
+
+msgid "Use"
+msgstr "Kullan"
+
+msgid "Delete"
+msgstr "Sil"
+
+msgid "Saved prompts"
+msgstr "Kayıtlı istemler"
+
+msgid "Save prompt"
+msgstr "İstemi kaydet"
+
+msgid "What would you like to do..."
+msgstr "Ne yapmak istersin..."
+
+msgid "Response:"
+msgstr "Yanıt:"
+
+msgid "Clear"
+msgstr "Temizle"
+
+msgid "Copy Response"
+msgstr "Yanıtı kopyala"
+
+msgid "Live output speed while the response streams (≈4 chars per token)"
+msgstr "Yanıt akarken canlı çıktı hızı (token başına ≈4 karakter)"
+
+msgid "Welcome to re.gestalt"
+msgstr "re.gestalt’a hoş geldin"
+
+msgid "Three steps — first, create your shortcut:"
+msgstr "Üç adım — önce kısayolunu oluştur:"
+
+msgid "Create a GNOME custom shortcut (Settings → Keyboard → Custom Shortcuts) with its Command set to:"
+msgstr "Bir GNOME özel kısayolu oluştur (Ayarlar → Klavye → Özel Kısayollar) ve Komut olarak şunu gir:"
+
+msgid "the re-gestalt binary"
+msgstr "re-gestalt programı"
+
+msgid "Select text in any application and copy it (Ctrl+C)."
+msgstr "Herhangi bir uygulamada metin seç ve kopyala (Ctrl+C)."
+
+msgid "Press your shortcut to open the prompt, type your request, press Enter — the answer goes to your clipboard; paste it where you need it."
+msgstr "İstemi açmak için kısayoluna bas, isteğini yaz, Enter’a bas — yanıt panona gider; gerektiği yere yapıştır."
+
+msgid "The tray icon needs the \"AppIndicator Support\" GNOME extension — the shortcut works even without it."
+msgstr "Tepsi simgesi \"AppIndicator Support\" GNOME eklentisini gerektirir — kısayol onsuz da çalışır."
+
+msgid "Get started"
+msgstr "Başla"
+
+msgid "This window appears only on the first run."
+msgstr "Bu pencere yalnızca ilk açılışta görünür."
+
+msgid "Open re.gestalt"
+msgstr "re.gestalt’ı aç"
+
+msgid "Editor"
+msgstr "Düzenleyici"
+
+msgid "Quit"
+msgstr "Çık"
+
+msgid "Untitled"
+msgstr "Adsız"
+
+msgid "{name} •"
+msgstr "{name} •"
+
+msgid "Untitled •"
+msgstr "Adsız •"
+
+msgid "{name} • — re.gestalt Editor"
+msgstr "{name} • — re.gestalt Editor"
+
+msgid "{name} — re.gestalt Editor"
+msgstr "{name} — re.gestalt Editor"
+
+msgid "Untitled • — re.gestalt Editor"
+msgstr "Adsız • — re.gestalt Editor"
+
+msgid "Untitled — re.gestalt Editor"
+msgstr "Adsız — re.gestalt Editor"
+
+msgid "Discard"
+msgstr "Yoksay"
+
+msgid "Discard unsaved changes?"
+msgstr "Kaydedilmemiş değişiklikler yoksayulsun mu?"
+
+msgid "OK"
+msgstr "Tamam"
+
+msgid "Saved"
+msgstr "Kaydedildi"
+
+msgid "Could not save"
+msgstr "Kaydedilemedi"
+
+msgid "Open a Markdown file or start typing…"
+msgstr "Bir Markdown dosyası aç veya yazmaya başla…"
+
+msgid "Close document"
+msgstr "Belgeyi kapat"
+
+msgid "Instruct the AI…"
+msgstr "Yapay zekâya talimat ver…"
+
+msgid "Instruction (Ctrl+I opens, Enter proposes)"
+msgstr "Talimat (Ctrl+I açar, Enter önerir)"
+
+msgid "Proposed change"
+msgstr "Önerilen değişiklik"
+
+msgid "Accept"
+msgstr "Kabul et"
+
+msgid "Accept (Alt+Y)"
+msgstr "Kabul et (Alt+Y)"
+
+msgid "Reject"
+msgstr "Reddet"
+
+msgid "Reject (Esc)"
+msgstr "Reddet (Esc)"
+
+msgid "Describe the changes for the whole document…"
+msgstr "Tüm belge için değişiklikleri tanımlayın…"
+
+msgid "Edit plan"
+msgstr "Değişiklik planı"
+
+msgid "Apply all unique (Alt+A)"
+msgstr "Yalnızca benzersizleri uygula (Alt+A)"
+
+msgid "Unique"
+msgstr "Benzersiz"
+
+msgid "Ambiguous"
+msgstr "Belirsiz"
+
+msgid "Not found"
+msgstr "Bulunamadı"
+
+msgid "Undo (Ctrl+Z)"
+msgstr "Geri al (Ctrl+Z)"
+
+msgid "Redo (Ctrl+Shift+Z)"
+msgstr "Yinele (Ctrl+Shift+Z)"
+
+msgid "Plan"
+msgstr "Plan"
+
+msgid "Describe changes for the whole document (Ctrl+Shift+I)"
+msgstr "Tüm belge için değişiklikleri tanımla (Ctrl+Shift+I)"
+
+msgid "Propose"
+msgstr "Öner"
+
+msgid "Create plan"
+msgstr "Plan oluştur"
+
+msgid "Apply all unique"
+msgstr "Yalnızca benzersizleri uygula"
+
+msgid "Open file…"
+msgstr "Dosya aç…"
+
+msgid "Save (Ctrl+S)"
+msgstr "Kaydet (Ctrl+S)"
+
+msgid "Save as…"
+msgstr "Farklı kaydet…"
+
+msgid "Close editor"
+msgstr "Editörü kapat"
+
+msgid "Rendered"
+msgstr "İşlenmiş"
+
+msgid "Switch to the rendered view"
+msgstr "İşlenmiş görünüme geç"
+
+msgid "Source"
+msgstr "Kaynak"
+
+msgid "Switch back to the source editor"
+msgstr "Kaynak düzenleyiciye dön"
+
+msgid "The AI returned no usable edit proposal — try a clearer instruction."
+msgstr "Yapay zekâ kullanılabilir bir değişiklik önerisi döndürmedi — daha net bir talimat deneyin."
+
+msgid "Asking the AI…"
+msgstr "Yapay zekâya soruluyor…"
+
+msgid "Could not open"
+msgstr "Açılamadı"
+
+msgid "Settings"
+msgstr "Ayarlar"
+
+msgid "System default"
+msgstr "Sistem varsayılanı"
+
+msgid "General"
+msgstr "Genel"
+
+msgid "General Settings"
+msgstr "Genel Ayarlar"
+
+msgid "Language"
+msgstr "Dil"
+
+msgid "GNOME Custom Shortcut"
+msgstr "GNOME Özel Kısayolu"
+
+msgid "Copy the command"
+msgstr "Komutu kopyala"
+
+msgid "Start re.gestalt at login"
+msgstr "re.gestalt’ı oturum açıldığında başlat"
+
+msgid "API"
+msgstr "API"
+
+msgid "AI Provider"
+msgstr "Yapay zekâ sağlayıcısı"
+
+msgid "API Endpoint"
+msgstr "API uç noktası"
+
+msgid "API Key"
+msgstr "API anahtarı"
+
+msgid "Load from API server"
+msgstr "API sunucusundan yükle"
+
+msgid "Loaded models"
+msgstr "Yüklenen modeller"
+
+msgid "Temperature"
+msgstr "Sıcaklık"
+
+msgid "Max Tokens"
+msgstr "Maks. token"
+
+msgid "Manage prompts from the assistant window."
+msgstr "İstemleri yardımcı penceresinden yönetin."
+
+msgid "About"
+msgstr "Hakkında"
+
+msgid "Version {version}"
+msgstr "Sürüm {version}"
+
+msgid "Commit {commit}"
+msgstr "Commit {commit}"
+
+msgid ""
+"AI text assistant for GNOME: copy text, press your shortcut, paste the "
+"answer."
+msgstr "GNOME için yapay zekâ metin yardımcısı: metni kopyala, kısayoluna bas, yanıtı yapıştır."
+
+msgid "Debug Logs"
+msgstr "Hata gönlükleri"
+
+msgid "Refresh"
+msgstr "Yenile"
+
+
+msgid "No logs available."
+msgstr "Kullanılabilir günlük yok."
+
+msgid "Enable debug logging"
+msgstr "Hata günlüğünü etkinleştir"
