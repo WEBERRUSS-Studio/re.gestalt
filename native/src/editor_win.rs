@@ -554,8 +554,8 @@ pub struct EditorDoc {
     instruct_status: gtk::Label,
     /// The LIVE suggestion view — the model's streamed text while
     /// it writes (both edit and plan rounds paint their own preview).
-    instruct_preview: gtk::Label,
-    plan_preview: gtk::Label,
+    instruct_preview: PreviewView,
+    plan_preview: PreviewView,
     propose_button: gtk::Button,
     diff_panel: gtk::Box,
     diff_rows: gtk::Box,
@@ -1555,25 +1555,93 @@ fn build_instruct_bar(doc: &EditorDoc) {
     doc.instruct_bar.append(&doc.instruct_status);
 
     // The live suggestion view: the streamed text while the
-    // model writes — clipped, dim, monospace; extraction still happens
-    // only on completion.
-    style_preview(&doc.instruct_preview);
-    doc.instruct_bar.append(&doc.instruct_preview);
+    // model writes — dim, monospace, multi-line (UX-04); extraction
+    // still happens only on completion.
+    doc.instruct_bar.append(doc.instruct_preview.widget());
 
     doc.instruct_bar.set_visible(false);
 }
 
-/// The streaming preview label shared look.
-fn style_preview(label: &gtk::Label) {
-    label.set_xalign(0.0);
-    // One clipped line (measured: this GTK build has no label max-lines
-    // — set_wrap+set_max_lines unavailable): the live tail of the
-    // model's writing, ellipsized.
-    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    label.set_single_line_mode(true);
-    label.add_css_class("monospace");
-    label.add_css_class("dim-label");
-    label.set_visible(false);
+/// The live streaming preview (UX-04; audit F06): a monospace TextView
+/// in a ScrolledWindow. The single-line ellipsized Label clipped the
+/// tail, so waiting carried no readable signal — especially on a slow
+/// local model. The TextView reads across lines and FOLLOWS THE TAIL as
+/// deltas arrive (unless the user scrolled up — their position is
+/// respected). The ScrolledWindow + max-content-height pattern mirrors
+/// the assistant's response card; the measured constraint was `Label`
+/// max-lines, NOT `TextView`.
+struct PreviewView {
+    scroll: gtk::ScrolledWindow,
+    text: gtk::TextView,
+}
+
+impl PreviewView {
+    fn new() -> Self {
+        let text = gtk::TextView::new();
+        text.set_monospace(true);
+        text.set_editable(false);
+        text.set_cursor_visible(false);
+        text.set_wrap_mode(gtk::WrapMode::WordChar);
+        text.set_top_margin(4);
+        text.set_bottom_margin(4);
+        text.add_css_class("dim-label");
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_max_content_height(120);
+        // Grow with the content up to the cap, then scroll (a short
+        // stream does not waste space; a long one caps at 120px).
+        scroll.set_propagate_natural_height(true);
+        scroll.set_margin_start(12);
+        scroll.set_margin_end(12);
+        scroll.set_child(Some(&text));
+        Self { scroll, text }
+    }
+
+    /// The widget the bar appends (the ScrolledWindow).
+    fn widget(&self) -> &gtk::ScrolledWindow {
+        &self.scroll
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.scroll.set_visible(visible);
+    }
+
+    /// Empty the preview (each round starts clean — the rounds never
+    /// mix, the existing contract).
+    fn clear(&self) {
+        self.text.buffer().set_text("");
+    }
+
+    /// Append a streaming delta at the tail (no scrolling here — the
+    /// pump decides whether to follow the tail, once per tick).
+    fn append_text(&self, delta: &str) {
+        let buf = self.text.buffer();
+        let mut end = buf.end_iter();
+        buf.insert(&mut end, delta);
+    }
+
+    /// Whether the view sits at the bottom (the follow decision): within
+    /// a small threshold — a few px of drift is fine. A view shorter than
+    /// the cap (or not yet mapped) is trivially "at the bottom".
+    fn is_at_bottom(&self) -> bool {
+        match self.text.vadjustment() {
+            Some(adj) => adj.value() + adj.page_size() >= adj.upper() - 8.0,
+            None => true,
+        }
+    }
+
+    /// Scroll to the tail. Deferred one main-loop iteration (0 ms) so the
+    /// buffer's layout has settled and the vadjustment's `upper` reflects
+    /// the new text — the robust GTK auto-scroll pattern (no display to
+    /// measure here; the live feel is the designer's session leg).
+    fn follow_tail(&self) {
+        let text = self.text.clone();
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(0), move || {
+            if let Some(adj) = text.vadjustment() {
+                adj.set_value(adj.upper());
+            }
+        });
+    }
 }
 
 fn set_instruct_status(doc: &EditorDoc, msgid: &str, error: bool) {
@@ -2175,8 +2243,7 @@ fn build_plan_ui(doc: &EditorDoc) {
     doc.plan_status.add_css_class("dim-label");
     doc.plan_status.set_visible(false);
     doc.plan_bar.append(&doc.plan_status);
-    style_preview(&doc.plan_preview);
-    doc.plan_bar.append(&doc.plan_preview);
+    doc.plan_bar.append(doc.plan_preview.widget());
     doc.plan_bar.set_visible(false);
 
     doc.plan_panel.set_margin_start(12);
@@ -2559,8 +2626,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             instruct_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
             instruct_entry: gtk::Entry::new(),
             instruct_status: gtk::Label::new(None),
-            instruct_preview: gtk::Label::new(None),
-            plan_preview: gtk::Label::new(None),
+            instruct_preview: PreviewView::new(),
+            plan_preview: PreviewView::new(),
             propose_button: gtk::Button::new(),
             diff_panel: gtk::Box::new(gtk::Orientation::Vertical, 6),
             diff_rows: gtk::Box::new(gtk::Orientation::Vertical, 0),
@@ -2899,10 +2966,19 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         {
             let doc = doc.clone();
             gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                // Follow the tail unless the user scrolled up (their
+                // position is respected — the plan's edge case). The
+                // decision is made ONCE per tick (before appending), so a
+                // burst of chunks does not fight a stale adjustment.
+                let follow = doc.instruct_preview.is_at_bottom();
+                let mut appended = false;
                 while let Ok(chunk) = idelta_rx.try_recv() {
-                    let text = format!("{}{}", doc.instruct_preview.text(), chunk);
-                    doc.instruct_preview.set_text(&text);
+                    doc.instruct_preview.append_text(&chunk);
                     doc.instruct_preview.set_visible(true);
+                    appended = true;
+                }
+                if appended && follow {
+                    doc.instruct_preview.follow_tail();
                 }
                 gtk::glib::ControlFlow::Continue
             });
@@ -2955,7 +3031,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             doc.inflight.set(true);
             doc.propose_button.set_sensitive(false);
             set_instruct_status(doc, "Asking the AI\u{2026}", false);
-            doc.instruct_preview.set_text("");
+            doc.instruct_preview.clear();
             doc.instruct_preview.set_visible(false);
             // The config comes from the store (GSettings, JSON
             // fallback) — same bridge as the instruct bar; without a
@@ -3024,10 +3100,17 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         {
             let doc = doc.clone();
             gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                // Follow the tail unless the user scrolled up (the same
+                // respect-the-position rule as the instruct preview).
+                let follow = doc.plan_preview.is_at_bottom();
+                let mut appended = false;
                 while let Ok(chunk) = pdelta_rx.try_recv() {
-                    let text = format!("{}{}", doc.plan_preview.text(), chunk);
-                    doc.plan_preview.set_text(&text);
+                    doc.plan_preview.append_text(&chunk);
                     doc.plan_preview.set_visible(true);
+                    appended = true;
+                }
+                if appended && follow {
+                    doc.plan_preview.follow_tail();
                 }
                 gtk::glib::ControlFlow::Continue
             });
@@ -3101,7 +3184,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             doc.plan_busy.set(true);
             doc.plan_run.set_sensitive(false);
             set_plan_status(doc, "Asking the AI\u{2026}", false);
-            doc.plan_preview.set_text("");
+            doc.plan_preview.clear();
             doc.plan_preview.set_visible(false);
             // The config comes from the store (GSettings, JSON
             // fallback) — same bridge as the assistant.
