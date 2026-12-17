@@ -2387,6 +2387,20 @@ fn apply_all_unique(doc: &Rc<EditorDoc>) {
     );
 }
 
+/// The header model select's options (UX-01): the persisted model is
+/// ALWAYS first (the `modelOptions` contract — a failed or empty fetch
+/// still offers it), then the fetched models, deduped. The pure list
+/// logic is the shared `settings_win::model_options` (tested there);
+/// this is the widget-side rebuild.
+fn rebuild_model_dropdown(dropdown: &gtk::DropDown, current: &str, available: &[String]) {
+    let options = crate::settings_win::model_options(current, available);
+    let refs: Vec<&str> = options.iter().map(String::as_str).collect();
+    let list = gtk::StringList::new(&refs);
+    dropdown.set_model(Some(&list));
+    // The selection is always first (the contract above) — index 0.
+    dropdown.set_selected(0);
+}
+
 /// Open/present the editor window (created once, then re-presented). The
 /// tray "Editor" action's destination.
 pub fn open_editor(app: &gtk::Application, state: &EditorState) {
@@ -2552,6 +2566,103 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         header.pack_end(&close_button);
         header.pack_end(&toggle_button);
         header.pack_end(&plan_toggle);
+
+        // The model selector (UX-01; audit F01/F10): the editor shows
+        // the active model and lets the user pick one — the SAME store
+        // key the assistant persists to (`keys::MODEL`), so both windows
+        // stay in sync. The editor's rounds re-read the store per round
+        // (`Store::open().ai_config()`), so a new selection takes effect
+        // on the very next round — no plumbing through the AI contracts.
+        let active_model = Rc::new(RefCell::new(
+            crate::settings::Store::open().ai_config().model,
+        ));
+        let fetched_models: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let model_dropdown = gtk::DropDown::from_strings(&[]);
+        i18n::tooltip(&model_dropdown, "Model");
+        rebuild_model_dropdown(&model_dropdown, &active_model.borrow(), &[]);
+        {
+            let active = active_model.clone();
+            let fetched = fetched_models.clone();
+            model_dropdown.connect_selected_notify(move |dd| {
+                let Some(string) = dd
+                    .model()
+                    .and_then(|m| m.downcast::<gtk::StringList>().ok())
+                    .and_then(|list| list.string(dd.selected()))
+                    .map(|s| s.to_string())
+                else {
+                    return;
+                };
+                // The equality guard: the programmatic rebuilds below
+                // re-fire the notify — a no-op when nothing changed
+                // (the assistant's ModelSelected guards the same way).
+                if string == *active.borrow() {
+                    return;
+                }
+                // The selection persists (the store's set_string
+                // contract); the next round reads it live.
+                *active.borrow_mut() = string.clone();
+                rebuild_model_dropdown(dd, &active.borrow(), &fetched.borrow());
+                if let Err(e) =
+                    crate::settings::Store::open().set_string(crate::settings::keys::MODEL, &string)
+                {
+                    eprintln!("[re-gestalt] editor: could not persist model: {e}");
+                }
+            });
+        }
+        // The model list (the on-open fetch — the assistant's pattern):
+        // the fetch runs on relm4's tokio runtime; the result crosses to
+        // the main thread over an mpsc channel a glib timeout drains (the
+        // house cross-thread rule). A failed fetch keeps the persisted
+        // model (the modelOptions contract) and logs honestly.
+        let (model_tx, model_rx) = std::sync::mpsc::channel::<Result<Vec<String>, String>>();
+        {
+            let tx = model_tx.clone();
+            relm4::spawn(async move {
+                let config = crate::settings::Store::open().ai_config();
+                let _ = tx.send(ai::fetch_models(&config).await);
+            });
+        }
+        {
+            let dd = model_dropdown.clone();
+            let active = active_model.clone();
+            let fetched = fetched_models.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+                let Ok(result) = model_rx.try_recv() else {
+                    return gtk::glib::ControlFlow::Continue;
+                };
+                match result {
+                    Ok(models) => {
+                        *fetched.borrow_mut() = models;
+                        rebuild_model_dropdown(&dd, &active.borrow(), &fetched.borrow());
+                    }
+                    Err(e) => {
+                        eprintln!("[re-gestalt] editor: model list: {e}");
+                    }
+                }
+                gtk::glib::ControlFlow::Break
+            });
+        }
+        // The sync bridge (UX-01): the assistant's selector writes the
+        // SAME key — the watch keeps this dropdown honest. The editor's
+        // OWN write re-fires the watch; the equality guard makes that a
+        // no-op. The JSON fallback has no change signal (the watch
+        // reports false) — the dropdown then refreshes on the next
+        // window open (the store is the truth).
+        {
+            let dd = model_dropdown.clone();
+            let active = active_model.clone();
+            let fetched = fetched_models.clone();
+            crate::settings::Store::open().watch_string(crate::settings::keys::MODEL, {
+                move |value| {
+                    if value == *active.borrow() {
+                        return;
+                    }
+                    *active.borrow_mut() = value.to_string();
+                    rebuild_model_dropdown(&dd, &active.borrow(), &fetched.borrow());
+                }
+            });
+        }
+        header.pack_end(&model_dropdown);
 
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
