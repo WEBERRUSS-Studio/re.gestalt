@@ -122,17 +122,21 @@ fn add_toggle_group(
     }
 }
 
-/// The round's selections (AW-04/05): the thinking state and the
-/// sampling preset index compose into one `PromptSelections` — the
-/// three request call sites read this at send time (owned — no borrow
-/// across await). The sampling index is clamped into the table (an
-/// out-of-range index reads as `Default` — no overrides).
+/// The round's selections (AW-04/05/06): the thinking state, the
+/// sampling preset index and the presentation preset index compose
+/// into one `PromptSelections` — the three request call sites read
+/// this at send time (owned — no borrow across await). The indices are
+/// clamped into their tables (an out-of-range index reads as the first
+/// entry — `Default`/`None` = no overrides).
 fn round_selections(doc: &EditorDoc) -> PromptSelections {
     let mut sel = doc.thinking.borrow().selections();
     sel.sampling = crate::sampling::SAMPLING_PRESETS
         .get(doc.sampling.get())
         .copied()
         .flatten();
+    if let Some(preset) = crate::presentation::PRESENTATION_PRESETS.get(doc.presentation.get()) {
+        sel.presentation_preset = Some(preset.prompt.to_string());
+    }
     sel
 }
 
@@ -709,6 +713,10 @@ pub struct EditorDoc {
     /// `sampling::SAMPLING_PRESETS` (0 = `Default` = no overrides).
     /// The rounds read it with the thinking state at send time.
     sampling: Rc<Cell<usize>>,
+    /// The presentation preset index (AW-06): index into
+    /// `presentation::PRESENTATION_PRESETS` (0 = `None` = no preset).
+    /// The rounds read it with the thinking state at send time.
+    presentation: Rc<Cell<usize>>,
     // --- Plan mode: whole-document edits with anchored
     // resolution; the checklist re-resolves after every apply, stale
     // anchors stay unclear. ---
@@ -3803,6 +3811,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             recovery_offered: Rc::new(Cell::new(false)),
             thinking: Rc::new(RefCell::new(ThinkingUiState::default())),
             sampling: Rc::new(Cell::new(0)),
+            presentation: Rc::new(Cell::new(0)),
         });
 
         // The struct-built action buttons carry their translated,
@@ -4122,6 +4131,62 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         sampling_popover.set_child(Some(&sampling_box));
         sampling_button.set_popover(Some(&sampling_popover));
         header.pack_end(&sampling_button);
+
+        // The presentation control (AW-06): a menu button + popover
+        // with the twelve PRESENTATION_PRESETS (handoff §3.4) — `None`
+        // injects nothing; the rounds read the index at send time (the
+        // assembler's position-3 slot).
+        let presentation_state = doc.presentation.clone();
+        let presentation_button = gtk::MenuButton::new();
+        // The MenuButton's label is set from the msgid at construction
+        // (the internal label is not addressable for the live-switch
+        // registry — the AW-04 measurement; the popover's own widgets
+        // ARE registered).
+        presentation_button.set_label(&i18n::msg("Presentation"));
+        i18n::tooltip(
+            &presentation_button,
+            "Presentation presets — how the answer is shaped",
+        );
+        let presentation_popover = gtk::Popover::new();
+        presentation_popover.set_has_arrow(true);
+        let presentation_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        presentation_box.set_margin_top(6);
+        presentation_box.set_margin_bottom(6);
+        presentation_box.set_margin_start(12);
+        presentation_box.set_margin_end(12);
+        {
+            // The preset label msgids — call-site literals (the
+            // `i18n::msgid` extraction marker), paired with
+            // `presentation::PRESENTATION_PRESETS` by index (0 =
+            // "None").
+            let preset_msgs: [&'static str; 12] = [
+                i18n::msgid("None"),
+                i18n::msgid("ELI5"),
+                i18n::msgid("Be Concise"),
+                i18n::msgid("Bullet Points"),
+                i18n::msgid("TL;DR First"),
+                i18n::msgid("Teach Me"),
+                i18n::msgid("Expert Tone"),
+                i18n::msgid("Casual Chat"),
+                i18n::msgid("Debate Format"),
+                i18n::msgid("Analogies Only"),
+                i18n::msgid("Action Items"),
+                i18n::msgid("Socratic Reply"),
+            ];
+            let pick = Rc::new(move |i: usize| {
+                presentation_state.set(i);
+            }) as Rc<dyn Fn(usize)>;
+            let preset_scroll = gtk::ScrolledWindow::new();
+            preset_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+            preset_scroll.set_max_content_height(320);
+            let preset_list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            add_toggle_group(&preset_list, &preset_msgs, 0, pick);
+            preset_scroll.set_child(Some(&preset_list));
+            presentation_box.append(&preset_scroll);
+        }
+        presentation_popover.set_child(Some(&presentation_box));
+        presentation_button.set_popover(Some(&presentation_popover));
+        header.pack_end(&presentation_button);
 
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
