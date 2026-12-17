@@ -145,9 +145,10 @@ struct PendingProposal {
 
 /// The search state (search & replace): the query, the case flag, the
 /// non-overlapping matches of the CURRENT buffer (character offsets — the
-/// gtk domain) and the current match's index. Window-level like the
-/// proposal/plan surfaces: a tab switch drops it (it belonged to the
-/// document it was computed against).
+/// gtk domain) and the current match's index. Window-level like the plan
+/// surface (a tab switch drops it — it belonged to the document it was
+/// computed against); the PROPOSAL is the exception (UX-F3): per tab,
+/// it survives the switch.
 #[derive(Default)]
 struct SearchState {
     query: String,
@@ -607,7 +608,6 @@ pub struct EditorDoc {
     propose_button: gtk::Button,
     diff_panel: gtk::Box,
     diff_rows: gtk::Box,
-    proposal: Rc<RefCell<Option<PendingProposal>>>,
     /// True while accept splices the buffer — the buffer's changed handler
     /// must not drop the very proposal being applied (or mark it stale).
     applying: Rc<Cell<bool>>,
@@ -694,6 +694,11 @@ struct Tab {
     /// typing bursts) and when the typing burst last fired.
     snapshots: RefCell<SnapshotStack>,
     last_edit: RefCell<std::time::Instant>,
+    /// The pending proposal (UX-F3): the proposal object belongs to
+    /// the tab it was made for — a tab switch no longer abandons it;
+    /// the incoming tab's proposal re-shows (the thread already
+    /// survived the switch — UX-07/08 — this is the object itself).
+    proposal: Rc<RefCell<Option<PendingProposal>>>,
     /// The session-unique id behind an untitled tab's recovery key
     /// (a path tab's key comes from its path; NR-43).
     recovery_id: u64,
@@ -703,6 +708,30 @@ struct Tab {
 fn current_tab(doc: &EditorDoc) -> Option<Rc<Tab>> {
     let num = doc.notebook.current_page()? as usize;
     doc.tabs.borrow().get(num).cloned()
+}
+
+/// The CURRENT tab's pending proposal (UX-F3): the diff panel, the
+/// shortcuts and the panel signal all read the CURRENT tab's slot — a
+/// background tab's proposal rides its tab, unseen but NOT dropped.
+fn current_proposal(doc: &EditorDoc) -> Option<PendingProposal> {
+    current_tab(doc).and_then(|t| t.proposal.borrow().clone())
+}
+
+/// Re-render the diff panel from the CURRENT tab's state (UX-F3): its
+/// proposal re-shows (diff + the Accept/Reject pair), or the panel
+/// hides. Called wherever the current tab changes or its proposal
+/// changes — the panel never shows a stale tab's proposal, and the UX-05
+/// signal follows the state (a proposal behind a collapsed panel
+/// signals).
+fn render_current_proposal(doc: &EditorDoc) {
+    match current_proposal(doc) {
+        Some(pending) => {
+            render_diff(doc, &pending);
+            doc.diff_panel.set_visible(true);
+        }
+        None => doc.diff_panel.set_visible(false),
+    }
+    refresh_panel_signal(doc);
 }
 
 /// Any unsaved text anywhere (the window-close guard sees all tabs).
@@ -1454,6 +1483,7 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         dirty: Cell::new(false),
         snapshots: RefCell::new(SnapshotStack::default()),
         recovery_id,
+        proposal: Rc::new(RefCell::new(None)),
         // One burst-length in the PAST: the first typed burst after the
         // load is always a boundary, so the loaded state stays reachable
         // (an immediate start of typing would otherwise fold into a
@@ -1498,10 +1528,12 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
             .set_visible(buffer_text(&tab_for_changed.buffer).is_empty());
         let doc = &doc_for_changed;
         if !doc.applying.get() {
-            if doc.proposal.borrow().is_some() {
-                // A fresh edit abandons the pending proposal (UX-07:
-                // the turn records as never answered — not a reject).
-                drop_proposal(doc, Outcome::Unanswered);
+            // UX-F3: the edit abandons THIS tab's pending proposal
+            // (UX-07: the turn records as never answered — not a
+            // reject). The staleness rule is per document: this
+            // buffer's edit cannot stale another tab's proposal.
+            if tab_for_changed.proposal.borrow().is_some() {
+                drop_proposal(doc, &tab_for_changed, Outcome::Unanswered);
             }
             if !doc.plan_edits.borrow().is_empty() {
                 doc.plan_edits.borrow_mut().clear();
@@ -1630,6 +1662,14 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
     // NR-43: the closed document is gone by user choice (clean, or
     // discarded past the guard) — its recovery snapshot goes with it.
     clear_recovery(tab);
+    // UX-F3: the closed tab's proposal goes with it — recorded as
+    // never answered (the document is gone by user choice; the thread
+    // keeps the honest record). The current-page check rides BEFORE
+    // the removal (inside the notebook, a removed page has no number).
+    let was_current = doc
+        .notebook
+        .current_page()
+        .is_some_and(|n| doc.notebook.page_num(&tab.page) == Some(n));
     let index = doc.tabs.borrow().iter().position(|t| Rc::ptr_eq(t, tab));
     if let Some(index) = index {
         doc.notebook.remove_page(Some(index as u32));
@@ -1639,7 +1679,12 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
             doc.tabs.borrow().len()
         );
     }
-    drop_proposal(doc, Outcome::Unanswered);
+    if let Some(pending) = tab.proposal.borrow_mut().take() {
+        record_pending(doc, &pending, Outcome::Unanswered);
+    }
+    if was_current {
+        render_current_proposal(doc);
+    }
     doc.plan_edits.borrow_mut().clear();
     render_plan(doc);
     // The search state belonged to the closed document.
@@ -1798,9 +1843,11 @@ fn set_panel_signal(toggle: &gtk::ToggleButton, on: bool) {
 /// Refresh the panel signal from the state (UX-05): a proposal that
 /// waits behind a COLLAPSED panel signals; with the panel open, the diff
 /// review is right there (no signal). Called wherever the proposal or the
-/// panel's visibility changes — the signal never goes stale.
+/// panel's visibility changes — the signal never goes stale. UX-F3: the
+/// state is the CURRENT tab's proposal (a background tab's waits behind
+/// its own tab, not the toggle).
 fn refresh_panel_signal(doc: &EditorDoc) {
-    let waiting = proposal_waits(!doc.split.shows_sidebar(), doc.proposal.borrow().is_some());
+    let waiting = proposal_waits(!doc.split.shows_sidebar(), current_proposal(doc).is_some());
     set_panel_signal(&doc.panel_toggle, waiting);
 }
 
@@ -2408,7 +2455,9 @@ fn record_turn(doc: &Rc<EditorDoc>, key: &str, turn: history::Turn) {
 /// Record a dropped proposal's resolved turn (UX-07): the thread is
 /// the proposal's OWN document (the key it was made for — a tab switch
 /// never retargets it), whatever the outcome: accepted, explicitly
-/// rejected, or abandoned (an edit, a switch, a replacement).
+/// rejected, or abandoned (an edit, a replacement, a stale range, a
+/// closed tab — UX-F3: a switch no longer abandons; the proposal is
+/// the tab's and rides it).
 fn record_pending(doc: &Rc<EditorDoc>, pending: &PendingProposal, outcome: Outcome) {
     let mut turn = history::pending_turn(
         history::Scope::Selection,
@@ -2539,20 +2588,26 @@ fn record_plan_applied(doc: &Rc<EditorDoc>) {
     render_thread_list(doc);
 }
 
-/// Drop the pending proposal and hide the panel — the document changes
-/// nothing — and record the round's terminal turn on its thread
-/// (UX-07): `Accepted` (the accept path spliced), `Rejected` (the
-/// user's explicit decision) or `Unanswered` (an edit, a tab switch, a
-/// replacement or a stale range abandoned it). Every staleness path
-/// and the reject flow ride this one funnel.
-fn drop_proposal(doc: &Rc<EditorDoc>, outcome: Outcome) {
-    if let Some(pending) = doc.proposal.borrow_mut().take() {
+/// Drop one tab's pending proposal and record the round's terminal turn
+/// on its thread (UX-07): `Accepted` (the accept path spliced),
+/// `Rejected` (the user's explicit decision) or `Unanswered` (an edit, a
+/// replacement, a stale range, a closed tab abandoned it). Every
+/// staleness path and the reject flow ride this one funnel. UX-F3: the
+/// proposal is the TAB's — a background tab's drop leaves the panel
+/// (which shows the CURRENT tab's proposal) untouched; a current tab's
+/// drop re-renders the panel from the state (hidden — the tab just went
+/// proposal-less).
+fn drop_proposal(doc: &Rc<EditorDoc>, tab: &Tab, outcome: Outcome) {
+    if let Some(pending) = tab.proposal.borrow_mut().take() {
         record_pending(doc, &pending, outcome);
     }
-    doc.diff_panel.set_visible(false);
-    // UX-05: the pending-proposal signal follows the proposal — once
-    // dropped, nothing waits (the toggle's accent clears).
-    refresh_panel_signal(doc);
+    let is_current = doc
+        .notebook
+        .current_page()
+        .is_some_and(|n| doc.notebook.page_num(&tab.page) == Some(n));
+    if is_current {
+        render_current_proposal(doc);
+    }
 }
 
 /// Accept: splice EXACTLY the captured range (the `proposalRange`
@@ -2563,12 +2618,12 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
     let Some(tab) = current_tab(doc) else {
         return;
     };
-    let Some(pending) = doc.proposal.borrow().clone() else {
+    let Some(pending) = tab.proposal.borrow().clone() else {
         return;
     };
     if pending.end > tab.buffer.end_iter().offset() as usize {
         eprintln!("[re-gestalt] editor: proposal range is stale — dropped, not spliced");
-        drop_proposal(doc, Outcome::Unanswered);
+        drop_proposal(doc, &tab, Outcome::Unanswered);
         return;
     }
     // Guard the changed handler: this splice must not drop the proposal
@@ -2591,7 +2646,7 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
         "[re-gestalt] editor: proposal accepted ({} characters replaced)",
         pending.proposal.replacement.chars().count()
     );
-    drop_proposal(doc, Outcome::Accepted);
+    drop_proposal(doc, &tab, Outcome::Accepted);
 }
 
 // ---------------------------------------------------------------------------
@@ -3203,10 +3258,10 @@ fn write_history_text(doc: &Rc<EditorDoc>, tab: &Tab, text: &str) {
     doc.applying.set(true);
     tab.buffer.set_text(text);
     doc.applying.set(false);
-    if doc.proposal.borrow().is_some() {
-        // The programmatic text change abandons the pending proposal
-        // (UX-07: never answered, not a reject).
-        drop_proposal(doc, Outcome::Unanswered);
+    // UX-F3: the programmatic text change abandons THIS tab's pending
+    // proposal (UX-07: never answered, not a reject).
+    if tab.proposal.borrow().is_some() {
+        drop_proposal(doc, tab, Outcome::Unanswered);
     }
     if !doc.plan_edits.borrow().is_empty() {
         doc.plan_edits.borrow_mut().clear();
@@ -3424,7 +3479,6 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             propose_button: gtk::Button::new(),
             diff_panel: gtk::Box::new(gtk::Orientation::Vertical, 6),
             diff_rows: gtk::Box::new(gtk::Orientation::Vertical, 0),
-            proposal: Rc::new(RefCell::new(None)),
             applying: Rc::new(Cell::new(false)),
             inflight: Rc::new(Cell::new(false)),
             plan_mode: Rc::new(Cell::new(false)),
@@ -3864,15 +3918,20 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     }
                     match outcome {
                         Ok(proposal) => {
-                            // UX-07: a proposal replacing another one was
-                            // never answered — record the old one before
-                            // it goes.
-                            if let Some(old) = doc.proposal.borrow_mut().take() {
+                            // UX-F3: the proposal is the landing tab's
+                            // own — the round landed on its tab (the
+                            // check above), so the slot it replaces and
+                            // the slot it fills are the SAME tab's.
+                            // UX-07: a proposal replacing another one
+                            // was never answered — record the old one
+                            // before it goes.
+                            let Some(tab) = current_tab(&doc) else {
+                                continue;
+                            };
+                            if let Some(old) = tab.proposal.borrow_mut().take() {
                                 record_pending(&doc, &old, Outcome::Unanswered);
                             }
-                            let thread_key = current_tab(&doc)
-                                .map(|t| tab_history_key(&t))
-                                .unwrap_or_default();
+                            let thread_key = tab_history_key(&tab);
                             let pending = PendingProposal {
                                 proposal,
                                 start,
@@ -3886,7 +3945,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                                 pending.proposal.diff.len()
                             );
                             render_diff(&doc, &pending);
-                            *doc.proposal.borrow_mut() = Some(pending);
+                            *tab.proposal.borrow_mut() = Some(pending);
                             doc.diff_panel.set_visible(true);
                             // UX-05: a proposal that arrived while the
                             // panel was collapsed signals on the toggle
@@ -4184,8 +4243,12 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         let doc_for_reject = doc.clone();
         reject_button.connect_clicked(move |_| {
             // The user's explicit decision (UX-07): Rejected — the
-            // thread names it, the next round course-corrects.
-            drop_proposal(&doc_for_reject, Outcome::Rejected);
+            // thread names it, the next round course-corrects. UX-F3:
+            // the reject acts on the CURRENT tab's proposal (the panel
+            // shows that tab's).
+            if let Some(tab) = current_tab(&doc_for_reject) {
+                drop_proposal(&doc_for_reject, &tab, Outcome::Rejected);
+            }
         });
 
         // Undo/Redo: the header pair and the accelerators below
@@ -4415,14 +4478,13 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         // (the same staleness rule as any edit), and the title follows the
         // incoming tab. (Inside switch-page `current_page()` is STILL the
         // old page — measured; the signal hands out the incoming index.)
+        // UX-F3 exception: the pending proposal SURVIVES the switch —
+        // it is the tab's own object; the incoming tab's proposal
+        // re-shows (read by the incoming index, never through
+        // current_tab — the measured rule above).
         let doc_for_switch = doc.clone();
         doc.notebook.connect_switch_page(move |_nb, _page, num| {
             let doc = &doc_for_switch;
-            if doc.proposal.borrow().is_some() {
-                // The switch abandons the proposal (UX-07: never
-                // answered — the thread keeps the honest record).
-                drop_proposal(doc, Outcome::Unanswered);
-            }
             if !doc.plan_edits.borrow().is_empty() {
                 doc.plan_edits.borrow_mut().clear();
                 render_plan(doc);
@@ -4441,6 +4503,29 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // The chip follows the incoming tab's selection state
             // (UX-05): what the next turn acts on is the NEW tab's.
             update_panel_chip(doc);
+            // UX-F3: the incoming tab's proposal re-shows (diff + the
+            // Accept/Reject pair), or the panel hides — the outgoing
+            // tab's proposal rides its tab, never dropped by the
+            // switch. The signal reads the INCOMING tab's state (the
+            // measured switch-page rule: current_page() is the OLD
+            // page inside this handler).
+            let incoming_proposal = doc
+                .tabs
+                .borrow()
+                .get(num as usize)
+                .and_then(|t| t.proposal.borrow().clone());
+            let incoming_has_proposal = incoming_proposal.is_some();
+            match incoming_proposal {
+                Some(pending) => {
+                    render_diff(doc, &pending);
+                    doc.diff_panel.set_visible(true);
+                }
+                None => doc.diff_panel.set_visible(false),
+            }
+            set_panel_signal(
+                &doc.panel_toggle,
+                proposal_waits(!doc.split.shows_sidebar(), incoming_has_proposal),
+            );
             // The thread follows the tab (UX-08): the incoming
             // document's conversation (the lazy disk load — a switch
             // never loses the thread).
@@ -4681,9 +4766,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 && !control
                 && (key_y.is_some_and(|k| k == key) || key_upper_y.is_some_and(|k| k == key))
             {
-                // Alt+Y accepts a PENDING proposal (the Ctrl+Y redo
+                // Alt+Y accepts the CURRENT tab's PENDING proposal
+                // (UX-F3: the proposal is per tab; the Ctrl+Y redo
                 // branch runs first, so the two never collide).
-                if doc_for_keys.proposal.borrow().is_some() {
+                if current_proposal(&doc_for_keys).is_some() {
                     accept_proposal(&doc_for_keys);
                 }
                 Propagation::Stop
@@ -4698,9 +4784,12 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         tab.view.grab_focus();
                     }
                     Propagation::Stop
-                } else if doc_for_keys.proposal.borrow().is_some() {
-                    // Escape = the user's explicit reject (UX-07).
-                    drop_proposal(&doc_for_keys, Outcome::Rejected);
+                } else if current_proposal(&doc_for_keys).is_some() {
+                    // Escape = the user's explicit reject (UX-07) —
+                    // of the CURRENT tab's proposal (UX-F3).
+                    if let Some(tab) = current_tab(&doc_for_keys) {
+                        drop_proposal(&doc_for_keys, &tab, Outcome::Rejected);
+                    }
                     Propagation::Stop
                 } else if !doc_for_keys.plan_edits.borrow().is_empty() {
                     doc_for_keys.plan_edits.borrow_mut().clear();
