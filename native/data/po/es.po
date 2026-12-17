@@ -413,3 +413,6 @@ msgstr "Autoguardado para recuperación"
 
 msgid "Keeps a short-lived snapshot of unsaved documents in the cache folder — never in the document's own file."
 msgstr "Mantiene una instantánea de corta duración de los documentos sin guardar en la carpeta de caché — nunca en el archivo mismo."
+
+msgid "Ask the assistant (Ctrl+Shift+A)"
+msgstr "Pedir al asistente (Ctrl+Shift+A)"

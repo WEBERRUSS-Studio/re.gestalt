@@ -413,3 +413,6 @@ msgstr "Autosicherung für Absturzwiederherstellung"
 
 msgid "Keeps a short-lived snapshot of unsaved documents in the cache folder — never in the document's own file."
 msgstr "Sichert ungespeicherte Dokumente kurzfristig im Cache-Ordner — niemals in die Datei selbst."
+
+msgid "Ask the assistant (Ctrl+Shift+A)"
+msgstr "Den Assistenten fragen (Strg+Umschalt+A)"

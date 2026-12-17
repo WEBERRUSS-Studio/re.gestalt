@@ -330,6 +330,10 @@ struct App {
 enum Msg {
     /// A trigger (or tray Open/Editor) delivered its capture outcome.
     Triggered(CaptureOutcome),
+    /// The editor handed off a text source (NR-44): the selection (or
+    /// the whole document) arrives as explicit text — no capture, no
+    /// clipboard read (DEC-0054).
+    Handoff(String),
     /// The prompt buffer changed (the Send sensitivity + the placeholder).
     PromptTextChanged,
     /// Send the prompt (Enter or the button).
@@ -419,6 +423,15 @@ impl SimpleComponent for App {
         let selected_model = ai_config.model.clone();
 
         let widgets = build_ui(&root, &sender);
+
+        // The editor→assistant handoff bridge (NR-44; DEC-0054): the
+        // editor is a lib module — it cannot see this Msg, so the
+        // bridge is one registered closure carrying the sender. The
+        // payload rides as explicit text (no clipboard round-trip).
+        let sender_for_handoff = sender.clone();
+        re_gestalt::editor_win::set_ask_assistant(move |text| {
+            sender_for_handoff.input(Msg::Handoff(text));
+        });
 
         let model = App {
             trigger_capture,
@@ -525,6 +538,22 @@ impl SimpleComponent for App {
                         eprintln!("[re-gestalt] assistant: trigger captured ({chars} characters)");
                     }
                 }
+                self.refresh();
+                self.focus_prompt();
+            }
+            Msg::Handoff(text) => {
+                // The internal handoff (NR-44; DEC-0054): the round
+                // resets like any trigger, but there is NO capture —
+                // the text source is explicit, so the refusal/fallback
+                // paths never fire (they only ever fire on real
+                // captures). The answer still lands in the clipboard as
+                // shipped — the paste stays the user's act.
+                self.captured_text = Some(text.clone());
+                self.capture_note = None;
+                self.dismiss_refusal_dialog();
+                let chars = text.chars().count();
+                eprintln!("[re-gestalt] assistant: editor handoff ({chars} characters)");
+                self.root.present();
                 self.refresh();
                 self.focus_prompt();
             }

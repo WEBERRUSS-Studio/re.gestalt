@@ -413,3 +413,6 @@ msgstr "Sauvegarde auto pour récupération"
 
 msgid "Keeps a short-lived snapshot of unsaved documents in the cache folder — never in the document's own file."
 msgstr "Conserve une copie temporaire des documents non enregistrés dans le dossier de cache — jamais dans le fichier lui-même."
+
+msgid "Ask the assistant (Ctrl+Shift+A)"
+msgstr "Demander à l'assistant (Ctrl+Maj+A)"
