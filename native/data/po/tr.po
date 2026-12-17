@@ -419,3 +419,6 @@ msgstr "Kaydedilmemiş belgelerin kısa ömürlü bir anlık kopyasını önbell
 
 msgid "Ask the assistant (Ctrl+Shift+A)"
 msgstr "Asistana sor (Ctrl+Shift+A)"
+
+msgid "Select text first — or use Plan mode for the whole document"
+msgstr "Önce metin seç — veya tüm belge için Plan modunu kullan"

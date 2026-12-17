@@ -419,3 +419,6 @@ msgstr "Sichert ungespeicherte Dokumente kurzfristig im Cache-Ordner — niemals
 
 msgid "Ask the assistant (Ctrl+Shift+A)"
 msgstr "Den Assistenten fragen (Strg+Umschalt+A)"
+
+msgid "Select text first — or use Plan mode for the whole document"
+msgstr "Markiere zuerst Text — oder nutze den Plan-Modus für das ganze Dokument"

@@ -419,3 +419,6 @@ msgstr "Mantiene una instantánea de corta duración de los documentos sin guard
 
 msgid "Ask the assistant (Ctrl+Shift+A)"
 msgstr "Pedir al asistente (Ctrl+Shift+A)"
+
+msgid "Select text first — or use Plan mode for the whole document"
+msgstr "Selecciona texto primero — o usa el modo Plan para todo el documento"
