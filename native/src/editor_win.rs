@@ -1692,6 +1692,15 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
     if doc.tabs.borrow().is_empty() {
         add_tab(doc, None, "");
     }
+    // UX-F1: the re-show area belonged to the CLOSED document (the
+    // Insert act must never ride a stale detail into another
+    // document); the thread list follows the NEW current tab (UX-08:
+    // the conversation is the tab's). A background tab's close leaves
+    // both untouched — they belong to the surviving current tab.
+    if was_current {
+        clear_turn_detail(doc);
+        render_thread_list(doc);
+    }
     update_title(doc);
     refresh_undo_ui(doc);
 }
@@ -3106,11 +3115,13 @@ fn clear_turn_detail(doc: &EditorDoc) {
 
 /// Re-show a recorded turn (UX-08): the head (scope, outcome, model,
 /// the full instruction) + the result BY SHAPE — the proposal's diff,
-/// the plan's edits, the answer (selectable, with Copy), or the error.
-/// Viewing only: no accept/reject ever rides a recorded turn (DEC-0057
-/// §7 — the trust boundary lives in the LIVE surfaces; the record is a
-/// record). A thread with only Question turns re-shows answers — the
-/// UI never assumes a proposal exists.
+/// the plan's edits, the answer (selectable, with Copy and the explicit
+/// "Insert at caret" act — UX-F1), or the error. Viewing only: no
+/// accept/reject ever rides a recorded turn (the record is a record);
+/// the Answer shape's one act is the user's explicit insertion (the
+/// DEC-0057 §7 amendment, 2026-12-17 — never automatic). A thread with
+/// only Question turns re-shows answers — the UI never assumes a
+/// proposal exists.
 fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn) {
     clear_turn_detail(doc);
 
@@ -3170,8 +3181,12 @@ fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn) {
             }
         }
         Some(history::ResultShape::Answer) => {
-            // The answer: selectable text (the user copies it — it is
-            // NEVER applied to the document, DEC-0057 §7) + Copy.
+            // The answer: selectable text + Copy + the explicit
+            // "Insert at caret" act (UX-F1, owner decision
+            // 2026-12-17 — the DEC-0057 §7 amendment). The answer is
+            // NEVER applied automatically: the button is the user's
+            // explicit choice, and the insertion rides the general
+            // rules (staleness, dirty, undo).
             doc.thread_answer_text
                 .buffer()
                 .set_text(turn.answer.as_deref().unwrap_or(""));
@@ -3191,11 +3206,27 @@ fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn) {
             let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let copy = gtk::Button::new();
             i18n::button(&copy, "Copy");
-            i18n::tooltip(
-                &copy,
-                "Copy the answer (it is never applied to the document)",
-            );
+            i18n::tooltip(&copy, "Copy the answer to the clipboard");
             actions.append(&copy);
+
+            // UX-F1: the explicit act — the answer rides into the
+            // document AT THE CARET, as the user's own choice (the
+            // DEC-0057 §7 amendment: an explicit act, never automatic).
+            // An empty answer has nothing to insert — the button stays
+            // insensitive (honest, no status noise).
+            let insert = gtk::Button::new();
+            i18n::button(&insert, "Insert at caret");
+            i18n::tooltip(
+                &insert,
+                "Insert the answer at the caret (your explicit act)",
+            );
+            insert.set_sensitive(
+                turn.answer
+                    .as_deref()
+                    .is_some_and(|answer| !answer.is_empty()),
+            );
+            actions.append(&insert);
+
             let status = gtk::Label::new(None);
             status.set_xalign(0.0);
             status.add_css_class("dim-label");
@@ -3226,6 +3257,45 @@ fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn) {
                         status_for_copy.set_visible(true);
                     }
                 }
+            });
+
+            let text_for_insert = doc.thread_answer_text.clone();
+            let status_for_insert = status.clone();
+            let doc_for_insert = doc.clone();
+            insert.connect_clicked(move |_| {
+                let Some(tab) = current_tab(&doc_for_insert) else {
+                    return;
+                };
+                let buf = text_for_insert.buffer();
+                let answer = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), true)
+                    .to_string();
+                if answer.is_empty() {
+                    return;
+                }
+                // The act is its own undo step: the burst boundary is
+                // FORCED (the add_tab idiom — a fresh boundary), so the
+                // insert_text signal's typing_boundary gates the
+                // pre-insertion text exactly once. The general rules
+                // ride the changed handler: a pending proposal on this
+                // tab goes stale (Unanswered — the insertion shifts the
+                // ranges), the document goes dirty, search re-runs, and
+                // undo carries the insertion back.
+                *tab.last_edit.borrow_mut() = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_millis(
+                        (TYPING_BURST_MS + 10) as u64,
+                    ))
+                    .unwrap_or_else(std::time::Instant::now);
+                let mut caret = tab.buffer.iter_at_offset(tab.buffer.cursor_position());
+                tab.buffer.insert(&mut caret, &answer);
+                tab.buffer.place_cursor(&caret);
+                i18n::label(&status_for_insert, "Inserted at caret");
+                status_for_insert.remove_css_class("error");
+                status_for_insert.set_visible(true);
+                eprintln!(
+                    "[re-gestalt] editor: answer inserted at caret ({} characters)",
+                    answer.chars().count()
+                );
             });
         }
         Some(history::ResultShape::Error) => {
@@ -4615,6 +4685,11 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             }
             set_instruct_status(doc, "", false);
             doc.instruct_bar.set_visible(false);
+            // The re-show area belonged to the outgoing document's
+            // thread (UX-F1: the Insert act must never ride a stale
+            // detail into another document — the same staleness rule
+            // as the search surface; the list repaints below).
+            clear_turn_detail(doc);
             // The search state belonged to the outgoing document (the
             // same staleness rule as the proposal/plan surfaces).
             close_search(doc);
