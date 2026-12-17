@@ -41,7 +41,9 @@ _MAX Thinking_) — with the toggle off, requests stay exactly as before. A
 **Sampling** button next to it picks the round's sampling profile:
 _Default_ writes no overrides; the four presets (_Instruct General_,
 _Instruct Reasoning_, _Thinking General_, _Thinking Precise_) set
-temperature, top-p/k and the penalties.
+temperature, top-p/k and the penalties. A **Presentation** button rounds
+out the trio: the answer's shape — from _ELI5_ and _Be Concise_ to
+_Debate Format_ and _Socratic Reply_.
 
 Nothing the AI produces touches the document by itself: every edit arrives as
 a **proposal → diff → accept/reject**, each tab keeps its own pending

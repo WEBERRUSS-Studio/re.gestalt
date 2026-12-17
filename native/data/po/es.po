@@ -604,3 +604,43 @@ msgstr "Pensamiento General"
 msgid "Thinking Precise"
 msgstr "Pensamiento Preciso"
 
+
+msgid "Presentation"
+msgstr "Presentación"
+
+msgid "Presentation presets — how the answer is shaped"
+msgstr "Presets de presentación — cómo se da forma a la respuesta"
+
+msgid "ELI5"
+msgstr "ELI5"
+
+msgid "Be Concise"
+msgstr "Ser conciso"
+
+msgid "Bullet Points"
+msgstr "Viñetas"
+
+msgid "TL;DR First"
+msgstr "TL;DR primero"
+
+msgid "Teach Me"
+msgstr "Enséñame"
+
+msgid "Expert Tone"
+msgstr "Tono experto"
+
+msgid "Casual Chat"
+msgstr "Charla informal"
+
+msgid "Debate Format"
+msgstr "Formato debate"
+
+msgid "Analogies Only"
+msgstr "Solo analogías"
+
+msgid "Action Items"
+msgstr "Puntos de acción"
+
+msgid "Socratic Reply"
+msgstr "Respuesta socrática"
+

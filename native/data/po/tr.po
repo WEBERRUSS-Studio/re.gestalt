@@ -604,3 +604,43 @@ msgstr "Düşünme Genel"
 msgid "Thinking Precise"
 msgstr "Düşünme Hassas"
 
+
+msgid "Presentation"
+msgstr "Sunum"
+
+msgid "Presentation presets — how the answer is shaped"
+msgstr "Sunum ön ayarları — yanıt nasıl şekillendirilir"
+
+msgid "ELI5"
+msgstr "ELI5"
+
+msgid "Be Concise"
+msgstr "Kısa ol"
+
+msgid "Bullet Points"
+msgstr "Madde işaretleri"
+
+msgid "TL;DR First"
+msgstr "Önce TL;DR"
+
+msgid "Teach Me"
+msgstr "Ben öğret"
+
+msgid "Expert Tone"
+msgstr "Uzman tonu"
+
+msgid "Casual Chat"
+msgstr "Samimi sohbet"
+
+msgid "Debate Format"
+msgstr "Tartışma biçimi"
+
+msgid "Analogies Only"
+msgstr "Yalnızca benzetmeler"
+
+msgid "Action Items"
+msgstr "Eylem maddeleri"
+
+msgid "Socratic Reply"
+msgstr "Sokratik yanıt"
+
