@@ -326,8 +326,22 @@ mod tests {
         let path = dir.join("doc.md");
         fs::write(&path, "original").unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // The probe (NR-45): the trick only stands in for a failed atomic
+        // write where the permission bits BITE. Root (and any
+        // unrestricted environment) bypasses them — there the injection
+        // is impossible and the test skips itself with a named reason
+        // (the local suite stays the gate — hard rule 5).
+        let restricted = fs::write(dir.join("probe.tmp"), "x").is_err();
         let result = write_file_atomic(&path, "replacement");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if !restricted {
+            eprintln!(
+                "SKIP (named reason): the read-only-dir trick cannot block \
+                 this environment (root?) — the atomic-write failure \
+                 injection is unavailable here"
+            );
+            return;
+        }
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "original");
         // The failed temp file is cleaned up (no .gestalt-tmp litter).
