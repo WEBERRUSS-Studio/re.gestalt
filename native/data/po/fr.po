@@ -452,9 +452,6 @@ msgstr "Copier"
 msgid "Copy failed — select the answer text and copy it manually"
 msgstr "Échec de la copie — sélectionnez la réponse et copiez-la manuellement"
 
-msgid "Copy the answer (it is never applied to the document)"
-msgstr "Copier la réponse (elle n'est jamais appliquée au document)"
-
 msgid "Delete this document's conversation history (the document is untouched)"
 msgstr "Supprimer l'historique de conversation de ce document (le document reste inchangé)"
 
@@ -499,4 +496,16 @@ msgstr "{count} occurrences — en choisir une"
 
 msgid "Apply this edit at this occurrence"
 msgstr "Appliquer cette modification à cette occurrence"
+
+msgid "Insert at caret"
+msgstr "Insérer au curseur"
+
+msgid "Inserted at caret"
+msgstr "Inséré au curseur"
+
+msgid "Insert the answer at the caret (your explicit act)"
+msgstr "Insérer la réponse au curseur (votre action explicite)"
+
+msgid "Copy the answer to the clipboard"
+msgstr "Copier la réponse dans le presse-papiers"
 

@@ -452,9 +452,6 @@ msgstr "Kopyala"
 msgid "Copy failed — select the answer text and copy it manually"
 msgstr "Kopyalama başarısız — yanıt metnini seçip elle kopyalayın"
 
-msgid "Copy the answer (it is never applied to the document)"
-msgstr "Yanıtı kopyala (belgeye asla uygulanmaz)"
-
 msgid "Delete this document's conversation history (the document is untouched)"
 msgstr "Bu belgenin sohbet geçmişini sil (belge etkilenmez)"
 
@@ -499,4 +496,16 @@ msgstr "{count} eşleşme — birini seçin"
 
 msgid "Apply this edit at this occurrence"
 msgstr "Bu düzenlemeyi bu eşleşmede uygula"
+
+msgid "Insert at caret"
+msgstr "İmleçe ekle"
+
+msgid "Inserted at caret"
+msgstr "İmleçe eklendi"
+
+msgid "Insert the answer at the caret (your explicit act)"
+msgstr "Yanıtı imleçe ekle (açık eylemin)"
+
+msgid "Copy the answer to the clipboard"
+msgstr "Yanıtı panoya kopyala"
 
