@@ -353,3 +353,39 @@ msgstr "Nessun log disponibile."
 
 msgid "Enable debug logging"
 msgstr "Abilita il registro di debug"
+
+msgid "Search in document"
+msgstr "Cerca nel documento"
+
+msgid "Find in document (Ctrl+F)"
+msgstr "Cerca nel documento (Ctrl+F)"
+
+msgid "Match case (Aa)"
+msgstr "Distingui maiuscole e minuscole (Aa)"
+
+msgid "Previous match (Shift+F3)"
+msgstr "Risultato precedente (Shift+F3)"
+
+msgid "Next match (F3)"
+msgstr "Risultato successivo (F3)"
+
+msgid "Close search (Esc)"
+msgstr "Chiudi ricerca (Esc)"
+
+msgid "Replace with"
+msgstr "Sostituisci con"
+
+msgid "Replace in document (Ctrl+H)"
+msgstr "Sostituisci nel documento (Ctrl+H)"
+
+msgid "Replace"
+msgstr "Sostituisci"
+
+msgid "Replace all"
+msgstr "Sostituisci tutto"
+
+msgid "No matches"
+msgstr "Nessuna corrispondenza"
+
+msgid "{current} of {total}"
+msgstr "{current} di {total}"
