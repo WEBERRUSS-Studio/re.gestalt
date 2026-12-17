@@ -44,5 +44,12 @@
       <default>false</default>
       <summary>Whether onboarding has been completed</summary>
     </key>
+    <key name="recent-files" type="as">
+      <default>[]</default>
+      <summary>Recently opened documents (most recent first)</summary>
+      <description>The editor's recent-files list: absolute paths, most
+      recent first, capped by the app (NR-42). Written on every successful
+      open; read by the "Open recent" surface.</description>
+    </key>
   </schema>
 </schemalist>

@@ -389,3 +389,12 @@ msgstr "Nessuna corrispondenza"
 
 msgid "{current} of {total}"
 msgstr "{current} di {total}"
+
+msgid "Open recent"
+msgstr "Apri un file recente"
+
+msgid "Recent files"
+msgstr "File recenti"
+
+msgid "No recent files"
+msgstr "Nessun file recente"
