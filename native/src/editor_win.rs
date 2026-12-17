@@ -131,6 +131,11 @@ const SEARCH_CURRENT_TAG: &str = "re-gestalt-search-current";
 const SEARCH_HIT_ALPHA: f32 = 0.22;
 const SEARCH_CURRENT_ALPHA: f32 = 0.5;
 
+/// The search layer's tag priority — the format tags (NR-41) sit BELOW
+/// it (the roadmap's tag-layer discipline: an active match always paints
+/// over a format background, e.g. a hit inside inline code).
+const SEARCH_TAG_PRIORITY: i32 = 10;
+
 /// All non-overlapping matches of `needle` in `text`, as
 /// (start, end) CHARACTER offsets (the gtk text-buffer domain — never
 /// bytes), scanning left to right so a match never overlaps the next.
@@ -230,6 +235,180 @@ fn first_match_at_or_after(matches: &[(usize, usize)], pos: usize) -> Option<usi
     matches.iter().position(|&(s, _)| s >= pos)
 }
 
+// ---------------------------------------------------------------------------
+// Markdown source highlighting (NR-41) — the pure core
+// ---------------------------------------------------------------------------
+
+/// The format kinds the source view tags. pulldown-cmark is the TAGGER
+/// (no HTML surface — DEC-0047 intact); the format tags and the search
+/// hit tags (NR-40) share ONE tag registry per buffer, the hit layer
+/// carrying the higher priority so an active match always paints over a
+/// format background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MdKind {
+    Heading,
+    Bold,
+    Italic,
+    Code,
+    CodeBlock,
+    LinkText,
+    LinkUrl,
+    ListMarker,
+    Strike,
+}
+
+/// Every kind, in tag-registry order (the iterate order of ensure_md_tags
+/// and the remove pass — one list, no drift).
+const MD_KINDS: [MdKind; 9] = [
+    MdKind::Heading,
+    MdKind::Bold,
+    MdKind::Italic,
+    MdKind::Code,
+    MdKind::CodeBlock,
+    MdKind::LinkText,
+    MdKind::LinkUrl,
+    MdKind::ListMarker,
+    MdKind::Strike,
+];
+
+/// The format tag name of a kind — the shared registry's keys.
+fn md_tag_name(kind: MdKind) -> &'static str {
+    match kind {
+        MdKind::Heading => "re-gestalt-md-heading",
+        MdKind::Bold => "re-gestalt-md-bold",
+        MdKind::Italic => "re-gestalt-md-italic",
+        MdKind::Code => "re-gestalt-md-code",
+        MdKind::CodeBlock => "re-gestalt-md-codeblock",
+        MdKind::LinkText => "re-gestalt-md-linktext",
+        MdKind::LinkUrl => "re-gestalt-md-linkurl",
+        MdKind::ListMarker => "re-gestalt-md-listmarker",
+        MdKind::Strike => "re-gestalt-md-strike",
+    }
+}
+
+/// The list marker of the item starting at `item_start` (CHARACTER
+/// offsets): the item's first line's marker — `-`/`*`/`+` followed by a
+/// space for unordered lists, the digits plus `.`/`)` for ordered ones.
+/// None when the line holds no marker (the scan is honest about what
+/// markdown allows — a paragraph that merely starts with a dash is not
+/// a list item, and the parser never routes it here).
+fn list_marker_span(chars: &[char], item_start: usize) -> Option<(usize, usize)> {
+    let mut i = item_start;
+    while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+        i += 1;
+    }
+    // Ordered: the digits, then the '.' or ')' and its space.
+    if chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+        let mut j = i;
+        while j < chars.len() && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+        if chars.get(j).is_some_and(|c| *c == '.' || *c == ')')
+            && chars.get(j + 1).is_some_and(|c| *c == ' ')
+        {
+            return Some((i, j + 1));
+        }
+        return None;
+    }
+    // Unordered: the single marker character.
+    if let Some(&c) = chars.get(i)
+        && matches!(c, '-' | '*' | '+')
+        && chars.get(i + 1).is_some_and(|n| *n == ' ')
+    {
+        return Some((i, i + 1));
+    }
+    None
+}
+
+/// The markdown source parsed into tagged spans — (start, end) CHARACTER
+/// offsets (the gtk text-buffer domain — never bytes; one walk converts
+/// the parser's byte offsets) plus the kind. Non-empty ranges only, in
+/// source order; nested constructs (bold inside italic) yield nested
+/// spans and the paint layer applies both.
+fn markdown_spans(text: &str) -> Vec<(usize, usize, MdKind)> {
+    use pulldown_cmark::{Event, Tag};
+
+    // The parser reports BYTE offsets; the buffer domain is CHARACTERS.
+    // One walk builds the byte→char table (note-sized documents — the
+    // editor card, not a file viewer).
+    let mut byte_to_char = vec![0usize; text.len() + 1];
+    for (char_idx, (byte, ch)) in text.char_indices().enumerate() {
+        let end = byte + ch.len_utf8();
+        byte_to_char[byte..end].fill(char_idx);
+    }
+    let to_char = |b: usize| byte_to_char[b.min(text.len())];
+
+    let chars: Vec<char> = text.chars().collect();
+    let options = pulldown_cmark::Options::ENABLE_TABLES
+        | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
+        | pulldown_cmark::Options::ENABLE_TASKLISTS;
+    let mut spans = Vec::new();
+    for (event, range) in pulldown_cmark::Parser::new_ext(text, options).into_offset_iter() {
+        let (s, e) = (to_char(range.start), to_char(range.end));
+        match &event {
+            Event::Start(Tag::Heading { .. }) => {
+                // The heading range covers the whole line INCLUDING the
+                // trailing newline; the tag stops before it (a scale tag
+                // over a newline would stretch the line gap).
+                let e = if e > 0 && chars[e - 1] == '\n' {
+                    e - 1
+                } else {
+                    e
+                };
+                if e > s {
+                    spans.push((s, e, MdKind::Heading));
+                }
+            }
+            Event::Start(Tag::Strong) => spans.push((s, e, MdKind::Bold)),
+            Event::Start(Tag::Emphasis) => spans.push((s, e, MdKind::Italic)),
+            Event::Start(Tag::Strikethrough) => spans.push((s, e, MdKind::Strike)),
+            Event::Start(Tag::CodeBlock(_)) => spans.push((s, e, MdKind::CodeBlock)),
+            Event::Code(_) => spans.push((s, e, MdKind::Code)),
+            Event::Start(Tag::Link { .. }) => {
+                // The link TEXT is the bracketed run — a bracket-aware
+                // scan (a '(' or ']' inside the text must not shift it);
+                // the URL is the parenthesised tail when one follows the
+                // closing bracket (reference-style links carry none).
+                let mut depth = 1i32;
+                let mut i = s + 1;
+                while depth > 0 && i < chars.len() {
+                    match chars[i] {
+                        '[' => depth += 1,
+                        ']' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                // i sits just past the closing ']'; text_end IS that
+                // ']' position (the exclusive end of the text span).
+                let text_end = i - 1;
+                if text_end > s + 1 && chars.get(text_end) == Some(&']') {
+                    spans.push((s + 1, text_end, MdKind::LinkText));
+                }
+                if chars.get(text_end + 1) == Some(&'(') {
+                    let url_s = text_end + 2;
+                    let url_e = if e > 0 && chars[e - 1] == ')' {
+                        e - 1
+                    } else {
+                        e
+                    };
+                    if url_e > url_s {
+                        spans.push((url_s, url_e, MdKind::LinkUrl));
+                    }
+                }
+            }
+            Event::Start(Tag::Item) => {
+                if let Some((ms, me)) = list_marker_span(&chars, s) {
+                    spans.push((ms, me, MdKind::ListMarker));
+                }
+            }
+            _ => {}
+        }
+    }
+    spans.retain(|(s, e, _)| e > s);
+    spans
+}
+
 /// The live document behind the editor window — a TAB HOST:
 /// each open document is a `Tab` (its own buffer + save state) in a
 /// GtkNotebook inside the source page — one window, many documents.
@@ -292,6 +471,10 @@ pub struct EditorDoc {
     case_toggle: gtk::ToggleButton,
     search_counter: gtk::Label,
     search_state: Rc<RefCell<SearchState>>,
+    // --- Markdown highlighting (NR-41): the re-tag debounces through
+    // one timer per typing burst (tags live per buffer, the timer
+    // retags the tab whose buffer changed) ---
+    retag_scheduled: Rc<Cell<bool>>,
 }
 
 /// One open document: the per-tab surface and save state. The
@@ -766,7 +949,30 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         if doc_for_changed.search_bar.is_visible() {
             refresh_search(&doc_for_changed, true, false);
         }
+        // The markdown re-tag debounces: one timer per typing burst —
+        // the format tags follow the text a moment after the last
+        // keystroke. Tag application fires no `changed` (measured from
+        // the GTK4 source — see ensure_md_tags), so the re-tag can
+        // never feed itself; the dirty flag above is untouched by tags.
+        if !doc_for_changed.retag_scheduled.get() {
+            doc_for_changed.retag_scheduled.set(true);
+            let doc_for_retag = doc_for_changed.clone();
+            let tab_for_retag = tab_for_changed.clone();
+            gtk::glib::timeout_add_local(
+                std::time::Duration::from_millis(MD_RETAG_MS),
+                move || {
+                    doc_for_retag.retag_scheduled.set(false);
+                    retag_markdown(&doc_for_retag, &tab_for_retag);
+                    gtk::glib::ControlFlow::Break
+                },
+            );
+        }
     });
+
+    // The initial load ran BEFORE the handler above (set_document), so
+    // its changed signal never reached the debounce — the first parse
+    // applies here, once, for the loaded content.
+    retag_markdown(doc, &tab);
 
     // Gate-event undo: the insert/delete signals fire BEFORE
     // the change and feed the burst boundary.
@@ -981,6 +1187,7 @@ fn ensure_search_tags(doc: &EditorDoc, tab: &Tab) {
     let accent = search_accent(doc);
     match table.lookup(SEARCH_HIT_TAG) {
         Some(tag) => {
+            tag.set_priority(SEARCH_TAG_PRIORITY);
             tag.set_background_rgba(Some(&accent.with_alpha(SEARCH_HIT_ALPHA)));
         }
         None => {
@@ -988,11 +1195,13 @@ fn ensure_search_tags(doc: &EditorDoc, tab: &Tab) {
                 .name(SEARCH_HIT_TAG)
                 .background_rgba(&accent.with_alpha(SEARCH_HIT_ALPHA))
                 .build();
+            tag.set_priority(SEARCH_TAG_PRIORITY);
             table.add(&tag);
         }
     }
     match table.lookup(SEARCH_CURRENT_TAG) {
         Some(tag) => {
+            tag.set_priority(SEARCH_TAG_PRIORITY);
             tag.set_background_rgba(Some(&accent.with_alpha(SEARCH_CURRENT_ALPHA)));
         }
         None => {
@@ -1001,6 +1210,7 @@ fn ensure_search_tags(doc: &EditorDoc, tab: &Tab) {
                 .background_rgba(&accent.with_alpha(SEARCH_CURRENT_ALPHA))
                 .background_full_height(true)
                 .build();
+            tag.set_priority(SEARCH_TAG_PRIORITY);
             table.add(&tag);
         }
     }
@@ -1206,6 +1416,106 @@ fn replace_all_occurrences(doc: &Rc<EditorDoc>) {
     write_document_text(doc, &new_text);
     refresh_search(doc, false, false);
     eprintln!("[re-gestalt] editor: replaced {count} occurrences");
+}
+
+// ---------------------------------------------------------------------------
+// Markdown highlighting (NR-41) — the tag layer on the buffer
+// ---------------------------------------------------------------------------
+
+/// The debounce of the re-tag: one timer per typing burst — the tags
+/// follow the text a moment after the last keystroke (the house pattern:
+/// the snapshot burst uses the same idea at 750 ms). The tags are never
+/// an edit, so a late re-tag can never touch the dirty flag.
+const MD_RETAG_MS: u64 = 150;
+
+/// The format palette, resolved from the theme on every re-tag (the
+/// dark/light switch re-paints without a restart — the same contract as
+/// the search layer). The fallbacks fire only when the theme resolves no
+/// such color at all (a non-libadwaita theme); they are the layer's only
+/// painted values (rule 9).
+struct MdPalette {
+    accent: gtk::gdk::RGBA,
+    fg: gtk::gdk::RGBA,
+}
+
+/// The alphas of the format layer: the code pill, the dimmed link URL,
+/// the muted list marker — all over the theme's own colors.
+const MD_CODE_BG_ALPHA: f32 = 0.1;
+const MD_URL_ALPHA: f32 = 0.55;
+const MD_MARKER_ALPHA: f32 = 0.45;
+
+fn md_palette(doc: &EditorDoc) -> MdPalette {
+    let ctx = doc.window.style_context();
+    MdPalette {
+        accent: ctx
+            .lookup_color("@accent_color")
+            .unwrap_or_else(|| gtk::gdk::RGBA::new(0.22, 0.55, 0.95, 1.0)),
+        fg: ctx
+            .lookup_color("@window_fg_color")
+            .unwrap_or_else(|| gtk::gdk::RGBA::new(0.8, 0.8, 0.8, 1.0)),
+    }
+}
+
+/// Style one format tag from the CURRENT palette (the create and the
+/// re-style path run the same function — one source of truth for the
+/// look of each kind).
+fn style_md_tag(tag: &gtk::TextTag, kind: MdKind, p: &MdPalette) {
+    match kind {
+        MdKind::Heading => {
+            tag.set_weight(700); // PANGO_WEIGHT_BOLD
+            tag.set_scale(1.12);
+        }
+        MdKind::Bold => tag.set_weight(700), // PANGO_WEIGHT_BOLD
+        MdKind::Italic => tag.set_style(gtk::pango::Style::Italic),
+        MdKind::Code | MdKind::CodeBlock => {
+            tag.set_family(Some("monospace"));
+            tag.set_background_rgba(Some(&p.fg.with_alpha(MD_CODE_BG_ALPHA)));
+        }
+        MdKind::LinkText => tag.set_foreground_rgba(Some(&p.accent)),
+        MdKind::LinkUrl => tag.set_foreground_rgba(Some(&p.accent.with_alpha(MD_URL_ALPHA))),
+        MdKind::ListMarker => tag.set_foreground_rgba(Some(&p.fg.with_alpha(MD_MARKER_ALPHA))),
+        MdKind::Strike => tag.set_strikethrough(true),
+    }
+}
+
+/// Create (once) or re-style the format tags from the CURRENT palette.
+/// Tags are not buffer edits: applying them fires neither `changed` nor
+/// the dirty flag — measured from the GTK4 source (gtktextbuffer.c:
+/// `real_apply_tag` only touches the btree; CHANGED emits from the
+/// insert/delete paths alone), so the re-tag can never feed itself and
+/// the explicit-save contract stays intact.
+fn ensure_md_tags(doc: &EditorDoc, tab: &Tab) {
+    let table = tab.buffer.tag_table();
+    let p = md_palette(doc);
+    for kind in MD_KINDS {
+        match table.lookup(md_tag_name(kind)) {
+            Some(tag) => style_md_tag(&tag, kind, &p),
+            None => {
+                let tag = gtk::TextTag::builder().name(md_tag_name(kind)).build();
+                table.add(&tag);
+                style_md_tag(&tag, kind, &p);
+            }
+        }
+    }
+}
+
+/// Re-run the markdown parse over the buffer and repaint the format
+/// layer: remove every format tag, then apply the current spans. The
+/// tags live per buffer — a closed tab takes them with it, a tab switch
+/// keeps them where they belong.
+fn retag_markdown(doc: &Rc<EditorDoc>, tab: &Tab) {
+    ensure_md_tags(doc, tab);
+    let start = tab.buffer.start_iter();
+    let end = tab.buffer.end_iter();
+    for kind in MD_KINDS {
+        tab.buffer
+            .remove_tag_by_name(md_tag_name(kind), &start, &end);
+    }
+    for (s, e, kind) in markdown_spans(&buffer_text(&tab.buffer)) {
+        let ts = tab.buffer.iter_at_offset(s as i32);
+        let te = tab.buffer.iter_at_offset(e as i32);
+        tab.buffer.apply_tag_by_name(md_tag_name(kind), &ts, &te);
+    }
 }
 
 /// The diff panel: the hunk list (the paint-the-hunks contract
@@ -1787,6 +2097,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             case_toggle: gtk::ToggleButton::new(),
             search_counter: gtk::Label::new(None),
             search_state: Rc::new(RefCell::new(SearchState::default())),
+            retag_scheduled: Rc::new(Cell::new(false)),
         });
 
         // The struct-built action buttons carry their translated,
@@ -2805,5 +3116,120 @@ mod tests {
         assert_eq!(first_match_at_or_after(&matches, 10), Some(1));
         assert_eq!(first_match_at_or_after(&matches, 28), None);
         assert_eq!(first_match_at_or_after(&[], 0), None);
+    }
+
+    #[test]
+    fn markdown_spans_tag_headings_emphasis_code_and_strikethrough() {
+        let text = "# Title\n\n**bold** *ital* ~~gone~~ `code`\n";
+        let spans = markdown_spans(text);
+        // The heading span stops before the trailing newline (the line
+        // gap never stretches); the inline spans cover their markers.
+        assert!(spans.contains(&(0, 7, MdKind::Heading)));
+        assert!(spans.contains(&(9, 17, MdKind::Bold)));
+        assert!(spans.contains(&(18, 24, MdKind::Italic)));
+        assert!(spans.contains(&(25, 33, MdKind::Strike)));
+        assert!(spans.contains(&(34, 40, MdKind::Code)));
+    }
+
+    #[test]
+    fn markdown_spans_tag_links_and_list_markers() {
+        let text = "- first\n- second\n\n1. ordered\n\n[link](http://x.y) tail\n";
+        let spans = markdown_spans(text);
+        // The unordered markers and the ordered one ("1.").
+        assert!(spans.contains(&(0, 1, MdKind::ListMarker)));
+        assert!(spans.contains(&(8, 9, MdKind::ListMarker)));
+        assert!(spans.contains(&(18, 20, MdKind::ListMarker)));
+        // The link text and the URL split out of the bracketed run.
+        assert!(spans.contains(&(31, 35, MdKind::LinkText)));
+        assert!(spans.contains(&(37, 47, MdKind::LinkUrl)));
+    }
+
+    #[test]
+    fn markdown_spans_nest_bold_inside_italic() {
+        // "***both***" parses as emphasis wrapping strong (measured from
+        // the parser): both spans, the inner range carries both kinds.
+        let spans = markdown_spans("***both***\n");
+        assert!(spans.contains(&(0, 10, MdKind::Italic)));
+        assert!(spans.contains(&(1, 9, MdKind::Bold)));
+    }
+
+    #[test]
+    fn markdown_spans_tag_code_blocks_and_setext_headings() {
+        let text = "```rust\nfn main() {}\n```\n";
+        let spans = markdown_spans(text);
+        // The fenced block covers both fences (the parser's range).
+        assert!(spans.contains(&(0, 24, MdKind::CodeBlock)));
+        // A setext heading tags both lines minus the trailing newline.
+        let spans = markdown_spans("Title\n=====\n\ntext\n");
+        assert!(spans.contains(&(0, 11, MdKind::Heading)));
+    }
+
+    #[test]
+    fn markdown_spans_tasklist_items_keep_their_markers() {
+        let text = "- [ ] task item\n- [x] done\n";
+        let spans = markdown_spans(text);
+        assert!(spans.contains(&(0, 1, MdKind::ListMarker)));
+        assert!(spans.contains(&(16, 17, MdKind::ListMarker)));
+    }
+
+    #[test]
+    fn markdown_spans_handle_reference_links_and_odd_urls() {
+        // A reference-style link carries no inline URL — the text still
+        // tags; the '(' inside a URL must not shift the URL span.
+        let spans = markdown_spans("[text][ref]\n\n[ref]: http://x.y\n");
+        assert!(spans.contains(&(1, 5, MdKind::LinkText)));
+        assert!(!spans.iter().any(|(_, _, k)| *k == MdKind::LinkUrl));
+        let spans = markdown_spans("[x](http://en.wikipedia.org/wiki/Foo_(bar)) tail\n");
+        assert!(spans.contains(&(1, 2, MdKind::LinkText)));
+        assert!(spans.contains(&(4, 42, MdKind::LinkUrl)));
+        // Nested brackets in the link text do not shift the scan.
+        let spans = markdown_spans("[a[b]](url) tail\n");
+        assert!(spans.contains(&(1, 5, MdKind::LinkText)));
+        assert!(spans.contains(&(7, 10, MdKind::LinkUrl)));
+    }
+
+    #[test]
+    fn markdown_spans_work_in_the_character_domain() {
+        // A multibyte prefix must not shift the spans (the literals
+        // stay as \u escapes — the language audit sees no raw
+        // non-ASCII in source).
+        let text = "\u{e4}\u{f6}\u{fc} **fett**\n";
+        let spans = markdown_spans(text);
+        // The three-character prefix plus the space = 4 characters
+        // before the marker run.
+        assert!(spans.contains(&(4, 12, MdKind::Bold)));
+    }
+
+    #[test]
+    fn markdown_spans_drop_empty_ranges() {
+        // An empty document yields no spans; the retain pass keeps the
+        // output free of zero-width tags.
+        assert!(markdown_spans("").is_empty());
+        assert!(markdown_spans("\n\n").is_empty());
+        for (s, e, _) in markdown_spans("# **a** `b`\n- [x] c\n") {
+            assert!(e > s, "empty span at {s}");
+        }
+    }
+
+    #[test]
+    fn list_marker_span_scans_the_item_first_line() {
+        let chars: Vec<char> = "  - indented\n".chars().collect();
+        assert_eq!(list_marker_span(&chars, 0), Some((2, 3)));
+        // Unordered variants.
+        let chars: Vec<char> = "* star\n".chars().collect();
+        assert_eq!(list_marker_span(&chars, 0), Some((0, 1)));
+        let chars: Vec<char> = "+ plus\n".chars().collect();
+        assert_eq!(list_marker_span(&chars, 0), Some((0, 1)));
+        // Ordered variants: digits + '.' or ')'.
+        let chars: Vec<char> = "10) x\n".chars().collect();
+        assert_eq!(list_marker_span(&chars, 0), Some((0, 3)));
+        // No marker: a dash without the space is not a marker; a letter
+        // line is not a list item.
+        let chars: Vec<char> = "-item\n".chars().collect();
+        assert_eq!(list_marker_span(&chars, 0), None);
+        let chars: Vec<char> = "text\n".chars().collect();
+        assert_eq!(list_marker_span(&chars, 0), None);
+        // Out of bounds stays honest.
+        assert_eq!(list_marker_span(&[], 0), None);
     }
 }
