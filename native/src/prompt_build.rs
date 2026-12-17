@@ -42,8 +42,10 @@ pub struct TabooWord {
 /// The user's writing controls for one request. Every slot is optional;
 /// the default (nothing selected) composes to a no-op (DEC-0058). The
 /// preset slots carry the preset's PROMPT TEXT (the tables live with the
-/// preset waves — AW-04/06 — the assembler stays text-based).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// preset waves — AW-04/06 — the assembler stays text-based). The
+/// sampling slot is request-body data, not prompt text (AW-05) — it
+/// rides here so one selections object describes the whole round.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PromptSelections {
     /// The thinking toggle (handoff §3.1: gates the depth hint and the
     /// thinking preset — when false, both are skipped regardless of the
@@ -68,6 +70,10 @@ pub struct PromptSelections {
     /// for the §2C wave (board row AW-B02): the slot ships as an empty
     /// vec, tested as no-op (DEC-0058 §5).
     pub freeze: Vec<String>,
+    /// The sampling preset's parameters (AW-05, DEC-0059): `None` =
+    /// `Default` = no overrides — the request body carries exactly the
+    /// keys it carried before the feature.
+    pub sampling: Option<crate::sampling::SamplingParams>,
 }
 
 /// The ordered instruction lines of the selections (handoff §3.1 order).
@@ -202,6 +208,7 @@ mod tests {
                 replacement: Some("approach".to_string()),
             }],
             freeze: vec!["The exact quote".to_string()],
+            sampling: Some(crate::sampling::SAMPLING_PRESETS[1].unwrap()),
         }
     }
 

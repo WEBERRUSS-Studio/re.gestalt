@@ -582,3 +582,25 @@ msgstr "Bayesiano"
 msgid "Contrarian"
 msgstr "Contrariano"
 
+
+msgid "Sampling"
+msgstr "Campionamento"
+
+msgid "Sampling presets — temperature and penalties for the round"
+msgstr "Preset di campionamento — temperatura e penalità del turno"
+
+msgid "Default"
+msgstr "Predefinito"
+
+msgid "Instruct General"
+msgstr "Instruct Generale"
+
+msgid "Instruct Reasoning"
+msgstr "Instruct Ragionamento"
+
+msgid "Thinking General"
+msgstr "Pensiero Generale"
+
+msgid "Thinking Precise"
+msgstr "Pensiero Preciso"
+

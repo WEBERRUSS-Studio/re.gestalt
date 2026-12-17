@@ -582,3 +582,25 @@ msgstr "Bayesian"
 msgid "Contrarian"
 msgstr "Karşıt"
 
+
+msgid "Sampling"
+msgstr "Örnekleme"
+
+msgid "Sampling presets — temperature and penalties for the round"
+msgstr "Örnekleme ön ayarları — tur için sıcaklık ve cezalar"
+
+msgid "Default"
+msgstr "Varsayılan"
+
+msgid "Instruct General"
+msgstr "Instruct Genel"
+
+msgid "Instruct Reasoning"
+msgstr "Instruct Akıl Yürütme"
+
+msgid "Thinking General"
+msgstr "Düşünme Genel"
+
+msgid "Thinking Precise"
+msgstr "Düşünme Hassas"
+

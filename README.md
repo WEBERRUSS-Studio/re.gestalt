@@ -37,7 +37,11 @@ persisted on disk, so the next round builds on the earlier ones instead of
 starting over. The model is selected per document in the editor header. A
 **Thinking** button in the same header toggles the model's reasoning: pick
 a depth (Quick → Unlimited) and a thinking style (from _Think Less_ to
-_MAX Thinking_) — with the toggle off, requests stay exactly as before.
+_MAX Thinking_) — with the toggle off, requests stay exactly as before. A
+**Sampling** button next to it picks the round's sampling profile:
+_Default_ writes no overrides; the four presets (_Instruct General_,
+_Instruct Reasoning_, _Thinking General_, _Thinking Precise_) set
+temperature, top-p/k and the penalties.
 
 Nothing the AI produces touches the document by itself: every edit arrives as
 a **proposal → diff → accept/reject**, each tab keeps its own pending
