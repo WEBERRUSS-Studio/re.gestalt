@@ -332,7 +332,7 @@ enum Msg {
     Triggered(CaptureOutcome),
     /// The editor handed off a text source (NR-44): the selection (or
     /// the whole document) arrives as explicit text — no capture, no
-    /// clipboard read (DEC-0050).
+    /// clipboard read (DEC-0054).
     Handoff(String),
     /// The prompt buffer changed (the Send sensitivity + the placeholder).
     PromptTextChanged,
@@ -424,7 +424,7 @@ impl SimpleComponent for App {
 
         let widgets = build_ui(&root, &sender);
 
-        // The editor→assistant handoff bridge (NR-44; DEC-0050): the
+        // The editor→assistant handoff bridge (NR-44; DEC-0054): the
         // editor is a lib module — it cannot see this Msg, so the
         // bridge is one registered closure carrying the sender. The
         // payload rides as explicit text (no clipboard round-trip).
@@ -542,7 +542,7 @@ impl SimpleComponent for App {
                 self.focus_prompt();
             }
             Msg::Handoff(text) => {
-                // The internal handoff (NR-44; DEC-0050): the round
+                // The internal handoff (NR-44; DEC-0054): the round
                 // resets like any trigger, but there is NO capture —
                 // the text source is explicit, so the refusal/fallback
                 // paths never fire (they only ever fire on real

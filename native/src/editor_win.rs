@@ -779,7 +779,7 @@ thread_local! {
     /// The registered handoff closure: the assistant component wires
     /// it at init (it owns the ComponentSender). The editor is a lib
     /// module — it cannot see the bin's Msg, so the bridge is ONE
-    /// registered closure (the only editor→assistant path; DEC-0050).
+    /// registered closure (the only editor→assistant path; DEC-0054).
     static ASK_ASSISTANT: RefCell<Option<HandoffFn>> = RefCell::new(None);
 }
 
@@ -814,7 +814,7 @@ fn handoff_choice(selection: Option<&str>, whole: &str) -> String {
 
 /// The assistant handoff (NR-44): the current selection — or the whole
 /// document without one — rides to the assistant window as an explicit
-/// text source. NO clipboard round-trip (DEC-0050: the freshness rule
+/// text source. NO clipboard round-trip (DEC-0054: the freshness rule
 /// governs captures; there is none here); the answer still lands in
 /// the clipboard as shipped — the paste stays the user's act. An empty
 /// document with no selection hands off nothing: an honest probe, no
@@ -2493,7 +2493,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
 
         // The assistant handoff (NR-44): the selection — or the whole
         // document without one — rides to the assistant window as an
-        // explicit text source (Ctrl+Shift+A; DEC-0050). The tooltip
+        // explicit text source (Ctrl+Shift+A; DEC-0054). The tooltip
         // carries the key (the in-app documentation pattern).
         let ask_button = gtk::Button::from_icon_name("help-about-symbolic");
         i18n::tooltip(&ask_button, "Ask the assistant (Ctrl+Shift+A)");
