@@ -27,6 +27,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::prompt_build::{self, PromptSelections};
+use crate::sampling::{self, SamplingParams};
 use crate::thinking;
 
 /// Overall timeout for a chat-completion request (connect + response).
@@ -54,6 +55,22 @@ struct ChatRequest {
     chat_template_kwargs: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_budget: Option<i32>,
+    /// The sampling payload (AW-05, DEC-0059): the preset's parameters
+    /// at the root + the Ollama mirror in `options`. `Default` → every
+    /// field `None`: the body carries exactly the keys it carried
+    /// before the feature (the no-op fence extends).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeat_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repetition_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<serde_json::Value>,
 }
 
 /// `stream_options` of the chat-completions request: ask the provider to
@@ -308,6 +325,22 @@ fn sanitize_ai_params(temperature: f32, max_tokens: u32) -> (f32, u32) {
     (temp, max)
 }
 
+/// The sampling body of one request (AW-05, DEC-0059): the selected
+/// preset's parameters — sanitized through the SAME guard — at the root
+/// and the Ollama mirror; `Default` → the config temperature and no new
+/// keys (the no-op fence extends to the sampling fields).
+fn sampling_body(sel: &PromptSelections, config: &AIConfig) -> sampling::SamplingBody {
+    let (base_temp, _) = sanitize_ai_params(config.temperature, config.max_tokens);
+    let preset = sel.sampling.map(|p| {
+        let (t, _) = sanitize_ai_params(p.temperature, config.max_tokens);
+        SamplingParams {
+            temperature: t,
+            ..p
+        }
+    });
+    sampling::body(preset, base_temp)
+}
+
 /// Sends a prompt to the AI and returns the processed response plus the
 /// timing/token stats (`PromptResult`).
 ///
@@ -327,10 +360,20 @@ pub async fn send_prompt(
     // Sanitize the numeric parameters (clamps max_tokens=0 and out-of-range /
     // non-finite temperature) — a single choke point covering both the
     // caller-provided overrides and the config defaults.
-    let (used_temp, used_max) = sanitize_ai_params(
+    let (config_temp, used_max) = sanitize_ai_params(
         opts.temperature.unwrap_or(config.temperature),
         opts.max_tokens.unwrap_or(config.max_tokens),
     );
+    // The sampling body (AW-05): the selected preset's parameters or the
+    // config defaults. The per-round temperature override (if any) wins
+    // over the preset — the preset replaces the sampling PROFILE, an
+    // explicit round override is the user's stronger act.
+    let sb = sampling_body(&opts.selections, config);
+    let used_temp = if opts.temperature.is_some() {
+        config_temp
+    } else {
+        sb.temperature
+    };
 
     let started = std::time::Instant::now();
     eprintln!(
@@ -389,9 +432,15 @@ pub async fn send_prompt(
         stream_options: Some(StreamOptions {
             include_usage: true,
         }),
-        top_p: None,
+        top_p: sb.top_p,
         chat_template_kwargs: chat_template_kwargs.clone(),
         reasoning_budget,
+        top_k: sb.top_k,
+        min_p: sb.min_p,
+        presence_penalty: sb.presence_penalty,
+        repeat_penalty: sb.repeat_penalty,
+        repetition_penalty: sb.repetition_penalty,
+        options: sb.options.clone(),
     };
 
     let resp = client
@@ -453,11 +502,17 @@ pub async fn send_prompt(
             max_tokens: Some(used_max),
             stream: false,
             stream_options: None,
-            top_p: None,
+            top_p: sb.top_p,
             // The retry carries the IDENTICAL request — including the
-            // thinking payload (DEC-0059).
+            // thinking + sampling payloads (DEC-0059).
             chat_template_kwargs,
             reasoning_budget,
+            top_k: sb.top_k,
+            min_p: sb.min_p,
+            presence_penalty: sb.presence_penalty,
+            repeat_penalty: sb.repeat_penalty,
+            repetition_penalty: sb.repetition_penalty,
+            options: sb.options.clone(),
         };
         return send_blocking(&endpoint, &config.api_key, &fallback, started).await;
     }
@@ -942,7 +997,11 @@ async fn chat_raw(
     messages: Vec<ChatMessage>,
     delta_tx: Option<&std::sync::mpsc::Sender<String>>,
 ) -> Result<String, String> {
-    let (used_temp, used_max) = sanitize_ai_params(config.temperature, config.max_tokens);
+    // The sampling body (AW-05): the preset's parameters or the config
+    // defaults (sanitized); the temperature rides the body with them.
+    let sb = sampling_body(sel, config);
+    let used_temp = sb.temperature;
+    let (_, used_max) = sanitize_ai_params(config.temperature, config.max_tokens);
     // The thinking payload (DEC-0059): absent unless thinking is on.
     let (chat_template_kwargs, reasoning_budget) =
         thinking::payload(sel.thinking_enabled, sel.thinking_depth);
@@ -963,9 +1022,15 @@ async fn chat_raw(
             // omitting it gives fewer providers a reason to 400 (the
             // assistant's include_usage path keeps its own fallback).
             stream_options: None,
-            top_p: None,
+            top_p: sb.top_p,
             chat_template_kwargs,
             reasoning_budget,
+            top_k: sb.top_k,
+            min_p: sb.min_p,
+            presence_penalty: sb.presence_penalty,
+            repeat_penalty: sb.repeat_penalty,
+            repetition_penalty: sb.repetition_penalty,
+            options: sb.options.clone(),
         };
         let resp = client
             .post(&endpoint)
@@ -1046,6 +1111,9 @@ async fn chat_raw_blocking(
     // The thinking payload (DEC-0059): absent unless thinking is on.
     let (chat_template_kwargs, reasoning_budget) =
         thinking::payload(sel.thinking_enabled, sel.thinking_depth);
+    // The sampling body (AW-05): the same fields as the streaming round
+    // — the retry carries the identical request.
+    let sb = sampling_body(sel, config);
     let request = ChatRequest {
         model: config.model.clone(),
         messages,
@@ -1053,9 +1121,15 @@ async fn chat_raw_blocking(
         max_tokens: Some(used_max),
         stream: false,
         stream_options: None,
-        top_p: None,
+        top_p: sb.top_p,
         chat_template_kwargs,
         reasoning_budget,
+        top_k: sb.top_k,
+        min_p: sb.min_p,
+        presence_penalty: sb.presence_penalty,
+        repeat_penalty: sb.repeat_penalty,
+        repetition_penalty: sb.repetition_penalty,
+        options: sb.options.clone(),
     };
     let resp = client
         .post(endpoint)
@@ -1569,10 +1643,11 @@ pub async fn fetch_models(config: &AIConfig) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHAT_SYSTEM_PROMPT, ChatRequest, ChatResponse, EDIT_SYSTEM_PROMPT, INVALID_EDIT_RESPONSE,
-        PLAN_SYSTEM_PROMPT, PromptSelections, StreamAccumulator, build_api_url, chat_messages,
-        diff_selection, edit_messages, extract_replacement, plan_messages, raw_content_of,
-        sanitize_ai_params, strip_thinking_tags, thinking, word_spans,
+        AIConfig, CHAT_SYSTEM_PROMPT, ChatRequest, ChatResponse, EDIT_SYSTEM_PROMPT,
+        INVALID_EDIT_RESPONSE, PLAN_SYSTEM_PROMPT, PromptSelections, StreamAccumulator,
+        build_api_url, chat_messages, diff_selection, edit_messages, extract_replacement,
+        plan_messages, raw_content_of, sampling, sampling_body, sanitize_ai_params,
+        strip_thinking_tags, thinking, word_spans,
     };
     use crate::thinking::ThinkingDepth;
 
@@ -2337,21 +2412,99 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // The thinking payload in the request body (AW-04, DEC-0059).
+    // The thinking + sampling payload in the request body (AW-04/05,
+    // DEC-0059). `request_for` mirrors the production wiring: the
+    // sampling body + the thinking payload of the SAME selections land
+    // in one ChatRequest.
     // -----------------------------------------------------------------
 
-    fn base_request(kwargs: Option<serde_json::Value>, budget: Option<i32>) -> ChatRequest {
+    fn request_for(sel: &PromptSelections) -> ChatRequest {
+        let config = AIConfig::default();
+        let sb = sampling_body(sel, &config);
+        let (chat_template_kwargs, reasoning_budget) =
+            thinking::payload(sel.thinking_enabled, sel.thinking_depth);
         ChatRequest {
             model: "test-model".to_string(),
             messages: vec![],
-            temperature: 0.7,
+            temperature: sb.temperature,
             max_tokens: Some(2048),
             stream: false,
             stream_options: None,
-            top_p: None,
-            chat_template_kwargs: kwargs,
-            reasoning_budget: budget,
+            top_p: sb.top_p,
+            chat_template_kwargs,
+            reasoning_budget,
+            top_k: sb.top_k,
+            min_p: sb.min_p,
+            presence_penalty: sb.presence_penalty,
+            repeat_penalty: sb.repeat_penalty,
+            repetition_penalty: sb.repetition_penalty,
+            options: sb.options,
         }
+    }
+
+    /// f32 values serialize through f64 (0.7f32 → 0.699999988…): the
+    /// table's decimal values are compared within float tolerance,
+    /// never exactly.
+    fn close(v: &serde_json::Value, expected: f32) -> bool {
+        v.as_f64()
+            .is_some_and(|f| (f - f64::from(expected)).abs() < 1e-5)
+    }
+
+    #[test]
+    fn default_request_body_carries_no_new_keys() {
+        // The no-op fence at the body level (DEC-0059): nothing
+        // selected → the config temperature and NONE of the feature's
+        // keys (thinking, sampling, options).
+        let body = serde_json::to_value(request_for(&PromptSelections::default())).unwrap();
+        assert_eq!(
+            body["temperature"],
+            serde_json::json!(AIConfig::default().temperature)
+        );
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert!(body.get("reasoning_budget").is_none());
+        assert!(body.get("top_p").is_none());
+        assert!(body.get("top_k").is_none());
+        assert!(body.get("min_p").is_none());
+        assert!(body.get("presence_penalty").is_none());
+        assert!(body.get("repeat_penalty").is_none());
+        assert!(body.get("repetition_penalty").is_none());
+        assert!(body.get("options").is_none());
+    }
+
+    #[test]
+    fn sampling_preset_lands_at_the_root_and_in_the_mirror() {
+        let sel = PromptSelections {
+            sampling: sampling::SAMPLING_PRESETS[1],
+            ..Default::default()
+        };
+        let body = serde_json::to_value(request_for(&sel)).unwrap();
+        // Root: the Instruct General profile, verbatim (handoff §3.5;
+        // decimals compared within float tolerance).
+        assert!(close(&body["temperature"], 0.7));
+        assert!(close(&body["top_p"], 0.8));
+        assert_eq!(body["top_k"], serde_json::json!(20));
+        assert!(close(&body["min_p"], 0.0));
+        assert!(close(&body["presence_penalty"], 1.5));
+        assert!(close(&body["repeat_penalty"], 1.0));
+        assert!(close(&body["repetition_penalty"], 1.0));
+        // The Ollama mirror: the six keys, agreeing with the root.
+        let options = body["options"].as_object().unwrap();
+        assert_eq!(options.len(), 6);
+        assert!(close(&options["temperature"], 0.7));
+        assert!(close(&options["top_p"], 0.8));
+        assert_eq!(options["top_k"], serde_json::json!(20));
+        assert!(options.get("repetition_penalty").is_none());
+    }
+
+    #[test]
+    fn thinking_precise_overrides_temperature_and_presence() {
+        let sel = PromptSelections {
+            sampling: sampling::SAMPLING_PRESETS[4],
+            ..Default::default()
+        };
+        let body = serde_json::to_value(request_for(&sel)).unwrap();
+        assert!(close(&body["temperature"], 0.6));
+        assert!(close(&body["presence_penalty"], 0.0));
     }
 
     #[test]
@@ -2359,16 +2512,19 @@ mod tests {
         // The no-op fence at the body level (DEC-0059): with thinking
         // off the payload is absent and the body carries no
         // chat_template_kwargs/reasoning_budget keys at all.
-        let (kwargs, budget) = thinking::payload(false, ThinkingDepth::Max);
-        let body = serde_json::to_value(base_request(kwargs, budget)).unwrap();
+        let body = serde_json::to_value(request_for(&PromptSelections::default())).unwrap();
         assert!(body.get("chat_template_kwargs").is_none());
         assert!(body.get("reasoning_budget").is_none());
     }
 
     #[test]
     fn request_body_carries_the_thinking_payload_when_on() {
-        let (kwargs, budget) = thinking::payload(true, ThinkingDepth::Deep);
-        let body = serde_json::to_value(base_request(kwargs, budget)).unwrap();
+        let sel = PromptSelections {
+            thinking_enabled: true,
+            thinking_depth: ThinkingDepth::Deep,
+            ..Default::default()
+        };
+        let body = serde_json::to_value(request_for(&sel)).unwrap();
         assert_eq!(
             body["chat_template_kwargs"],
             serde_json::json!({ "enable_thinking": true })
@@ -2379,8 +2535,12 @@ mod tests {
     #[test]
     fn unlimited_thinking_carries_the_negative_budget() {
         // DEPTH_MAP: Unlimited = −1 (the server's own cap).
-        let (kwargs, budget) = thinking::payload(true, ThinkingDepth::Unlimited);
-        let body = serde_json::to_value(base_request(kwargs, budget)).unwrap();
+        let sel = PromptSelections {
+            thinking_enabled: true,
+            thinking_depth: ThinkingDepth::Unlimited,
+            ..Default::default()
+        };
+        let body = serde_json::to_value(request_for(&sel)).unwrap();
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
         assert_eq!(body["reasoning_budget"], -1);
     }

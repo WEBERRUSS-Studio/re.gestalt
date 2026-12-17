@@ -122,6 +122,20 @@ fn add_toggle_group(
     }
 }
 
+/// The round's selections (AW-04/05): the thinking state and the
+/// sampling preset index compose into one `PromptSelections` — the
+/// three request call sites read this at send time (owned — no borrow
+/// across await). The sampling index is clamped into the table (an
+/// out-of-range index reads as `Default` — no overrides).
+fn round_selections(doc: &EditorDoc) -> PromptSelections {
+    let mut sel = doc.thinking.borrow().selections();
+    sel.sampling = crate::sampling::SAMPLING_PRESETS
+        .get(doc.sampling.get())
+        .copied()
+        .flatten();
+    sel
+}
+
 /// The instruct round-trip message: the outcome plus the captured
 /// selection range plus the tab index at send time (the proposal
 /// must land on the document it was made for, never the one that happens
@@ -691,6 +705,10 @@ pub struct EditorDoc {
     /// The thinking controls' state (AW-04): the rounds read it when
     /// they build their `PromptSelections`.
     thinking: Rc<RefCell<ThinkingUiState>>,
+    /// The sampling preset index (AW-05): index into
+    /// `sampling::SAMPLING_PRESETS` (0 = `Default` = no overrides).
+    /// The rounds read it with the thinking state at send time.
+    sampling: Rc<Cell<usize>>,
     // --- Plan mode: whole-document edits with anchored
     // resolution; the checklist re-resolves after every apply, stale
     // anchors stay unclear. ---
@@ -3784,6 +3802,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             autosave_scheduled: Rc::new(Cell::new(false)),
             recovery_offered: Rc::new(Cell::new(false)),
             thinking: Rc::new(RefCell::new(ThinkingUiState::default())),
+            sampling: Rc::new(Cell::new(0)),
         });
 
         // The struct-built action buttons carry their translated,
@@ -4061,6 +4080,48 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         thinking_popover.set_child(Some(&thinking_box));
         thinking_button.set_popover(Some(&thinking_popover));
         header.pack_end(&thinking_button);
+
+        // The sampling control (AW-05): a menu button + popover with
+        // the five SAMPLING_PRESETS (handoff §3.5) — `Default` writes
+        // no overrides (the no-op fence extends to the sampling
+        // fields); the rounds read the index at send time.
+        let sampling_state = doc.sampling.clone();
+        let sampling_button = gtk::MenuButton::new();
+        // The MenuButton's label is set from the msgid at construction
+        // (the internal label is not addressable for the live-switch
+        // registry — the AW-04 measurement; the popover's own widgets
+        // ARE registered).
+        sampling_button.set_label(&i18n::msg("Sampling"));
+        i18n::tooltip(
+            &sampling_button,
+            "Sampling presets — temperature and penalties for the round",
+        );
+        let sampling_popover = gtk::Popover::new();
+        sampling_popover.set_has_arrow(true);
+        let sampling_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        sampling_box.set_margin_top(6);
+        sampling_box.set_margin_bottom(6);
+        sampling_box.set_margin_start(12);
+        sampling_box.set_margin_end(12);
+        {
+            // The preset label msgids — call-site literals (the
+            // `i18n::msgid` extraction marker), paired with
+            // `sampling::SAMPLING_PRESETS` by index (0 = "Default").
+            let preset_msgs: [&'static str; 5] = [
+                i18n::msgid("Default"),
+                i18n::msgid("Instruct General"),
+                i18n::msgid("Instruct Reasoning"),
+                i18n::msgid("Thinking General"),
+                i18n::msgid("Thinking Precise"),
+            ];
+            let pick = Rc::new(move |i: usize| {
+                sampling_state.set(i);
+            }) as Rc<dyn Fn(usize)>;
+            add_toggle_group(&sampling_box, &preset_msgs, 0, pick);
+        }
+        sampling_popover.set_child(Some(&sampling_box));
+        sampling_button.set_popover(Some(&sampling_popover));
+        header.pack_end(&sampling_button);
 
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
@@ -4535,7 +4596,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 let delta_tx = idelta_for_propose.clone();
                 // The thinking controls (AW-04): the round reads the
                 // state at send time (owned — no borrow across await).
-                let selections = doc.thinking.borrow().selections();
+                let selections = round_selections(doc);
                 relm4::spawn(async move {
                     let outcome = ai::send_chat(
                         &config,
@@ -4585,7 +4646,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             let delta_tx = idelta_for_propose.clone();
             // The thinking controls (AW-04): the round reads the state
             // at send time (owned — no borrow across await).
-            let selections = doc.thinking.borrow().selections();
+            let selections = round_selections(doc);
             relm4::spawn(async move {
                 let outcome = ai::propose_edit_stream(
                     &config,
@@ -4798,7 +4859,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             let delta_tx = pdelta_for_run.clone();
             // The thinking controls (AW-04): the round reads the state
             // at send time (owned — no borrow across await).
-            let selections = doc.thinking.borrow().selections();
+            let selections = round_selections(doc);
             relm4::spawn(async move {
                 let outcome = ai::propose_plan_stream(
                     &config,
