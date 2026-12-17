@@ -4,7 +4,9 @@
 > work in progress. It is **not a release**: no tagged version, no stability
 > guarantees yet. Expect changes.
 
-AI text assistant for **GNOME Linux** (Wayland). Built with **GTK4 +
+AI text assistant for **GNOME Linux** (Wayland) with two surfaces: the
+**assistant** — a prompt window for text work across applications — and a
+**Markdown editor** with a built-in AI chat panel. Built with **GTK4 +
 libadwaita + relm4** (Rust).
 
 Mark text in any application, fire the trigger, type a prompt — the AI response
@@ -21,6 +23,28 @@ clipboard must differ from what the app last consumed or wrote — keeps stale
 content and the app's own answers out of the next capture, and the response
 lands on the clipboard for you to paste.
 
+## The editor
+
+A multi-tab Markdown/plain-text surface: open and save `.md`, `.markdown`,
+`.txt` (atomic writes), recent files and drag & drop, search & replace
+(Ctrl+F / Ctrl+H), markdown highlighting. An autosave keeps the recovery
+cache current while you type — an interrupted session offers to recover its
+documents on the next start.
+
+The chat panel (a collapsible right column) is one conversation per
+document: instruct, plan and question rounds accumulate as a thread,
+persisted on disk, so the next round builds on the earlier ones instead of
+starting over. The model is selected per document in the editor header.
+
+Nothing the AI produces touches the document by itself: every edit arrives as
+a **proposal → diff → accept/reject**, each tab keeps its own pending
+proposal when you switch away, and a question answer enters the text only
+through the explicit **Insert at caret** act.
+
+The two surfaces are connected: the editor hands the current selection — or
+the whole document — to the assistant, and the assistant header opens the
+editor.
+
 ## Quick Start
 
 ```bash
@@ -29,10 +53,14 @@ cargo build
 ./target/debug/re-gestalt          # first run shows onboarding
 ```
 
-System requirements: a GNOME/Wayland session and the GTK4 + libadwaita
-development packages (Fedora: `sudo dnf install gtk4-devel
-libadwaita-devel`). Settings live in GSettings (`com.gestalt.re`); the schema
-is compiled and materialized by the build, no installation step.
+System requirements: a GNOME/Wayland session, the GTK4 + libadwaita
+development packages and gettext (the build compiles the app's GSettings
+schema and its translation catalogs and embeds them in the binary —
+settings live in GSettings (`com.gestalt.re`), no installation step).
+Fedora: `sudo dnf install gtk4-devel libadwaita-devel gettext`.
+
+The interface ships in English, German, French, Spanish, Italian and Turkish,
+switched live in Settings → General.
 
 ## Tests
 
