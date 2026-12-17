@@ -20,6 +20,9 @@
 // owns the imperatively-built window (the onboarding pattern).
 // The history module — the editor's AI thread (UX-07, DEC-0057):
 // turns, the scope router, the trim, the disk-persisted store.
+// The prompt-build module — the modular system-prompt assembly
+// (DEC-0058): the writing controls composed in the handoff §3.1 order,
+// with the no-op fence.
 
 pub mod ai;
 pub mod autostart;
@@ -29,6 +32,7 @@ pub mod editor_win;
 pub mod history;
 pub mod i18n;
 pub mod logger;
+pub mod prompt_build;
 pub mod prompts;
 pub mod recovery;
 pub mod render;
