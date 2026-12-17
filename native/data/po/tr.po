@@ -422,3 +422,12 @@ msgstr "Asistana sor (Ctrl+Shift+A)"
 
 msgid "Select text first — or use Plan mode for the whole document"
 msgstr "Önce metin seç — veya tüm belge için Plan modunu kullan"
+
+msgid "AI panel"
+msgstr "Yapay zekâ paneli"
+
+msgid "Whole document"
+msgstr "Tüm belge"
+
+msgid "Selection · {count} characters"
+msgstr "Seçim · {count} karakter"
