@@ -635,7 +635,10 @@ replace the selection alone.\n\
 /// One diff hunk of the edit proposal: the OLD and NEW text of a run of
 /// lines, tagged with what happened to them. The UI paints
 /// them as a unified diff; it never computes a diff itself.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// `Deserialize` (UX-07): the thread store persists proposals — a
+/// re-shown proposal re-displays its diff from disk. Additive derive,
+/// the contract's shape is unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiffHunk {
     /// `"equal"` (unchanged), `"removed"` (old only), `"added"` (new only).
     pub kind: String,
@@ -655,7 +658,7 @@ pub struct DiffHunk {
 
 /// One word-level span inside a changed hunk: `"equal"` (the
 /// word survived the rewrite) or `"removed"` / `"added"` (it did not).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WordSpan {
     pub kind: String,
     pub text: String,
@@ -663,7 +666,8 @@ pub struct WordSpan {
 
 /// The edit proposal: the extracted replacement plus the
 /// line diff of selection vs replacement (hunks the diff panel renders).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// `Deserialize` (UX-07): the thread store persists proposals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EditProposal {
     pub replacement: String,
     pub diff: Vec<DiffHunk>,
@@ -1048,6 +1052,67 @@ fn raw_content_of(body: &serde_json::Value) -> String {
         .to_string()
 }
 
+// ---------------------------------------------------------------------------
+// The chat call (UX-07, DEC-0057 §4.3a) — the ONLY new AI shape.
+// ---------------------------------------------------------------------------
+//
+// A free-text streaming round mirroring `send_prompt`'s plumbing (the
+// `chat_raw` machinery: streaming with the non-streaming fallback) but
+// with a chat system prompt instead of an edit/plan contract. It
+// returns TEXT — never JSON, never a buffer write: the trust boundary
+// (DEC-0057 §7) is answered at the module boundary — a Question turn's
+// answer is a String for the panel, and applying it would be a future
+// explicit act, never automatic. The edit and plan contracts are NOT
+// touched: routing by scope keeps the two proven contracts intact.
+
+/// The chat system prompt: a free-text Q&A round about the document.
+const CHAT_SYSTEM_PROMPT: &str = "\
+You are a Markdown editing assistant for a text editor. The user asks \
+you a question about their document; answer it directly. You do NOT \
+edit the document: reply with free-form text only, no JSON, no \
+replacement objects, no edit lists.";
+
+/// The chat request's messages (PURE — the assembly the tests pin):
+/// the chat system prompt, the thread history as role/content pairs
+/// (`history::history_context` produces them), then the current
+/// context + the question. No JSON-contract marker ever rides a chat
+/// round — the answer is free text. An empty context (no document
+/// loaded) carries the question alone.
+pub fn chat_messages(
+    history: &[(String, String)],
+    context: &str,
+    instruction: &str,
+) -> Vec<(String, String)> {
+    let mut messages = vec![("system".to_string(), CHAT_SYSTEM_PROMPT.to_string())];
+    messages.extend_from_slice(history);
+    let user = if context.trim().is_empty() {
+        format!("Question:\n{instruction}")
+    } else {
+        format!("Context:\n---\n{context}\n---\n\nQuestion:\n{instruction}")
+    };
+    messages.push(("user".to_string(), user));
+    messages
+}
+
+/// The chat call: a free-text streaming round about the document. The
+/// deltas ride `delta_tx` as they arrive (the UI paints the answer
+/// writing); the returned `String` is the full answer (thinking tags
+/// stripped — the same post-processing the contracts apply).
+pub async fn send_chat(
+    config: &AIConfig,
+    history: &[(String, String)],
+    context: &str,
+    instruction: &str,
+    delta_tx: Option<std::sync::mpsc::Sender<String>>,
+) -> Result<String, String> {
+    let messages: Vec<ChatMessage> = chat_messages(history, context, instruction)
+        .into_iter()
+        .map(|(role, content)| ChatMessage { role, content })
+        .collect();
+    let raw = chat_raw(config, messages, delta_tx.as_ref()).await?;
+    Ok(strip_thinking_tags(&raw))
+}
+
 /// The edit contract. `selection` is the text the user
 /// marked in the editor, `before`/`after` its surrounding context (the
 /// window the UI sends), `instruction` the user's request. Returns
@@ -1153,7 +1218,10 @@ pub struct PlannedEdit {
 }
 
 /// A planned edit after the anchor resolver ran against the document.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// `Deserialize` (UX-07): the thread store persists plans — a re-shown
+/// plan re-displays from disk. Additive derive, the contract's shape
+/// is unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedEdit {
     pub edit: PlannedEdit,
     /// `"unique"` (applyable), `"ambiguous"` (several matches — ask),
@@ -1376,8 +1444,9 @@ pub async fn fetch_models(config: &AIConfig) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChatResponse, INVALID_EDIT_RESPONSE, StreamAccumulator, build_api_url, diff_selection,
-        extract_replacement, raw_content_of, sanitize_ai_params, strip_thinking_tags, word_spans,
+        ChatResponse, INVALID_EDIT_RESPONSE, StreamAccumulator, build_api_url, chat_messages,
+        diff_selection, extract_replacement, raw_content_of, sanitize_ai_params,
+        strip_thinking_tags, word_spans,
     };
 
     #[test]
@@ -1926,5 +1995,55 @@ mod tests {
             &[edit("", "alpha", "one", ""), edit("", "alpha", "two", "")],
         );
         assert!(both.iter().all(|r| r.status == "ambiguous"));
+    }
+
+    // --- The chat call's assembly (UX-07, DEC-0057 §4.3a) ---
+    //
+    // The suite stays display-free AND network-free (the house pattern:
+    // no HTTP mocks) — the chat call's contract is pinned at its PURE
+    // assembly: the chat shape carries no JSON-contract marker, the
+    // history rides between the system prompt and the question, and
+    // the answer path is `chat_raw`'s (proven plumbing: the
+    // accumulator tests above + the live rounds). The live round trip
+    // is the designer's session leg.
+
+    #[test]
+    fn chat_call_returns_text_not_json() {
+        let history = vec![
+            ("user".to_string(), "[Selection] make it formal".to_string()),
+            (
+                "assistant".to_string(),
+                "Proposed a replacement for the selection.".to_string(),
+            ),
+        ];
+        let messages = chat_messages(&history, "the document text", "what does this say?");
+        // The chat system prompt leads — the Q&A stance.
+        assert_eq!(messages[0].0, "system");
+        assert!(messages[0].1.contains("Markdown editing assistant"));
+        assert!(messages[0].1.contains("do NOT"));
+        assert!(messages[0].1.contains("free-form text"));
+        assert!(messages[0].1.contains("no JSON"));
+        // The history rides between the system prompt and the question.
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[1], history[0]);
+        assert_eq!(messages[2], history[1]);
+        // The current round: context + question — and NO contract
+        // marker (the edit/plan prompts demand "Reply with the JSON
+        // object only"; a chat round never does).
+        assert_eq!(messages[3].0, "user");
+        assert!(messages[3].1.contains("the document text"));
+        assert!(messages[3].1.contains("what does this say?"));
+        assert!(!messages[3].1.contains("JSON object only"));
+        assert!(!messages[3].1.contains("Reply with"));
+    }
+
+    #[test]
+    fn chat_messages_without_context_carry_the_question_alone() {
+        // No document loaded (an empty context): the question stands
+        // alone — no empty "Context:" block.
+        let messages = chat_messages(&[], "", "how does markdown work?");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].1, "Question:\nhow does markdown work?");
+        assert!(!messages[1].1.contains("Context:"));
     }
 }

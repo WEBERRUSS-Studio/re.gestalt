@@ -18,12 +18,15 @@
 // round-trip, dirty guard, Ctrl+S, save-target memory). A lib module
 // because relm4 0.11 has no secondary-window support: main()'s tray wiring
 // owns the imperatively-built window (the onboarding pattern).
+// The history module — the editor's AI thread (UX-07, DEC-0057):
+// turns, the scope router, the trim, the disk-persisted store.
 
 pub mod ai;
 pub mod autostart;
 pub mod capture;
 pub mod editor;
 pub mod editor_win;
+pub mod history;
 pub mod i18n;
 pub mod logger;
 pub mod prompts;

@@ -25,6 +25,7 @@
 #![allow(deprecated)]
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 // The lib target sees the raw crate names (the bin's adw/gtk come from
@@ -37,6 +38,7 @@ use gtk4::glib::Propagation;
 
 use crate::ai;
 use crate::editor;
+use crate::history::{self, Outcome};
 use crate::i18n;
 use crate::recovery;
 use crate::render;
@@ -46,21 +48,29 @@ use crate::render;
 /// destroyed).
 pub type EditorState = Rc<RefCell<Option<Rc<EditorDoc>>>>;
 
-/// A pending edit proposal: the replacement, its diff hunks, and
-/// THE RANGE IT WAS MADE FOR — captured at propose time as gtk text-buffer
-/// offsets. Accept splices exactly this range (the `proposalRange`
-/// contract: a later selection must not redirect it); any document edit
-/// drops the proposal instead of splicing into shifted text ("anchors
-/// never guess").
 /// The instruct round-trip message: the outcome plus the captured
 /// selection range plus the tab index at send time (the proposal
 /// must land on the document it was made for, never the one that happens
-/// to be selected when the AI answers).
-type ProposeMsg = (Result<ai::EditProposal, String>, usize, usize, Option<u32>);
+/// to be selected when the AI answers) plus the round's instruction +
+/// model (UX-07 — the resolved turn records them on the thread).
+struct ProposeMsg {
+    outcome: Result<ai::EditProposal, String>,
+    start: usize,
+    end: usize,
+    tab_index: Option<u32>,
+    instruction: String,
+    model: String,
+}
 
 /// The plan round-trip message: the outcome plus the tab index at send
-/// time (same landing rule as the proposal).
-type PlanMsg = (Result<Vec<ai::ResolvedEdit>, String>, Option<u32>);
+/// time (same landing rule as the proposal) plus the round's
+/// instruction + model (UX-07).
+struct PlanMsg {
+    outcome: Result<Vec<ai::ResolvedEdit>, String>,
+    tab_index: Option<u32>,
+    instruction: String,
+    model: String,
+}
 
 /// The typing burst boundary for the snapshot stack: an edit
 /// that comes this long after the previous one starts a new undo step —
@@ -105,12 +115,22 @@ impl SnapshotStack {
     }
 }
 
+/// A pending edit proposal: the proposal itself (the replacement + its
+/// diff hunks) and THE RANGE IT WAS MADE FOR — captured at propose
+/// time as gtk text-buffer offsets. Accept splices exactly this range
+/// (the `proposalRange` contract: a later selection must not redirect
+/// it); any document edit drops the proposal instead of splicing into
+/// shifted text ("anchors never guess"). The instruction + model +
+/// thread key (UX-07) let the resolved turn be recorded on the
+/// document the proposal was made for, whatever happens to it.
 #[derive(Clone)]
 struct PendingProposal {
-    replacement: String,
-    diff: Vec<ai::DiffHunk>,
+    proposal: ai::EditProposal,
     start: usize,
     end: usize,
+    instruction: String,
+    model: String,
+    thread_key: String,
 }
 
 /// The search state (search & replace): the query, the case flag, the
@@ -600,6 +620,10 @@ pub struct EditorDoc {
     plan_apply_all: gtk::Button,
     plan_edits: Rc<RefCell<Vec<ai::ResolvedEdit>>>,
     plan_busy: Rc<Cell<bool>>,
+    // --- The AI thread (UX-07, DEC-0057): one thread per document,
+    // keyed by its history key. The cache is the in-session copy (no
+    // re-read per round); the disk file is the durable record. ---
+    threads: RefCell<HashMap<String, history::Thread>>,
     // --- Search & replace (window-level like the AI surfaces: a tab
     // switch drops the state, the tags live per buffer) ---
     search_bar: gtk::Box,
@@ -751,6 +775,14 @@ fn remember_opened(path: &str) {
 /// the caller cleans the old snapshot).
 fn tab_recovery_key(tab: &Tab) -> String {
     recovery::recovery_key(tab.path.borrow().as_deref(), tab.recovery_id)
+}
+
+/// The tab's history key (UX-07): the SAME identity pattern as the
+/// recovery key (DEC-0057 §5 — the thread is keyed by document, not
+/// by tab; a save-as moves it, `present_save_as` carries the old one
+/// along).
+fn tab_history_key(tab: &Tab) -> String {
+    history::history_key(tab.path.borrow().as_deref(), tab.recovery_id)
 }
 
 /// The recovery cleanup: the tab's snapshot goes when the document is
@@ -1293,9 +1325,27 @@ fn present_save_as(doc: &Rc<EditorDoc>, content: String) {
                     // NR-43: the save-as moves the tab's recovery key
                     // (untitled → path) — the old snapshot is stale now.
                     let old_key = tab_recovery_key(&tab);
+                    // UX-07: the thread key moves with it (DEC-0057
+                    // §5 — the thread follows the document, the stale
+                    // file goes; the NR-43 precedent).
+                    let old_history = tab_history_key(&tab);
                     *tab.path.borrow_mut() = Some(path);
                     if let Some(dir) = recovery::recovery_dir() {
                         recovery::delete_recovery(&dir, &old_key);
+                    }
+                    if let Some(dir) = history::history_dir() {
+                        let new_history = tab_history_key(&tab);
+                        if let Err(e) = history::move_history(&dir, &old_history, &new_history) {
+                            eprintln!("[re-gestalt] editor: history key move failed: {e}");
+                        }
+                        if let Some(thread) =
+                            doc_for_result.threads.borrow_mut().remove(&old_history)
+                        {
+                            doc_for_result
+                                .threads
+                                .borrow_mut()
+                                .insert(new_history, thread);
+                        }
                     }
                 }
                 mark_saved(&doc_for_result);
@@ -1419,7 +1469,9 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         let doc = &doc_for_changed;
         if !doc.applying.get() {
             if doc.proposal.borrow().is_some() {
-                drop_proposal(doc);
+                // A fresh edit abandons the pending proposal (UX-07:
+                // the turn records as never answered — not a reject).
+                drop_proposal(doc, Outcome::Unanswered);
             }
             if !doc.plan_edits.borrow().is_empty() {
                 doc.plan_edits.borrow_mut().clear();
@@ -1557,7 +1609,7 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
             doc.tabs.borrow().len()
         );
     }
-    drop_proposal(doc);
+    drop_proposal(doc, Outcome::Unanswered);
     doc.plan_edits.borrow_mut().clear();
     render_plan(doc);
     // The search state belonged to the closed document.
@@ -2271,15 +2323,140 @@ fn render_diff(doc: &EditorDoc, proposal: &PendingProposal) {
     while let Some(old) = doc.diff_rows.first_child() {
         doc.diff_rows.remove(&old);
     }
-    for hunk in &proposal.diff {
+    for hunk in &proposal.proposal.diff {
         doc.diff_rows.append(&hunk_label(hunk));
     }
 }
 
-/// Drop the pending proposal and hide the panel (reject — the document
-/// changes nothing — and every staleness path).
-fn drop_proposal(doc: &EditorDoc) {
-    *doc.proposal.borrow_mut() = None;
+/// Record one resolved turn on a document's thread (UX-07): the
+/// in-session cache avoids re-reading the disk per round; the write is
+/// best-effort (a failure is logged, never fatal — the thread never
+/// blocks the editor, the recovery contract).
+fn record_turn(doc: &EditorDoc, key: &str, turn: history::Turn) {
+    let Some(dir) = history::history_dir() else {
+        return;
+    };
+    let mut threads = doc.threads.borrow_mut();
+    let thread = threads
+        .entry(key.to_string())
+        .or_insert_with(|| history::read_history(&dir, key).unwrap_or_default());
+    history::append(thread, turn);
+    if let Err(e) = history::write_history(&dir, key, thread) {
+        eprintln!("[re-gestalt] editor: history write failed: {e}");
+    }
+}
+
+/// Record a dropped proposal's resolved turn (UX-07): the thread is
+/// the proposal's OWN document (the key it was made for — a tab switch
+/// never retargets it), whatever the outcome: accepted, explicitly
+/// rejected, or abandoned (an edit, a switch, a replacement).
+fn record_pending(doc: &EditorDoc, pending: &PendingProposal, outcome: Outcome) {
+    let mut turn = history::pending_turn(
+        history::Scope::Selection,
+        &pending.instruction,
+        &pending.model,
+    );
+    history::set_proposal(
+        &mut turn,
+        pending.proposal.clone(),
+        (pending.start, pending.end),
+    );
+    history::resolve(&mut turn, outcome);
+    record_turn(doc, &pending.thread_key, turn);
+}
+
+/// Record a round whose result never landed (UX-07): the round ran
+/// against ITS document while the user switched away — the thread
+/// stays the honest record (the proposal arrives as never answered;
+/// an error records as errored). The tab lookup is defensive: a
+/// closed tab's index records nothing.
+fn record_unlanded(
+    doc: &EditorDoc,
+    tab_index: Option<u32>,
+    instruction: &str,
+    model: &str,
+    landed: Result<ai::EditProposal, String>,
+    range: (usize, usize),
+) {
+    let Some(index) = tab_index else {
+        return;
+    };
+    let Some(tab) = doc.tabs.borrow().get(index as usize).cloned() else {
+        return;
+    };
+    let mut turn = history::pending_turn(history::Scope::Selection, instruction, model);
+    match landed {
+        Ok(proposal) => {
+            history::set_proposal(&mut turn, proposal, range);
+            history::resolve(&mut turn, Outcome::Unanswered);
+        }
+        Err(e) => {
+            history::set_error(&mut turn, &e);
+        }
+    }
+    record_turn(doc, &tab_history_key(&tab), turn);
+}
+
+/// The plan variant of `record_unlanded` (the Document scope's round
+/// result: the resolved plan, or the error).
+fn record_unlanded_plan(
+    doc: &EditorDoc,
+    tab_index: Option<u32>,
+    instruction: &str,
+    model: &str,
+    landed: Result<Vec<ai::ResolvedEdit>, String>,
+) {
+    let Some(index) = tab_index else {
+        return;
+    };
+    let Some(tab) = doc.tabs.borrow().get(index as usize).cloned() else {
+        return;
+    };
+    let mut turn = history::pending_turn(history::Scope::Document, instruction, model);
+    match landed {
+        Ok(edits) => {
+            history::set_plan(&mut turn, edits);
+        }
+        Err(e) => {
+            history::set_error(&mut turn, &e);
+        }
+    }
+    record_turn(doc, &tab_history_key(&tab), turn);
+}
+
+/// Mark the current document's latest plan turn as accepted (the
+/// apply path — applying a plan's edits IS its acceptance; the
+/// checklist only ever shows the latest plan, DEC-0057 §4.6).
+fn record_plan_applied(doc: &EditorDoc) {
+    let Some(dir) = history::history_dir() else {
+        return;
+    };
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let key = tab_history_key(&tab);
+    let mut threads = doc.threads.borrow_mut();
+    let Some(thread) = threads.get_mut(&key) else {
+        return;
+    };
+    if !history::resolve_latest_plan(&mut thread.turns) {
+        return;
+    }
+    if let Err(e) = history::write_history(&dir, &key, thread) {
+        eprintln!("[re-gestalt] editor: history write failed: {e}");
+    }
+}
+
+/// Drop the pending proposal and hide the panel — the document changes
+/// nothing — and record the round's terminal turn on its thread
+/// (UX-07): `Accepted` (the accept path spliced), `Rejected` (the
+/// user's explicit decision) or `Unanswered` (an edit, a tab switch, a
+/// replacement or a stale range abandoned it). Every staleness path
+/// and the reject flow ride this one funnel.
+fn drop_proposal(doc: &EditorDoc, outcome: Outcome) {
+    if let Some(pending) = doc.proposal.borrow_mut().take() {
+        record_pending(doc, &pending, outcome);
+    }
     doc.diff_panel.set_visible(false);
     // UX-05: the pending-proposal signal follows the proposal — once
     // dropped, nothing waits (the toggle's accent clears).
@@ -2299,7 +2476,7 @@ fn accept_proposal(doc: &EditorDoc) {
     };
     if pending.end > tab.buffer.end_iter().offset() as usize {
         eprintln!("[re-gestalt] editor: proposal range is stale — dropped, not spliced");
-        drop_proposal(doc);
+        drop_proposal(doc, Outcome::Unanswered);
         return;
     }
     // Guard the changed handler: this splice must not drop the proposal
@@ -2315,14 +2492,14 @@ fn accept_proposal(doc: &EditorDoc) {
     // (measured 2026-12-16 — the caret landed one replacement-length too
     // far when advancing again).
     let mut caret = tab.buffer.iter_at_offset(pending.start as i32);
-    tab.buffer.insert(&mut caret, &pending.replacement);
+    tab.buffer.insert(&mut caret, &pending.proposal.replacement);
     tab.buffer.place_cursor(&caret);
     doc.applying.set(false);
     eprintln!(
         "[re-gestalt] editor: proposal accepted ({} characters replaced)",
-        pending.replacement.chars().count()
+        pending.proposal.replacement.chars().count()
     );
-    drop_proposal(doc);
+    drop_proposal(doc, Outcome::Accepted);
 }
 
 // ---------------------------------------------------------------------------
@@ -2550,7 +2727,9 @@ fn write_history_text(doc: &Rc<EditorDoc>, tab: &Tab, text: &str) {
     tab.buffer.set_text(text);
     doc.applying.set(false);
     if doc.proposal.borrow().is_some() {
-        drop_proposal(doc);
+        // The programmatic text change abandons the pending proposal
+        // (UX-07: never answered, not a reject).
+        drop_proposal(doc, Outcome::Unanswered);
     }
     if !doc.plan_edits.borrow().is_empty() {
         doc.plan_edits.borrow_mut().clear();
@@ -2589,6 +2768,9 @@ fn accept_plan_edit(doc: &Rc<EditorDoc>, index: usize) {
         }
     };
     write_document_text(doc, &next);
+    // UX-07: applying a plan's edit IS the plan's acceptance — the
+    // thread's latest plan turn records it.
+    record_plan_applied(doc);
     let rest: Vec<ai::PlannedEdit> = edits
         .iter()
         .enumerate()
@@ -2648,6 +2830,9 @@ fn apply_all_unique(doc: &Rc<EditorDoc>) {
         ai::resolve_plan(&text, &rest)
     };
     write_document_text(doc, &text);
+    // UX-07: the batch applied — the thread's latest plan turn
+    // records the acceptance.
+    record_plan_applied(doc);
     set_plan_status(doc, "", false);
     render_plan(doc);
     eprintln!(
@@ -2764,6 +2949,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             plan_apply_all: gtk::Button::new(),
             plan_edits: Rc::new(RefCell::new(Vec::new())),
             plan_busy: Rc::new(Cell::new(false)),
+            threads: RefCell::new(HashMap::new()),
             search_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
             search_entry: gtk::Entry::new(),
             replace_entry: gtk::Entry::new(),
@@ -3103,25 +3289,56 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         {
             let doc = doc.clone();
             gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-                while let Ok((outcome, start, end, tab_index)) = rx.try_recv() {
+                while let Ok(msg) = rx.try_recv() {
+                    let ProposeMsg {
+                        outcome,
+                        start,
+                        end,
+                        tab_index,
+                        instruction,
+                        model,
+                    } = msg;
                     doc.inflight.set(false);
                     doc.propose_button.set_sensitive(true);
                     doc.instruct_preview.set_visible(false);
                     if doc.notebook.current_page() != tab_index {
                         eprintln!("[re-gestalt] editor: proposal for another tab \u{2014} dropped");
+                        // UX-07: the round still happened against ITS
+                        // document — the thread records it there (the
+                        // proposal never reached the screen: unanswered;
+                        // an error records as errored).
+                        record_unlanded(
+                            &doc,
+                            tab_index,
+                            &instruction,
+                            &model,
+                            outcome,
+                            (start, end),
+                        );
                         continue;
                     }
                     match outcome {
                         Ok(proposal) => {
+                            // UX-07: a proposal replacing another one was
+                            // never answered — record the old one before
+                            // it goes.
+                            if let Some(old) = doc.proposal.borrow_mut().take() {
+                                record_pending(&doc, &old, Outcome::Unanswered);
+                            }
+                            let thread_key = current_tab(&doc)
+                                .map(|t| tab_history_key(&t))
+                                .unwrap_or_default();
                             let pending = PendingProposal {
-                                replacement: proposal.replacement,
-                                diff: proposal.diff,
+                                proposal,
                                 start,
                                 end,
+                                instruction,
+                                model,
+                                thread_key,
                             };
                             eprintln!(
                                 "[re-gestalt] editor: proposal for offsets {start}..{end} ({} hunks)",
-                                pending.diff.len()
+                                pending.proposal.diff.len()
                             );
                             render_diff(&doc, &pending);
                             *doc.proposal.borrow_mut() = Some(pending);
@@ -3143,10 +3360,22 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                                     "The AI returned no usable edit proposal \u{2014} try a clearer instruction.",
                                 )
                             } else {
-                                e
+                                e.clone()
                             };
                             eprintln!("[re-gestalt] editor: propose failed: {text}");
                             set_instruct_status(&doc, &text, true);
+                            // UX-07: the failed round records on the
+                            // thread (Errored) — one bad round never
+                            // loses the thread.
+                            if let Some(tab) = current_tab(&doc) {
+                                let mut turn = history::pending_turn(
+                                    history::Scope::Selection,
+                                    &instruction,
+                                    &model,
+                                );
+                                history::set_error(&mut turn, &e);
+                                record_turn(&doc, &tab_history_key(&tab), turn);
+                            }
                         }
                     }
                 }
@@ -3233,6 +3462,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // fallback) — same bridge as the instruct bar; without a
             // key the round still fails honestly in the status line.
             let config = crate::settings::Store::open().ai_config();
+            let model = config.model.clone();
             let tx = tx.clone();
             // Stream the suggestion live into the preview.
             let delta_tx = idelta_for_propose.clone();
@@ -3246,7 +3476,14 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     Some(delta_tx),
                 )
                 .await;
-                let _ = tx.send((outcome, sel_start, sel_end, tab_index));
+                let _ = tx.send(ProposeMsg {
+                    outcome,
+                    start: sel_start,
+                    end: sel_end,
+                    tab_index,
+                    instruction,
+                    model,
+                });
             });
         };
         let propose_for_button = propose.clone();
@@ -3270,7 +3507,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         accept_button.connect_clicked(move |_| accept_proposal(&doc_for_accept));
         let doc_for_reject = doc.clone();
         reject_button.connect_clicked(move |_| {
-            drop_proposal(&doc_for_reject);
+            // The user's explicit decision (UX-07): Rejected — the
+            // thread names it, the next round course-corrects.
+            drop_proposal(&doc_for_reject, Outcome::Rejected);
         });
 
         // Undo/Redo: the header pair and the accelerators below
@@ -3314,11 +3553,22 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         {
             let doc = doc.clone();
             gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-                while let Ok((outcome, tab_index)) = plan_rx.try_recv() {
+                while let Ok(msg) = plan_rx.try_recv() {
+                    let PlanMsg {
+                        outcome,
+                        tab_index,
+                        instruction,
+                        model,
+                    } = msg;
                     doc.plan_busy.set(false);
                     doc.plan_preview.set_visible(false);
                     if doc.notebook.current_page() != tab_index {
                         eprintln!("[re-gestalt] editor: plan for another tab \u{2014} dropped");
+                        // UX-07: the round still happened against ITS
+                        // document — record it there (the plan never
+                        // reached the screen: unanswered; an error
+                        // records as errored).
+                        record_unlanded_plan(&doc, tab_index, &instruction, &model, outcome);
                         continue;
                     }
                     match outcome {
@@ -3328,6 +3578,19 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                                 edits.len(),
                                 edits.iter().filter(|e| e.status == "unique").count()
                             );
+                            // UX-07: the plan round records on the
+                            // thread — delivered = Unanswered; applying
+                            // its edits accepts it (record_plan_applied).
+                            if let Some(tab) = current_tab(&doc) {
+                                let key = tab_history_key(&tab);
+                                let mut turn = history::pending_turn(
+                                    history::Scope::Document,
+                                    &instruction,
+                                    &model,
+                                );
+                                history::set_plan(&mut turn, edits.clone());
+                                record_turn(&doc, &key, turn);
+                            }
                             *doc.plan_edits.borrow_mut() = edits;
                             render_plan(&doc);
                         }
@@ -3337,11 +3600,23 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                                     "The AI returned no usable edit proposal \u{2014} try a clearer instruction.",
                                 )
                             } else {
-                                e
+                                e.clone()
                             };
                             eprintln!("[re-gestalt] editor: plan failed: {text}");
                             set_plan_status(&doc, &text, true);
                             render_plan(&doc);
+                            // UX-07: the failed round records on the
+                            // thread (Errored) — one bad round never
+                            // loses the thread.
+                            if let Some(tab) = current_tab(&doc) {
+                                let mut turn = history::pending_turn(
+                                    history::Scope::Document,
+                                    &instruction,
+                                    &model,
+                                );
+                                history::set_error(&mut turn, &e);
+                                record_turn(&doc, &tab_history_key(&tab), turn);
+                            }
                         }
                     }
                 }
@@ -3390,13 +3665,19 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // The config comes from the store (GSettings, JSON
             // fallback) — same bridge as the assistant.
             let config = crate::settings::Store::open().ai_config();
+            let model = config.model.clone();
             let tx = tx.clone();
             // Stream the plan live into the preview.
             let delta_tx = pdelta_for_run.clone();
             relm4::spawn(async move {
                 let outcome =
                     ai::propose_plan_stream(&config, &document, &instruction, Some(delta_tx)).await;
-                let _ = tx.send((outcome, tab_index));
+                let _ = tx.send(PlanMsg {
+                    outcome,
+                    tab_index,
+                    instruction,
+                    model,
+                });
             });
             render_plan(doc); // re-paint the busy sensitivity
         };
@@ -3462,7 +3743,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         doc.notebook.connect_switch_page(move |_nb, _page, num| {
             let doc = &doc_for_switch;
             if doc.proposal.borrow().is_some() {
-                drop_proposal(doc);
+                // The switch abandons the proposal (UX-07: never
+                // answered — the thread keeps the honest record).
+                drop_proposal(doc, Outcome::Unanswered);
             }
             if !doc.plan_edits.borrow().is_empty() {
                 doc.plan_edits.borrow_mut().clear();
@@ -3735,7 +4018,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     }
                     Propagation::Stop
                 } else if doc_for_keys.proposal.borrow().is_some() {
-                    drop_proposal(&doc_for_keys);
+                    // Escape = the user's explicit reject (UX-07).
+                    drop_proposal(&doc_for_keys, Outcome::Rejected);
                     Propagation::Stop
                 } else if !doc_for_keys.plan_edits.borrow().is_empty() {
                     doc_for_keys.plan_edits.borrow_mut().clear();
