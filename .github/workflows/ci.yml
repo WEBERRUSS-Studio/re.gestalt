@@ -35,10 +35,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # The native cargo gates (fmt/clippy/test) are NOT CI legs: the crate
-      # needs GTK4/libadwaita headers the runner image lacks. The local suite
-      # is the merge gate; these steps are the header-free cross-checks that
-      # run on every push and PR.
+      # The native cargo gates (fmt/clippy/test) run in the native-gates
+      # job below: they need the GTK4/libadwaita stack, installed per-job
+      # in the runner. The local suite stays the merge gate (hard rule 5);
+      # these steps are the header-free cross-checks that run on every
+      # push and PR.
 
       # --- Debt gate (prettier; the native fmt/clippy gates run in every
       #     task session) ---
@@ -81,6 +82,50 @@ jobs:
           (cd native && cargo audit) || true
           npm audit || true
 
+  native-gates:
+    name: Native gates (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # The crate needs the GTK4/libadwaita stack (hard rule 5). Measured
+      # 2026-12-17: ubuntu-latest carries no GTK dev packages; the apt
+      # repos do (noble: libgtk-4-dev 4.14 + libadwaita-1-dev 1.5 — both
+      # satisfy the crate's v1_4/v1_5 features). GitHub runners run as the
+      # non-root `runner` user, so the install needs sudo. gettext supplies
+      # the build.rs tools (msgfmt + xgettext; glib-compile-schemas comes
+      # with the glib dependency chain).
+      - name: Install the GTK4/libadwaita stack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev gettext
+
+      - name: cargo fmt --check
+        run: cd native && cargo fmt --check
+
+      - name: cargo clippy
+        run: cd native && cargo clippy --all-targets -- -D warnings
+
+      # Two tests are measured environment-bound in CI containers and stay
+      # covered by the local suite (hard rule 5): the atomic-write failure
+      # test (its read-only-dir trick cannot block root, and the measured
+      # Gitea-era container ran jobs as root) and the i18n coverage test
+      # (the container images' xgettext does not know --language=Rust;
+      # build.rs degrades to a warning instead of failing the build).
+      # Follow-up NR-45: measure on GitHub runners (non-root) and drop the
+      # skips once the tests are proven environment-independent.
+      - name: cargo test
+        run: |
+          cd native && cargo test \
+            -- --skip atomic_write_failure_leaves_the_original_intact \
+            --skip every_locale_carries_exactly_the_extracted_msgids
+
   package-release:
     name: Package release (native)
     runs-on: ubuntu-latest
@@ -92,14 +137,18 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      # The native build needs the GTK4/libadwaita headers (system packages
-      # on the runner); the loop picks up a custom pkg-config directory when set.
-      - name: Build the release binary
+      # The native build needs the GTK4/libadwaita stack in the job — the
+      # same measured gap and the same fix as the native-gates job above
+      # (ubuntu-latest carries no GTK dev packages; the apt repos do, and
+      # the runner user needs sudo). Without this step the release build
+      # fails on every v* tag.
+      - name: Install the GTK4/libadwaita stack
         run: |
-          for d in /usr/lib64/pkgconfig "$HOME/local/lib64/pkgconfig"; do
-            [ -d "$d" ] && export PKG_CONFIG_PATH="$d${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-          done
-          cd native && cargo build --release
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev gettext
+
+      - name: Build the release binary
+        run: cd native && cargo build --release
 
       - name: Package the tarball
         run: scripts/package-native.sh
