@@ -43,7 +43,12 @@ _Default_ writes no overrides; the four presets (_Instruct General_,
 _Instruct Reasoning_, _Thinking General_, _Thinking Precise_) set
 temperature, top-p/k and the penalties. A **Presentation** button rounds
 out the trio: the answer's shape — from _ELI5_ and _Be Concise_ to
-_Debate Format_ and _Socratic Reply_.
+_Debate Format_ and _Socratic Reply_. A **Style** button carries the
+style layer: the document type (essay, report, GitHub documentation,
+Slack update, concept paper), the tone target (the button label shows the
+active one) and the taboo words — each entry with its reason and
+replacement, stored in your config directory and injected as negative
+constraints.
 
 Nothing the AI produces touches the document by itself: every edit arrives as
 a **proposal → diff → accept/reject**, each tab keeps its own pending

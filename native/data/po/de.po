@@ -644,3 +644,67 @@ msgstr "Aufgaben"
 msgid "Socratic Reply"
 msgstr "Sokratische Antwort"
 
+
+msgid "Style"
+msgstr "Stil"
+
+msgid "Style profiles — document type, tone and taboo words"
+msgstr "Stil-Profile — Dokumenttyp, Ton und Tabuwörter"
+
+msgid "Style · {tone}"
+msgstr "Stil · {tone}"
+
+msgid "Document type"
+msgstr "Dokumenttyp"
+
+msgid "Tone"
+msgstr "Ton"
+
+msgid "Taboo words"
+msgstr "Tabuwörter"
+
+msgid "Word or phrase"
+msgstr "Wort oder Phrase"
+
+msgid "Why — the implication"
+msgstr "Warum — die Auswirkung"
+
+msgid "Replacement (optional)"
+msgstr "Ersatz (optional)"
+
+msgid "Add"
+msgstr "Hinzufügen"
+
+msgid "Remove this taboo word"
+msgstr "Dieses Tabuwort entfernen"
+
+msgid "No taboo words"
+msgstr "Keine Tabuwörter"
+
+msgid "Essay"
+msgstr "Essay"
+
+msgid "Report"
+msgstr "Bericht"
+
+msgid "GitHub documentation"
+msgstr "GitHub-Dokumentation"
+
+msgid "Slack team update"
+msgstr "Slack-Team-Update"
+
+msgid "Concept paper"
+msgstr "Konzeptpapier"
+
+msgid "Bottom-Up"
+msgstr "Bottom-Up"
+
+msgid "Quite Confident"
+msgstr "Souverän"
+
+msgid "Concise"
+msgstr "Prägnant"
+
+msgid "Diplomatic"
+msgstr "Diplomatisch"
+

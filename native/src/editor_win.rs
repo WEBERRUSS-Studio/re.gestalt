@@ -40,6 +40,7 @@ use crate::ai;
 use crate::editor;
 use crate::history::{self, Outcome};
 use crate::i18n;
+use crate::profiles;
 use crate::prompt_build::PromptSelections;
 use crate::recovery;
 use crate::render;
@@ -79,13 +80,20 @@ impl ThinkingUiState {
     }
 }
 
-/// The exclusive picker group (the AW-04 thinking pickers): flat
+/// The self-reference cell for the taboo list rebuild (AW-07): the
+/// remove handlers call the rebuild through it — the borrow drops
+/// before the call, so no re-borrow panic.
+type RebuildCell = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+/// The exclusive picker group (the AW-04/05/06/07 pickers): flat
 /// toggle-button rows, one active at a time — picking a row clears the
 /// others and fires `on_pick` with the row index. The labels are i18n
-/// msgids (registered — the live switch retranslates them).
-fn add_toggle_group(
+/// msgids (registered — the live switch retranslates them); the store-
+/// driven sections pass `String` names, the const tables pass
+/// `&'static str` literals.
+fn add_toggle_group<S: AsRef<str>>(
     parent: &gtk::Box,
-    msgids: &[&'static str],
+    msgids: &[S],
     initial: usize,
     on_pick: Rc<dyn Fn(usize)>,
 ) {
@@ -96,7 +104,7 @@ fn add_toggle_group(
                 let b = gtk::ToggleButton::new();
                 b.add_css_class("flat");
                 b.set_halign(gtk::Align::Start);
-                i18n::toggle(&b, m);
+                i18n::toggle(&b, m.as_ref());
                 b
             })
             .collect(),
@@ -122,12 +130,13 @@ fn add_toggle_group(
     }
 }
 
-/// The round's selections (AW-04/05/06): the thinking state, the
-/// sampling preset index and the presentation preset index compose
-/// into one `PromptSelections` — the three request call sites read
-/// this at send time (owned — no borrow across await). The indices are
-/// clamped into their tables (an out-of-range index reads as the first
-/// entry — `Default`/`None` = no overrides).
+/// The round's selections (AW-04/05/06/07): the thinking state, the
+/// sampling and presentation preset indices and the style layer (textart,
+/// tone and taboo, from the JSON profile store) compose into one
+/// `PromptSelections` — the three request call sites read this at send
+/// time (owned — no borrow across await). The indices are clamped into
+/// their tables (an out-of-range index reads as the first entry —
+/// `Default`/`None` = no overrides).
 fn round_selections(doc: &EditorDoc) -> PromptSelections {
     let mut sel = doc.thinking.borrow().selections();
     sel.sampling = crate::sampling::SAMPLING_PRESETS
@@ -137,6 +146,7 @@ fn round_selections(doc: &EditorDoc) -> PromptSelections {
     if let Some(preset) = crate::presentation::PRESENTATION_PRESETS.get(doc.presentation.get()) {
         sel.presentation_preset = Some(preset.prompt.to_string());
     }
+    crate::profiles::round_style(doc.textart.get(), doc.tone.get(), &mut sel);
     sel
 }
 
@@ -717,6 +727,14 @@ pub struct EditorDoc {
     /// `presentation::PRESENTATION_PRESETS` (0 = `None` = no preset).
     /// The rounds read it with the thinking state at send time.
     presentation: Rc<Cell<usize>>,
+    /// The textart profile index (AW-07): 0 = "None" = no instruction;
+    /// 1.. map onto the store's sorted textart list. The rounds read it
+    /// at send time (`profiles::round_style`).
+    textart: Rc<Cell<usize>>,
+    /// The tone profile index (AW-07): 0 = "None" = no instruction;
+    /// 1.. map onto the store's sorted tone list. The Style button's
+    /// label carries the ACTIVE target (1–2 words, handoff §2A).
+    tone: Rc<Cell<usize>>,
     // --- Plan mode: whole-document edits with anchored
     // resolution; the checklist re-resolves after every apply, stale
     // anchors stay unclear. ---
@@ -3812,6 +3830,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             thinking: Rc::new(RefCell::new(ThinkingUiState::default())),
             sampling: Rc::new(Cell::new(0)),
             presentation: Rc::new(Cell::new(0)),
+            textart: Rc::new(Cell::new(0)),
+            tone: Rc::new(Cell::new(0)),
         });
 
         // The struct-built action buttons carry their translated,
@@ -4187,6 +4207,213 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         presentation_popover.set_child(Some(&presentation_box));
         presentation_button.set_popover(Some(&presentation_popover));
         header.pack_end(&presentation_button);
+
+        // The style control (AW-07): a menu button + popover for the
+        // style layer — document type (textart), tone and taboo words.
+        // The rounds read the store at send time
+        // (`profiles::round_style`); the tone section drives the
+        // button's compact active-target label (handoff §2A).
+        let style_button = gtk::MenuButton::new();
+        // The MenuButton's label is set from the msgid at construction
+        // (the internal label is not addressable for the live-switch
+        // registry — the AW-04 measurement; the popover's own widgets
+        // ARE registered).
+        style_button.set_label(&i18n::msg("Style"));
+        i18n::tooltip(
+            &style_button,
+            "Style profiles — document type, tone and taboo words",
+        );
+        let style_popover = gtk::Popover::new();
+        style_popover.set_has_arrow(true);
+        let style_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        style_box.set_margin_top(10);
+        style_box.set_margin_bottom(10);
+        style_box.set_margin_start(12);
+        style_box.set_margin_end(12);
+
+        // --- The document type (textart) section ---
+        let textart_label = gtk::Label::new(None);
+        i18n::label(&textart_label, "Document type");
+        textart_label.add_css_class("heading");
+        textart_label.set_halign(gtk::Align::Start);
+        style_box.append(&textart_label);
+        {
+            let textart_state = doc.textart.clone();
+            // The rows build from the store (index 0 = "None"); the
+            // seed names are msgid markers in the store (the
+            // extraction fence), so the rows translate by name.
+            let mut msgs: Vec<String> = vec![i18n::msgid("None").to_string()];
+            msgs.extend(
+                profiles::list_textart()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|p| p.name.clone()),
+            );
+            let pick = Rc::new(move |i: usize| {
+                textart_state.set(i);
+            }) as Rc<dyn Fn(usize)>;
+            add_toggle_group(&style_box, &msgs, 0, pick);
+        }
+
+        // --- The tone section (with the compact active-target label) ---
+        let tone_label = gtk::Label::new(None);
+        i18n::label(&tone_label, "Tone");
+        tone_label.add_css_class("heading");
+        tone_label.set_halign(gtk::Align::Start);
+        tone_label.set_margin_top(6);
+        style_box.append(&tone_label);
+        {
+            let tone_state = doc.tone.clone();
+            let button_for_label = style_button.clone();
+            let list = profiles::list_tone().unwrap_or_default();
+            let mut msgs: Vec<String> = vec![i18n::msgid("None").to_string()];
+            msgs.extend(list.iter().map(|p| p.name.clone()));
+            let names: Vec<String> = list.iter().map(|p| p.name.clone()).collect();
+            let pick = Rc::new(move |i: usize| {
+                tone_state.set(i);
+                // The compact active-target display (handoff §2A): the
+                // button label carries the tone in 1–2 words ("Style ·
+                // Concise"). The label is not registered for the live
+                // switch (the MenuButton limitation) — it re-sets on
+                // every pick.
+                if i == 0 {
+                    button_for_label.set_label(&i18n::msg("Style"));
+                } else if let Some(name) = names.get(i - 1) {
+                    let tone = i18n::tr(name);
+                    button_for_label
+                        .set_label(&i18n::t_fmt("Style · {tone}", &[("tone", tone.as_str())]));
+                }
+            }) as Rc<dyn Fn(usize)>;
+            add_toggle_group(&style_box, &msgs, 0, pick);
+        }
+
+        // --- The taboo words section (the configured list) ---
+        let taboo_label = gtk::Label::new(None);
+        i18n::label(&taboo_label, "Taboo words");
+        taboo_label.add_css_class("heading");
+        taboo_label.set_halign(gtk::Align::Start);
+        taboo_label.set_margin_top(6);
+        style_box.append(&taboo_label);
+
+        let taboo_list_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        taboo_list_box.set_margin_top(4);
+        style_box.append(&taboo_list_box);
+
+        // The add form: word (required) + reason + replacement (both
+        // optional — user content, displayed as configured).
+        let word_entry = gtk::Entry::new();
+        i18n::placeholder(&word_entry, "Word or phrase");
+        let reason_entry = gtk::Entry::new();
+        i18n::placeholder(&reason_entry, "Why — the implication");
+        let replacement_entry = gtk::Entry::new();
+        i18n::placeholder(&replacement_entry, "Replacement (optional)");
+        let add_button = gtk::Button::new();
+        i18n::button(&add_button, "Add");
+        add_button.set_halign(gtk::Align::End);
+        let taboo_status = gtk::Label::new(None);
+        taboo_status.add_css_class("dim-label");
+        taboo_status.set_halign(gtk::Align::Start);
+        taboo_status.set_wrap(true);
+        style_box.append(&word_entry);
+        style_box.append(&reason_entry);
+        style_box.append(&replacement_entry);
+        style_box.append(&add_button);
+        style_box.append(&taboo_status);
+
+        // The entry-list rebuild: called at build and after every
+        // add/remove. The closure references itself through a cell (the
+        // remove handlers need it); the borrow drops before the call —
+        // no re-borrow panic.
+        let rebuild_cell: RebuildCell = Rc::new(RefCell::new(None));
+        let rebuild = {
+            let list_box = taboo_list_box.clone();
+            let cell = rebuild_cell.clone();
+            Rc::new(move || {
+                while let Some(child) = list_box.first_child() {
+                    list_box.remove(&child);
+                }
+                let entries = profiles::list_taboo().unwrap_or_default();
+                if entries.is_empty() {
+                    let empty = gtk::Label::new(None);
+                    i18n::label(&empty, "No taboo words");
+                    empty.add_css_class("dim-label");
+                    list_box.append(&empty);
+                    return;
+                }
+                for entry in entries {
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                    let word_label = gtk::Label::new(None);
+                    word_label.set_text(&entry.word);
+                    word_label.set_hexpand(true);
+                    word_label.set_halign(gtk::Align::Start);
+                    // The tooltip carries the configured reason +
+                    // replacement (user content — as-is).
+                    let mut tip = entry.word.clone();
+                    if let Some(reason) = &entry.reason {
+                        tip.push_str(&format!(" — {reason}"));
+                    }
+                    if let Some(rep) = &entry.replacement {
+                        tip.push_str(&format!(" (use \"{rep}\" instead)"));
+                    }
+                    word_label.set_tooltip_text(Some(&tip));
+                    row.append(&word_label);
+                    let remove_button = gtk::Button::new();
+                    remove_button.set_icon_name("user-trash-symbolic");
+                    i18n::tooltip(&remove_button, "Remove this taboo word");
+                    let id = entry.id.clone();
+                    let cell_for_remove = cell.clone();
+                    remove_button.connect_clicked(move |_| {
+                        let _ = profiles::remove_taboo(&id);
+                        // Clone the Rc out (drop the borrow) before
+                        // the rebuild call.
+                        let f = cell_for_remove.borrow().clone();
+                        if let Some(f) = f {
+                            f();
+                        }
+                    });
+                    row.append(&remove_button);
+                    list_box.append(&row);
+                }
+            }) as Rc<dyn Fn()>
+        };
+        *rebuild_cell.borrow_mut() = Some(rebuild.clone());
+        rebuild();
+
+        add_button.connect_clicked({
+            let word = word_entry.clone();
+            let reason = reason_entry.clone();
+            let replacement = replacement_entry.clone();
+            let status = taboo_status.clone();
+            let cell = rebuild_cell.clone();
+            move |_| {
+                let w = word.text().trim().to_string();
+                if w.is_empty() {
+                    return;
+                }
+                match profiles::add_taboo(&w, reason.text().trim(), replacement.text().trim()) {
+                    Ok(_) => {
+                        status.set_text("");
+                        word.set_text("");
+                        reason.set_text("");
+                        replacement.set_text("");
+                        let f = cell.borrow().clone();
+                        if let Some(f) = f {
+                            f();
+                        }
+                    }
+                    Err(e) => {
+                        // The honest failure: the entry did not land and
+                        // the status line says why (the F04 lesson — no
+                        // silent dead ends).
+                        status.set_text(&e);
+                    }
+                }
+            }
+        });
+
+        style_popover.set_child(Some(&style_box));
+        style_button.set_popover(Some(&style_popover));
+        header.pack_end(&style_button);
 
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);

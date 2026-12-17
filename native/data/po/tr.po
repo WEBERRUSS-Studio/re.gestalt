@@ -644,3 +644,67 @@ msgstr "Eylem maddeleri"
 msgid "Socratic Reply"
 msgstr "Sokratik yanıt"
 
+
+msgid "Style"
+msgstr "Stil"
+
+msgid "Style profiles — document type, tone and taboo words"
+msgstr "Stil profilleri — belge türü, ton ve yasak kelimeler"
+
+msgid "Style · {tone}"
+msgstr "Stil · {tone}"
+
+msgid "Document type"
+msgstr "Belge türü"
+
+msgid "Tone"
+msgstr "Ton"
+
+msgid "Taboo words"
+msgstr "Yasak kelimeler"
+
+msgid "Word or phrase"
+msgstr "Kelime veya ifade"
+
+msgid "Why — the implication"
+msgstr "Neden — etkisi"
+
+msgid "Replacement (optional)"
+msgstr "Alternatif (isteğe bağlı)"
+
+msgid "Add"
+msgstr "Ekle"
+
+msgid "Remove this taboo word"
+msgstr "Bu yasak kelimeyi kaldır"
+
+msgid "No taboo words"
+msgstr "Yasak kelime yok"
+
+msgid "Essay"
+msgstr "Essay"
+
+msgid "Report"
+msgstr "Rapor"
+
+msgid "GitHub documentation"
+msgstr "GitHub belgelendirmesi"
+
+msgid "Slack team update"
+msgstr "Slack ekip güncellemesi"
+
+msgid "Concept paper"
+msgstr "Konsept belgesi"
+
+msgid "Bottom-Up"
+msgstr "Bottom-Up"
+
+msgid "Quite Confident"
+msgstr "Emin"
+
+msgid "Concise"
+msgstr "Öz"
+
+msgid "Diplomatic"
+msgstr "Diplomatik"
+

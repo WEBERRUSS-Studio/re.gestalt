@@ -36,6 +36,7 @@ pub mod history;
 pub mod i18n;
 pub mod logger;
 pub mod presentation;
+pub mod profiles;
 pub mod prompt_build;
 pub mod prompts;
 pub mod recovery;
