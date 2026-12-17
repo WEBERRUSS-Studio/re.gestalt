@@ -52,6 +52,7 @@ pub mod keys {
     pub const AUTO_LAUNCH: &str = "auto-launch";
     pub const FIRST_RUN_COMPLETED: &str = "first-run-completed";
     pub const DEBUG_LOGGING: &str = "debug-logging";
+    pub const RECENT_FILES: &str = "recent-files";
 }
 
 /// The store: GSettings when the schema + backend resolve, otherwise
@@ -115,6 +116,31 @@ impl Store {
                 .set_string(key, value)
                 .map_err(|e| format!("gsettings set {key}: {e}")),
             Store::Json(Some(path)) => json_set_string_at(path, key, value),
+            Store::Json(None) => Err("no config dir".to_string()),
+        }
+    }
+
+    /// Read a string-list key (the schema's `as` type — the recent
+    /// files). A key the store cannot answer reads as the empty list
+    /// (the fallback's point: never fail the caller over storage).
+    pub fn string_list(&self, key: &str) -> Vec<String> {
+        match self {
+            Store::GSettings(s) => s.strv(key).into_iter().map(|g| g.to_string()).collect(),
+            Store::Json(Some(path)) => json_string_list_at(path, key),
+            Store::Json(None) => Vec::new(),
+        }
+    }
+
+    /// Write a string-list key (the recent-files list).
+    pub fn set_string_list(&self, key: &str, value: &[String]) -> Result<(), String> {
+        match self {
+            Store::GSettings(s) => {
+                // IntoStrV rides Vec<&str> — the borrow outlives the call.
+                let refs: Vec<&str> = value.iter().map(String::as_str).collect();
+                s.set_strv(key, refs)
+                    .map_err(|e| format!("gsettings set {key}: {e}"))
+            }
+            Store::Json(Some(path)) => json_set_string_list_at(path, key, value),
             Store::Json(None) => Err("no config dir".to_string()),
         }
     }
@@ -344,6 +370,33 @@ fn json_set_string_at(path: &Path, key: &str, value: &str) -> Result<(), String>
     json_write(path, &map)
 }
 
+fn json_string_list_at(path: &Path, key: &str) -> Vec<String> {
+    json_map_at(path)
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn json_set_string_list_at(path: &Path, key: &str, value: &[String]) -> Result<(), String> {
+    let mut map = json_map_at(path);
+    map.insert(
+        key.to_string(),
+        serde_json::Value::Array(
+            value
+                .iter()
+                .map(|v| serde_json::Value::String(v.clone()))
+                .collect(),
+        ),
+    );
+    json_write(path, &map)
+}
+
 /// The first-run gate on the JSON fallback (`needs_onboarding`
 /// — `first_run_completed` unset). A missing or unreadable file counts
 /// as a first run: the safe default re-shows onboarding rather than
@@ -399,6 +452,13 @@ mod tests {
         assert_eq!(key(keys::LANGUAGE).str().unwrap(), "system");
         assert!(key(keys::AUTO_LAUNCH).get::<bool>().unwrap());
         assert!(!key(keys::FIRST_RUN_COMPLETED).get::<bool>().unwrap());
+        assert!(
+            key(keys::RECENT_FILES)
+                .get::<Vec<String>>()
+                .unwrap()
+                .is_empty(),
+            "the recent-files list defaults to empty"
+        );
     }
 
     // --- the JSON fallback (the interim store's contract, verbatim) ---
@@ -442,6 +502,27 @@ mod tests {
         // Unset numerics fall back to the documented defaults.
         assert!((config.temperature - 0.7).abs() < f32::EPSILON);
         assert_eq!(config.max_tokens, 2048);
+    }
+
+    #[test]
+    fn the_json_store_round_trips_the_recent_files_list() {
+        let dir = scratch("recent");
+        let path = dir.join("settings.json");
+        let store = Store::Json(Some(path.clone()));
+        assert!(store.string_list(keys::RECENT_FILES).is_empty());
+        let list = vec!["/b.md".to_string(), "/a.md".to_string()];
+        store.set_string_list(keys::RECENT_FILES, &list).unwrap();
+        assert_eq!(store.string_list(keys::RECENT_FILES), list);
+        // A damaged value reads as the empty list (never fails the caller).
+        std::fs::write(&path, r#"{"recent-files": "not-a-list"}"#).unwrap();
+        assert!(store.string_list(keys::RECENT_FILES).is_empty());
+        // Other keys survive the list write (the merge contract).
+        std::fs::write(&path, r#"{"model":"m"}"#).unwrap();
+        store.set_string_list(keys::RECENT_FILES, &list).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["model"], "m");
+        assert_eq!(v["recent-files"].as_array().unwrap().len(), 2);
     }
 
     // --- the migration decision (pure part) ---

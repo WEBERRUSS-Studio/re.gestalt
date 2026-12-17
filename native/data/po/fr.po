@@ -389,3 +389,12 @@ msgstr "Aucun résultat"
 
 msgid "{current} of {total}"
 msgstr "{current} sur {total}"
+
+msgid "Open recent"
+msgstr "Ouvrir un fichier récent"
+
+msgid "Recent files"
+msgstr "Fichiers récents"
+
+msgid "No recent files"
+msgstr "Aucun fichier récent"

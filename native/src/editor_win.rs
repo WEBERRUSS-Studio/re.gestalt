@@ -409,6 +409,42 @@ fn markdown_spans(text: &str) -> Vec<(usize, usize, MdKind)> {
     spans
 }
 
+// ---------------------------------------------------------------------------
+// Recent files + drag & drop (NR-42) — the pure core
+// ---------------------------------------------------------------------------
+
+/// The recent-files cap (GNOME convention: ten entries).
+const RECENT_CAP: usize = 10;
+
+// NOTE (measured, GTK 4.24 source — gdk/gdkcontentdeserializer.c):
+// `text/uri-list` carries two registered deserializers — G_TYPE_FILE
+// (keeps only the FIRST URI) and GDK_TYPE_FILE_LIST (every URI, via
+// glib's canonical `g_uri_list_extract_uris`). The drop target below
+// uses the file list, so the editor never hand-parses URIs; a non-file
+// drag never enters at all (the enter stage filters on the target
+// type).
+
+/// The recent-list bookkeeping: `path` moves to the front (an existing
+/// entry is removed first — the list never carries a duplicate) and the
+/// list caps at `cap` (the oldest tail falls off). A pure list transform
+/// — the store write is the caller's.
+fn recent_add(recent: &[String], path: &str, cap: usize) -> Vec<String> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(cap.min(recent.len() + 1));
+    out.push(path.to_string());
+    for entry in recent {
+        if entry != path && out.len() < cap {
+            out.push(entry.clone());
+        }
+        if out.len() >= cap {
+            break;
+        }
+    }
+    out
+}
+
 /// The live document behind the editor window — a TAB HOST:
 /// each open document is a `Tab` (its own buffer + save state) in a
 /// GtkNotebook inside the source page — one window, many documents.
@@ -579,6 +615,99 @@ fn open_target(paths: &[Option<String>], path: &str, current_blank: bool) -> Ope
         OpenTarget::InPlace
     } else {
         OpenTarget::New
+    }
+}
+
+/// Bookkeeping for the recent list (NR-42): prepend (dedupe), cap at
+/// RECENT_CAP, write through. A store failure never fails the open —
+/// the list is a convenience, the document is the product.
+fn remember_opened(path: &str) {
+    let store = crate::settings::Store::open();
+    let recent = store.string_list(crate::settings::keys::RECENT_FILES);
+    let updated = recent_add(&recent, path, RECENT_CAP);
+    if let Err(e) = store.set_string_list(crate::settings::keys::RECENT_FILES, &updated) {
+        eprintln!("[re-gestalt] editor: recent-files store: {e}");
+    }
+}
+
+/// Land a loaded file through the decision table — the single landing
+/// path (chooser, recents and drops all arrive here): switch to the
+/// already-open tab, load the blank current tab in place, or open a
+/// new tab. Then the recent bookkeeping. No discard guard is needed —
+/// a dirty document is never overwritten (the confirmDiscard contract
+/// survives as the tab close + window close guards).
+fn land_opened(doc: &Rc<EditorDoc>, file: editor::OpenedFile) {
+    eprintln!(
+        "[re-gestalt] editor: opened {} ({} characters)",
+        file.path,
+        file.content.chars().count()
+    );
+    remember_opened(&file.path);
+    let paths: Vec<Option<String>> = doc
+        .tabs
+        .borrow()
+        .iter()
+        .map(|t| t.path.borrow().clone())
+        .collect();
+    // Untitled + clean means empty (a load always carries
+    // a path, typing always marks dirty).
+    let current_blank =
+        current_tab(doc).is_some_and(|t| t.path.borrow().is_none() && !t.dirty.get());
+    match open_target(&paths, &file.path, current_blank) {
+        OpenTarget::Switch(index) => {
+            doc.notebook.set_current_page(Some(index as u32));
+        }
+        OpenTarget::InPlace => {
+            if let Some(tab) = current_tab(doc) {
+                set_document(doc, &tab, Some(file.path), &file.content);
+            }
+        }
+        OpenTarget::New => {
+            add_tab(doc, Some(file.path), &file.content);
+        }
+    }
+}
+
+/// The single guarded entry for every non-dialog open (NR-42): the
+/// recent list and drag & drop route through here, so the editor.rs
+/// guards (extension, size, UTF-8) and the decision table run
+/// identically everywhere. A refusal is the honest alert (NR-16
+/// shape) — never a silent drop.
+fn open_path(doc: &Rc<EditorDoc>, path: &str) {
+    match editor::load_markdown_path(path) {
+        Ok(file) => land_opened(doc, file),
+        Err(e) => present_error(&doc.window, "Could not open", &e),
+    }
+}
+
+/// Rebuild the recent-files popover from the store (NR-42): the
+/// popover never caches — every show reads the truth. Entries are
+/// basenames (the tooltip carries the full path); activation routes
+/// through open_path — the same guarded open as every surface.
+fn rebuild_recent_popover(popover: &gtk::Popover, list: &gtk::Box, doc: &Rc<EditorDoc>) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+    let recents = crate::settings::Store::open().string_list(crate::settings::keys::RECENT_FILES);
+    if recents.is_empty() {
+        let empty = gtk::Label::new(None);
+        i18n::label(&empty, "No recent files");
+        empty.add_css_class("dim-label");
+        list.append(&empty);
+        return;
+    }
+    for path in &recents {
+        let entry = gtk::Button::with_label(&file_name(path));
+        entry.add_css_class("flat");
+        entry.set_tooltip_text(Some(path));
+        let doc_for_entry = doc.clone();
+        let path_for_entry = path.clone();
+        let popover_for_entry = popover.clone();
+        entry.connect_clicked(move |_| {
+            popover_for_entry.popdown();
+            open_path(&doc_for_entry, &path_for_entry);
+        });
+        list.append(&entry);
     }
 }
 
@@ -2114,6 +2243,33 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         let header = adw::HeaderBar::new();
         let open_button = gtk::Button::from_icon_name("folder-open-symbolic");
         i18n::tooltip(&open_button, "Open file\u{2026}");
+        // NR-42: the recent-files surface — a popover list, rebuilt
+        // on every show (the store is the truth, the popover never
+        // caches).
+        let recent_button = gtk::MenuButton::new();
+        recent_button.set_icon_name("document-open-recent-symbolic");
+        i18n::tooltip(&recent_button, "Open recent");
+        let recent_popover = gtk::Popover::new();
+        recent_popover.set_has_arrow(true);
+        let recent_list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        recent_list.set_margin_top(8);
+        recent_list.set_margin_bottom(8);
+        recent_list.set_margin_start(12);
+        recent_list.set_margin_end(12);
+        let header_label = gtk::Label::new(None);
+        i18n::label(&header_label, "Recent files");
+        header_label.add_css_class("heading");
+        header_label.set_halign(gtk::Align::Start);
+        header_label.set_margin_bottom(4);
+        recent_list.append(&header_label);
+        let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        recent_list.append(&rows);
+        recent_popover.set_child(Some(&recent_list));
+        let doc_for_recent = doc.clone();
+        recent_popover.connect_show(move |popover| {
+            rebuild_recent_popover(popover, &rows, &doc_for_recent);
+        });
+        recent_button.set_popover(Some(&recent_popover));
         let save_button = gtk::Button::from_icon_name("document-save-symbolic");
         i18n::tooltip(&save_button, "Save (Ctrl+S)");
         let save_as_button = gtk::Button::from_icon_name("document-save-as-symbolic");
@@ -2124,6 +2280,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         i18n::button(&toggle_button, "Rendered");
         i18n::tooltip(&toggle_button, "Switch to the rendered view");
         header.pack_start(&open_button);
+        header.pack_start(&recent_button);
         header.pack_start(&save_button);
         header.pack_start(&save_as_button);
         header.pack_start(&undo_button);
@@ -2564,50 +2721,57 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         add_tab(&doc, None, "");
 
         // --- The actions. Open routes through the decision table
-        // (open_target): an already-open file SWITCHES to its tab, the
-        // current blank tab loads it IN PLACE, otherwise a new tab opens.
-        // No discard guard is needed — a dirty document is never
-        // overwritten (the confirmDiscard contract survives as the
-        // tab close + window close guards).
+        // (open_target) via land_opened — the single landing path the
+        // recent list and drag & drop share (NR-42).
         let doc_for_open = doc.clone();
         open_button.connect_clicked(move |_| {
             let doc_for_result = doc_for_open.clone();
             let chooser_parent = doc_for_result.window.clone();
             editor::present_open_chooser(&chooser_parent, move |outcome| match outcome {
-                Ok(Some(file)) => {
-                    eprintln!(
-                        "[re-gestalt] editor: opened {} ({} characters)",
-                        file.path,
-                        file.content.chars().count()
-                    );
-                    let paths: Vec<Option<String>> = doc_for_result
-                        .tabs
-                        .borrow()
-                        .iter()
-                        .map(|t| t.path.borrow().clone())
-                        .collect();
-                    // Untitled + clean means empty (a load always carries
-                    // a path, typing always marks dirty).
-                    let current_blank = current_tab(&doc_for_result)
-                        .is_some_and(|t| t.path.borrow().is_none() && !t.dirty.get());
-                    match open_target(&paths, &file.path, current_blank) {
-                        OpenTarget::Switch(index) => {
-                            doc_for_result.notebook.set_current_page(Some(index as u32));
-                        }
-                        OpenTarget::InPlace => {
-                            if let Some(tab) = current_tab(&doc_for_result) {
-                                set_document(&doc_for_result, &tab, Some(file.path), &file.content);
-                            }
-                        }
-                        OpenTarget::New => {
-                            add_tab(&doc_for_result, Some(file.path), &file.content);
-                        }
-                    }
-                }
+                Ok(Some(file)) => land_opened(&doc_for_result, file),
                 Ok(None) => {}
                 Err(e) => present_error(&doc_for_result.window, "Could not open", &e),
             });
         });
+
+        // --- Drag & drop (NR-42): the window accepts file drops.
+        // The target type is GDK's file list — GTK deserializes
+        // text/uri-list with glib's canonical parser, so EVERY
+        // dropped file arrives (a G_TYPE_FILE target would silently
+        // keep only the first) and a non-file drag never even enters
+        // (the enter stage filters on the target type). COPY only: a
+        // drop never claims the source's file. Each path routes
+        // through open_path — the same guards as every other open; a
+        // refusal is the honest alert.
+        let drop_target = gtk::DropTarget::new(
+            gtk::gdk::FileList::static_type(),
+            gtk::gdk::DragAction::COPY,
+        );
+        let doc_for_drop = doc.clone();
+        drop_target.connect_drop(move |_target, value, _x, _y| {
+            let Ok(file_list) = value.get::<gtk::gdk::FileList>() else {
+                return false;
+            };
+            let files = file_list.files();
+            // The emitted drop probe (NR-42 verification): acceptance
+            // is logged like every other editor action.
+            eprintln!(
+                "[re-gestalt] editor: drop accepted ({} file(s))",
+                files.len()
+            );
+            for file in files {
+                match file.path() {
+                    Some(path) => open_path(&doc_for_drop, &path.to_string_lossy()),
+                    None => present_error(
+                        &doc_for_drop.window,
+                        "Could not open",
+                        "the dropped item is not a local file",
+                    ),
+                }
+            }
+            true
+        });
+        doc.window.add_controller(drop_target);
 
         let doc_for_save = doc.clone();
         save_button.connect_clicked(move |_| save_document(&doc_for_save));
@@ -3231,5 +3395,66 @@ mod tests {
         assert_eq!(list_marker_span(&chars, 0), None);
         // Out of bounds stays honest.
         assert_eq!(list_marker_span(&[], 0), None);
+    }
+
+    // --- NR-42: the recent-list bookkeeping ---
+
+    #[test]
+    fn recent_add_prepends_to_an_empty_list() {
+        assert_eq!(
+            recent_add(&[], "/a.md", RECENT_CAP),
+            vec!["/a.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn recent_add_moves_an_existing_entry_to_the_front_without_duplicates() {
+        let recent = vec![
+            "/a.md".to_string(),
+            "/b.md".to_string(),
+            "/c.md".to_string(),
+        ];
+        assert_eq!(
+            recent_add(&recent, "/c.md", RECENT_CAP),
+            vec![
+                "/c.md".to_string(),
+                "/a.md".to_string(),
+                "/b.md".to_string(),
+            ]
+        );
+        // Re-adding the front entry is a no-op reorder.
+        assert_eq!(
+            recent_add(&recent, "/a.md", RECENT_CAP),
+            vec![
+                "/a.md".to_string(),
+                "/b.md".to_string(),
+                "/c.md".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn recent_add_caps_and_drops_the_oldest_tail() {
+        let recent: Vec<String> = (1..=RECENT_CAP).map(|i| format!("/{i}.md")).collect();
+        let updated = recent_add(&recent, "/11.md", RECENT_CAP);
+        assert_eq!(updated.len(), RECENT_CAP);
+        assert_eq!(updated[0], "/11.md");
+        assert_eq!(updated[1], "/1.md");
+        // The oldest tail fell off: the cap keeps the ten newest.
+        assert!(!updated.contains(&"/10.md".to_string()));
+    }
+
+    #[test]
+    fn recent_add_with_a_zero_cap_is_empty_and_a_short_list_is_untouched() {
+        assert!(recent_add(&["/a.md".to_string()], "/b.md", 0).is_empty());
+        let recent = vec!["/a.md".to_string(), "/b.md".to_string()];
+        assert_eq!(
+            recent_add(&recent, "/c.md", 10),
+            vec![
+                "/c.md".to_string(),
+                "/a.md".to_string(),
+                "/b.md".to_string()
+            ]
+        );
     }
 }

@@ -389,3 +389,12 @@ msgstr "Sin coincidencias"
 
 msgid "{current} of {total}"
 msgstr "{current} de {total}"
+
+msgid "Open recent"
+msgstr "Abrir un archivo reciente"
+
+msgid "Recent files"
+msgstr "Archivos recientes"
+
+msgid "No recent files"
+msgstr "No hay archivos recientes"

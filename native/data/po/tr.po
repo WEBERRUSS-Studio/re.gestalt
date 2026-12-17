@@ -389,3 +389,12 @@ msgstr "Eşleşme yok"
 
 msgid "{current} of {total}"
 msgstr "{current} / {total}"
+
+msgid "Open recent"
+msgstr "Son açılan dosyalar"
+
+msgid "Recent files"
+msgstr "Son açılan dosyalar"
+
+msgid "No recent files"
+msgstr "Son açılan dosya yok"
