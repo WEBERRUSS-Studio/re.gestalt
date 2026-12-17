@@ -436,6 +436,20 @@ impl SimpleComponent for App {
             sender_for_handoff.input(Msg::Handoff(text));
         });
 
+        // The model sync bridge (UX-01): the editor's header selector
+        // persists to the SAME key (`keys::MODEL`) — the watch keeps this
+        // window's cached config + dropdown honest (the assistant caches
+        // ai_config; the editor re-reads the store per round, so only
+        // this side can go stale). SettingsChanged re-reads everything
+        // and rebuilds the select — idempotent, so the assistant's OWN
+        // write re-firing the watch is a no-op (the ModelSelected
+        // equality guard breaks the loop). The JSON fallback has no
+        // change signal — the settings dialog's callback covers it.
+        let sender_for_model = sender.clone();
+        store.watch_string(re_gestalt::settings::keys::MODEL, move |_| {
+            sender_for_model.input(Msg::SettingsChanged);
+        });
+
         let model = App {
             trigger_capture,
             clipboard,
