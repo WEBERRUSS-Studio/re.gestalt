@@ -4350,6 +4350,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 relm4::spawn(async move {
                     let outcome = ai::send_chat(
                         &config,
+                        &crate::prompt_build::PromptSelections::default(),
                         &history_lines,
                         &context,
                         &instruction,
@@ -4396,6 +4397,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             relm4::spawn(async move {
                 let outcome = ai::propose_edit_stream(
                     &config,
+                    &crate::prompt_build::PromptSelections::default(),
                     &selection,
                     &before,
                     &after,
@@ -4603,8 +4605,14 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // Stream the plan live into the preview.
             let delta_tx = pdelta_for_run.clone();
             relm4::spawn(async move {
-                let outcome =
-                    ai::propose_plan_stream(&config, &document, &instruction, Some(delta_tx)).await;
+                let outcome = ai::propose_plan_stream(
+                    &config,
+                    &crate::prompt_build::PromptSelections::default(),
+                    &document,
+                    &instruction,
+                    Some(delta_tx),
+                )
+                .await;
                 let _ = tx.send(PlanMsg {
                     outcome,
                     tab_index,

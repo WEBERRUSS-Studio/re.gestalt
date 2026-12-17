@@ -632,6 +632,10 @@ impl SimpleComponent for App {
                     model: Some(self.selected_model.clone()),
                     temperature: None,
                     max_tokens: None,
+                    // The writing controls (DEC-0058): nothing selected
+                    // yet — the no-op fence keeps the request identical
+                    // until the preset waves (AW-04/06/07) wire the UI.
+                    selections: re_gestalt::prompt_build::PromptSelections::default(),
                 };
                 let clipboard = self.clipboard.clone();
                 let sender_req = sender.clone();

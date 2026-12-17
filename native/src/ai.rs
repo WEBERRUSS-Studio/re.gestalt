@@ -26,6 +26,8 @@ use futures_util::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::prompt_build::{self, PromptSelections};
+
 /// Overall timeout for a chat-completion request (connect + response).
 /// Without this, a hanging API endpoint would block the send button
 /// forever. 120 s covers slow local models (Ollama) with long outputs.
@@ -238,6 +240,10 @@ pub struct PromptOptions {
     pub temperature: Option<f32>,
     /// `None` → `AIConfig::max_tokens`.
     pub max_tokens: Option<u32>,
+    /// The writing controls composed into the system prompt (DEC-0058).
+    /// The default (nothing selected) is the no-op fence: the request
+    /// is byte-identical to the pre-assembler shape.
+    pub selections: PromptSelections,
 }
 
 /// Builds the full API URL from a user-configured endpoint and an API path.
@@ -323,9 +329,11 @@ pub async fn send_prompt(
         used_model, config.api_endpoint
     );
 
-    // Fallback (no system prompt): the empty string until the settings-driven
-    // system prompt lands.
-    let system_prompt = opts.system_prompt.unwrap_or_default();
+    // The base system prompt (DEC-0058): the writing controls compose
+    // into it — with nothing selected the composition is byte-identical
+    // to the plain base (the no-op fence).
+    let system_prompt =
+        prompt_build::compose_system(&opts.system_prompt.unwrap_or_default(), &opts.selections);
 
     let client = reqwest::Client::builder()
         .timeout(AI_REQUEST_TIMEOUT)
@@ -1073,17 +1081,23 @@ edit the document: reply with free-form text only, no JSON, no \
 replacement objects, no edit lists.";
 
 /// The chat request's messages (PURE — the assembly the tests pin):
-/// the chat system prompt, the thread history as role/content pairs
-/// (`history::history_context` produces them), then the current
-/// context + the question. No JSON-contract marker ever rides a chat
-/// round — the answer is free text. An empty context (no document
-/// loaded) carries the question alone.
+/// the chat system prompt COMPOSED with the writing controls (DEC-0058:
+/// the instructions ride the system message only), the thread history
+/// as role/content pairs (`history::history_context` produces them —
+/// the history stays BELOW the injections), then the current context +
+/// the question. No JSON-contract marker ever rides a chat round — the
+/// answer is free text. An empty context (no document loaded) carries
+/// the question alone.
 pub fn chat_messages(
+    sel: &PromptSelections,
     history: &[(String, String)],
     context: &str,
     instruction: &str,
 ) -> Vec<(String, String)> {
-    let mut messages = vec![("system".to_string(), CHAT_SYSTEM_PROMPT.to_string())];
+    let mut messages = vec![(
+        "system".to_string(),
+        prompt_build::compose_system(CHAT_SYSTEM_PROMPT, sel),
+    )];
     messages.extend_from_slice(history);
     let user = if context.trim().is_empty() {
         format!("Question:\n{instruction}")
@@ -1100,17 +1114,45 @@ pub fn chat_messages(
 /// stripped — the same post-processing the contracts apply).
 pub async fn send_chat(
     config: &AIConfig,
+    sel: &PromptSelections,
     history: &[(String, String)],
     context: &str,
     instruction: &str,
     delta_tx: Option<std::sync::mpsc::Sender<String>>,
 ) -> Result<String, String> {
-    let messages: Vec<ChatMessage> = chat_messages(history, context, instruction)
+    let messages: Vec<ChatMessage> = chat_messages(sel, history, context, instruction)
         .into_iter()
         .map(|(role, content)| ChatMessage { role, content })
         .collect();
     let raw = chat_raw(config, messages, delta_tx.as_ref()).await?;
     Ok(strip_thinking_tags(&raw))
+}
+
+/// The edit contract's messages (PURE — the assembly the tests pin):
+/// the edit system prompt COMPOSED with the writing controls (DEC-0058),
+/// then the context/selection/instruction user block.
+fn edit_messages(
+    sel: &PromptSelections,
+    selection: &str,
+    before: &str,
+    after: &str,
+    instruction: &str,
+) -> Vec<ChatMessage> {
+    let user_content = format!(
+        "Context before the selection:\n---\n{}\n---\nSelected text:\n---\n{}\n---\nContext after the selection:\n---\n{}\n---\n\nInstruction:\n{}\n\nReply with the JSON object only.",
+        before, selection, after, instruction
+    );
+
+    vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: prompt_build::compose_system(EDIT_SYSTEM_PROMPT, sel),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: user_content,
+        },
+    ]
 }
 
 /// The edit contract. `selection` is the text the user
@@ -1120,12 +1162,13 @@ pub async fn send_chat(
 /// `invalid_edit_response` when the model produced no usable object.
 pub async fn propose_edit(
     config: &AIConfig,
+    sel: &PromptSelections,
     selection: &str,
     before: &str,
     after: &str,
     instruction: &str,
 ) -> Result<EditProposal, String> {
-    propose_edit_stream(config, selection, before, after, instruction, None).await
+    propose_edit_stream(config, sel, selection, before, after, instruction, None).await
 }
 
 /// The edit contract WITH live streaming: `delta_tx` forwards
@@ -1135,6 +1178,7 @@ pub async fn propose_edit(
 /// non-streaming inside `chat_raw` — the fallback stays.
 pub async fn propose_edit_stream(
     config: &AIConfig,
+    sel: &PromptSelections,
     selection: &str,
     before: &str,
     after: &str,
@@ -1143,21 +1187,7 @@ pub async fn propose_edit_stream(
 ) -> Result<EditProposal, String> {
     let started = std::time::Instant::now();
 
-    let user_content = format!(
-        "Context before the selection:\n---\n{}\n---\nSelected text:\n---\n{}\n---\nContext after the selection:\n---\n{}\n---\n\nInstruction:\n{}\n\nReply with the JSON object only.",
-        before, selection, after, instruction
-    );
-
-    let messages = vec![
-        ChatMessage {
-            role: "system".to_string(),
-            content: EDIT_SYSTEM_PROMPT.to_string(),
-        },
-        ChatMessage {
-            role: "user".to_string(),
-            content: user_content,
-        },
-    ];
+    let messages = edit_messages(sel, selection, before, after, instruction);
 
     // The round streams when a delta channel is given (the editor's
     // live suggestion view); extraction still runs on COMPLETION only —
@@ -1397,14 +1427,36 @@ pub fn apply_resolved(document: &str, resolved: &ResolvedEdit) -> Result<String,
     }
 }
 
+/// The plan contract's messages (PURE — the assembly the tests pin):
+/// the plan system prompt COMPOSED with the writing controls (DEC-0058),
+/// then the document/instruction user block.
+fn plan_messages(sel: &PromptSelections, document: &str, instruction: &str) -> Vec<ChatMessage> {
+    let user_content = format!(
+        "Document:\n---\n{}\n---\n\nInstruction:\n{}\n\nReply with the JSON object only.",
+        document, instruction
+    );
+
+    vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: prompt_build::compose_system(PLAN_SYSTEM_PROMPT, sel),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: user_content,
+        },
+    ]
+}
+
 /// The plan contract. Returns the resolved plan — the UI
 /// renders the checklist and re-resolves after each apply.
 pub async fn propose_plan(
     config: &AIConfig,
+    sel: &PromptSelections,
     document: &str,
     instruction: &str,
 ) -> Result<Vec<ResolvedEdit>, String> {
-    propose_plan_stream(config, document, instruction, None).await
+    propose_plan_stream(config, sel, document, instruction, None).await
 }
 
 /// The plan contract WITH live streaming — same contract as
@@ -1412,27 +1464,14 @@ pub async fn propose_plan(
 /// extractor and the anchor resolver run on completion.
 pub async fn propose_plan_stream(
     config: &AIConfig,
+    sel: &PromptSelections,
     document: &str,
     instruction: &str,
     delta_tx: Option<std::sync::mpsc::Sender<String>>,
 ) -> Result<Vec<ResolvedEdit>, String> {
     let started = std::time::Instant::now();
 
-    let user_content = format!(
-        "Document:\n---\n{}\n---\n\nInstruction:\n{}\n\nReply with the JSON object only.",
-        document, instruction
-    );
-
-    let messages = vec![
-        ChatMessage {
-            role: "system".to_string(),
-            content: PLAN_SYSTEM_PROMPT.to_string(),
-        },
-        ChatMessage {
-            role: "user".to_string(),
-            content: user_content,
-        },
-    ];
+    let messages = plan_messages(sel, document, instruction);
 
     let raw = chat_raw(config, messages, delta_tx.as_ref()).await?;
 
@@ -1490,9 +1529,10 @@ pub async fn fetch_models(config: &AIConfig) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChatResponse, INVALID_EDIT_RESPONSE, StreamAccumulator, build_api_url, chat_messages,
-        diff_selection, extract_replacement, raw_content_of, sanitize_ai_params,
-        strip_thinking_tags, word_spans,
+        CHAT_SYSTEM_PROMPT, ChatResponse, EDIT_SYSTEM_PROMPT, INVALID_EDIT_RESPONSE,
+        PLAN_SYSTEM_PROMPT, PromptSelections, StreamAccumulator, build_api_url, chat_messages,
+        diff_selection, edit_messages, extract_replacement, plan_messages, raw_content_of,
+        sanitize_ai_params, strip_thinking_tags, word_spans,
     };
 
     #[test]
@@ -2121,7 +2161,12 @@ mod tests {
                 "Proposed a replacement for the selection.".to_string(),
             ),
         ];
-        let messages = chat_messages(&history, "the document text", "what does this say?");
+        let messages = chat_messages(
+            &PromptSelections::default(),
+            &history,
+            "the document text",
+            "what does this say?",
+        );
         // The chat system prompt leads — the Q&A stance.
         assert_eq!(messages[0].0, "system");
         assert!(messages[0].1.contains("Markdown editing assistant"));
@@ -2146,9 +2191,107 @@ mod tests {
     fn chat_messages_without_context_carry_the_question_alone() {
         // No document loaded (an empty context): the question stands
         // alone — no empty "Context:" block.
-        let messages = chat_messages(&[], "", "how does markdown work?");
+        let messages = chat_messages(
+            &PromptSelections::default(),
+            &[],
+            "",
+            "how does markdown work?",
+        );
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].1, "Question:\nhow does markdown work?");
         assert!(!messages[1].1.contains("Context:"));
+    }
+
+    // -----------------------------------------------------------------
+    // The assembler wiring (DEC-0058): every shape composes the writing
+    // controls into its system message; with nothing selected the
+    // messages are byte-identical to the pre-assembler shape (the
+    // no-op fence).
+    // -----------------------------------------------------------------
+
+    fn tone_sel() -> PromptSelections {
+        PromptSelections {
+            tone: Some("Diplomatic".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn edit_messages_noop_fence() {
+        let messages = edit_messages(
+            &PromptSelections::default(),
+            "sel",
+            "before",
+            "after",
+            "fix",
+        );
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[0].content, EDIT_SYSTEM_PROMPT);
+        assert!(messages[1].content.contains("Instruction:\nfix"));
+        assert!(
+            messages[1]
+                .content
+                .contains("Reply with the JSON object only.")
+        );
+    }
+
+    #[test]
+    fn edit_messages_compose_the_controls_into_the_system_prompt() {
+        let messages = edit_messages(&tone_sel(), "sel", "before", "after", "fix");
+        assert!(
+            messages[0]
+                .content
+                .starts_with(EDIT_SYSTEM_PROMPT.trim_end())
+        );
+        assert!(messages[0].content.contains("[Writing controls]"));
+        assert!(messages[0].content.contains("- Tone: Diplomatic"));
+        // The user block is untouched by the composition.
+        assert!(
+            messages[1]
+                .content
+                .contains("Selected text:\n---\nsel\n---")
+        );
+        assert!(!messages[1].content.contains("Writing controls"));
+    }
+
+    #[test]
+    fn plan_messages_fence_and_composition() {
+        let plain = plan_messages(&PromptSelections::default(), "doc", "restructure");
+        assert_eq!(plain[0].content, PLAN_SYSTEM_PROMPT);
+        assert!(plain[1].content.contains("Instruction:\nrestructure"));
+
+        let composed = plan_messages(&tone_sel(), "doc", "restructure");
+        assert!(
+            composed[0]
+                .content
+                .starts_with(PLAN_SYSTEM_PROMPT.trim_end())
+        );
+        assert!(composed[0].content.contains("- Tone: Diplomatic"));
+        assert!(composed[1].content.contains("Document:\n---\ndoc\n---"));
+    }
+
+    #[test]
+    fn chat_messages_keep_the_thread_below_the_injections() {
+        // DEC-0058 §4: the instructions ride the system message only —
+        // the thread history stays below, in order.
+        let history = vec![
+            ("user".to_string(), "[Selection] make it formal".to_string()),
+            (
+                "assistant".to_string(),
+                "Proposed a replacement.".to_string(),
+            ),
+        ];
+        let messages = chat_messages(&tone_sel(), &history, "ctx", "what does this say?");
+        assert_eq!(messages.len(), 4);
+        assert!(messages[0].1.starts_with(CHAT_SYSTEM_PROMPT.trim_end()));
+        assert!(messages[0].1.contains("[Writing controls]"));
+        assert_eq!(messages[1], history[0]);
+        assert_eq!(messages[2], history[1]);
+        assert_eq!(messages[3].0, "user");
+        // The no-op fence: the default selections leave the chat system
+        // prompt byte-identical.
+        let plain = chat_messages(&PromptSelections::default(), &history, "ctx", "q?");
+        assert_eq!(plain[0].1, CHAT_SYSTEM_PROMPT);
     }
 }
