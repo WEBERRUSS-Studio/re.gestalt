@@ -206,6 +206,26 @@ fn build_general_page(dlg: &adw::PreferencesDialog, app: &gtk::Application, stor
     });
     group.add(&autostart_row);
 
+    // Crash-recovery autosave (NR-43): the switch APPLIES immediately
+    // — the editor window reads the flag per typing burst.
+    let autosave_row = adw::SwitchRow::new();
+    i18n::row_title(&autosave_row, "Autosave for crash recovery");
+    i18n::row_subtitle(
+        autosave_row.upcast_ref::<adw::ActionRow>(),
+        "Keeps a short-lived snapshot of unsaved documents in the cache folder — never in the document's own file.",
+        Vec::<(String, String)>::new(),
+    );
+    autosave_row.set_active(store.bool(settings::keys::EDITOR_AUTOSAVE).unwrap_or(true));
+    let store_for_autosave = store.clone();
+    autosave_row.connect_active_notify(move |row| {
+        if let Err(e) =
+            store_for_autosave.set_bool(settings::keys::EDITOR_AUTOSAVE, row.is_active())
+        {
+            eprintln!("[re-gestalt] settings: editor-autosave write failed: {e}");
+        }
+    });
+    group.add(&autosave_row);
+
     // Debug logging: the flag behind debug_log.json — the log
     // viewer window reads the same buffer this switch gates.
     let debug_row = adw::SwitchRow::new();

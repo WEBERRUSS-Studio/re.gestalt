@@ -51,5 +51,13 @@
       recent first, capped by the app (NR-42). Written on every successful
       open; read by the "Open recent" surface.</description>
     </key>
+    <key name="editor-autosave" type="b">
+      <default>true</default>
+      <summary>Autosave documents to the cache for crash recovery</summary>
+      <description>Keeps a debounced snapshot of dirty documents in the
+      app's cache directory — never the document's own path (the
+      explicit-save contract stays). On the next start the recovered
+      documents are offered (NR-43).</description>
+    </key>
   </schema>
 </schemalist>

@@ -27,6 +27,7 @@ pub mod editor_win;
 pub mod i18n;
 pub mod logger;
 pub mod prompts;
+pub mod recovery;
 pub mod render;
 pub mod settings;
 pub mod settings_win;

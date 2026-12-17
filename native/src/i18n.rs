@@ -377,6 +377,16 @@ pub fn dialog_heading(dlg: &adw::AlertDialog, heading: &str, responses: &[(Strin
     track_dialog(dlg);
 }
 
+/// An AdwDialog's body on its own (paired with [`dialog_heading`]:
+/// heading + body + responses, each registered for the locale switch —
+/// xgettext extracts both halves through their own keywords, so the
+/// pair needs no plural-shaped keyword of its own).
+pub fn dialog_body(d: &adw::AlertDialog, msgid: &str) {
+    d.set_body(&tr(msgid));
+    register(wptr(d), |e| e.body = Some(msgid.to_string()));
+    track_dialog(d);
+}
+
 fn render(shape: &Shape) -> String {
     let args: Vec<(&str, &str)> = shape
         .1

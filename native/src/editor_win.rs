@@ -30,6 +30,7 @@ use gtk4::glib::Propagation;
 use crate::ai;
 use crate::editor;
 use crate::i18n;
+use crate::recovery;
 use crate::render;
 
 /// The shared editor instance (None until the first tray "Editor" opens
@@ -511,6 +512,12 @@ pub struct EditorDoc {
     // one timer per typing burst (tags live per buffer, the timer
     // retags the tab whose buffer changed) ---
     retag_scheduled: Rc<Cell<bool>>,
+    // --- Crash-recovery autosave (NR-43): one write per typing burst;
+    // the untitled-id sequence keys the untitled tabs' snapshots; the
+    // recovery offer runs once per window (on first map) ---
+    untitled_seq: Cell<u64>,
+    autosave_scheduled: Rc<Cell<bool>>,
+    recovery_offered: Rc<Cell<bool>>,
 }
 
 /// One open document: the per-tab surface and save state. The
@@ -531,6 +538,9 @@ struct Tab {
     /// typing bursts) and when the typing burst last fired.
     snapshots: RefCell<SnapshotStack>,
     last_edit: RefCell<std::time::Instant>,
+    /// The session-unique id behind an untitled tab's recovery key
+    /// (a path tab's key comes from its path; NR-43).
+    recovery_id: u64,
 }
 
 /// The CURRENT tab (the notebook's page, the shared bars operate on it).
@@ -628,6 +638,133 @@ fn remember_opened(path: &str) {
     if let Err(e) = store.set_string_list(crate::settings::keys::RECENT_FILES, &updated) {
         eprintln!("[re-gestalt] editor: recent-files store: {e}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Crash-recovery autosave (NR-43) — the cache-only snapshots
+// ---------------------------------------------------------------------------
+
+/// The tab's recovery key: a path tab is keyed by its path, an
+/// untitled tab by its session-unique id (a save-as moves the key —
+/// the caller cleans the old snapshot).
+fn tab_recovery_key(tab: &Tab) -> String {
+    recovery::recovery_key(tab.path.borrow().as_deref(), tab.recovery_id)
+}
+
+/// The recovery cleanup: the tab's snapshot goes when the document is
+/// saved or closed cleanly — the disk (or the user's discard) is the
+/// source of truth again.
+fn clear_recovery(tab: &Tab) {
+    if let Some(dir) = recovery::recovery_dir() {
+        recovery::delete_recovery(&dir, &tab_recovery_key(tab));
+    }
+}
+
+/// One debounced autosave write: the dirty tab's snapshot into the
+/// recovery dir. The switch reads LIVE (the settings dialog applies
+/// immediately — one read per typing burst); a clean tab writes
+/// nothing (the save path already cleared its snapshot). The write
+/// never touches the document's own path (the explicit-save contract
+/// — the measured guard test lives in the recovery module).
+fn autosave_tab(tab: &Rc<Tab>) {
+    if !tab.dirty.get() {
+        return;
+    }
+    if !crate::settings::Store::open()
+        .bool(crate::settings::keys::EDITOR_AUTOSAVE)
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let Some(dir) = recovery::recovery_dir() else {
+        return;
+    };
+    if let Err(e) = recovery::write_recovery(
+        &dir,
+        &tab_recovery_key(tab),
+        tab.path.borrow().as_deref(),
+        &buffer_text(&tab.buffer),
+    ) {
+        eprintln!("[re-gestalt] editor: autosave: {e}");
+    }
+}
+
+/// The crash-recovery offer (NR-43): the snapshots of the last
+/// unexpected exit, offered as ONE dialog (NR-16 shape). Restore
+/// lands each through the decision table (the first rides the blank
+/// tab in place, the rest open as tabs); Discard deletes them —
+/// either way the snapshots are consumed, no third state. A damaged
+/// snapshot is logged and skipped (one bad file never blocks the
+/// rest). The dialog deliberately carries NO close response: a
+/// destructive choice asks for an explicit click (Escape leaves the
+/// snapshots for the next start).
+fn offer_recovery(doc: &Rc<EditorDoc>) {
+    let Some(dir) = recovery::recovery_dir() else {
+        return;
+    };
+    let files = recovery::list_recovery_files(&dir);
+    if files.is_empty() {
+        return;
+    }
+    eprintln!(
+        "[re-gestalt] editor: recovery: {} snapshot(s) offered",
+        files.len()
+    );
+    let dlg = adw::AlertDialog::new(None, None);
+    i18n::dialog_heading(
+        &dlg,
+        "Recovered documents",
+        &[
+            i18n::resp("restore", "Restore"),
+            i18n::resp("discard", "Discard"),
+        ],
+    );
+    i18n::dialog_body(
+        &dlg,
+        "re-gestalt closed unexpectedly — unsaved documents were recovered. Restore them as tabs, or discard the snapshots?",
+    );
+    dlg.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+    dlg.set_default_response(Some("restore"));
+    // The signal handler is an Fn — the one-shot decision rides a Cell
+    // (take = exactly one outcome, the chooser/confirm_discard pattern).
+    let decision = Cell::new(Some((doc.clone(), dir, files)));
+    dlg.connect_response(None, move |_dlg, response| {
+        let Some((doc, dir, files)) = decision.take() else {
+            return;
+        };
+        if response == "restore" {
+            for (name, _) in &files {
+                match recovery::read_recovery(&dir, name) {
+                    Some(snapshot) => match snapshot.path {
+                        Some(path) => land_opened(
+                            &doc,
+                            editor::OpenedFile {
+                                path,
+                                content: snapshot.content,
+                            },
+                        ),
+                        None => {
+                            add_tab(&doc, None, &snapshot.content);
+                        }
+                    },
+                    None => {
+                        eprintln!("[re-gestalt] editor: recovery: damaged snapshot {name} skipped");
+                    }
+                }
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+            eprintln!("[re-gestalt] editor: recovery: restored");
+        } else {
+            for (name, _) in &files {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+            eprintln!(
+                "[re-gestalt] editor: recovery: {} snapshot(s) discarded",
+                files.len()
+            );
+        }
+    });
+    dlg.present(Some(&doc.window));
 }
 
 /// Land a loaded file through the decision table — the single landing
@@ -906,6 +1043,9 @@ fn mark_saved(doc: &Rc<EditorDoc>) {
     if let Some(tab) = current_tab(doc) {
         tab.dirty.set(false);
         apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), false);
+        // NR-43: saved = the disk is the source of truth again — the
+        // tab's recovery snapshot goes.
+        clear_recovery(&tab);
     }
     update_title(doc);
     doc.toast.add_toast(adw::Toast::new(&i18n::tr("Saved")));
@@ -948,7 +1088,13 @@ fn present_save_as(doc: &Rc<EditorDoc>, content: String) {
         match outcome {
             Ok(Some(path)) => {
                 if let Some(tab) = current_tab(&doc_for_result) {
+                    // NR-43: the save-as moves the tab's recovery key
+                    // (untitled → path) — the old snapshot is stale now.
+                    let old_key = tab_recovery_key(&tab);
                     *tab.path.borrow_mut() = Some(path);
+                    if let Some(dir) = recovery::recovery_dir() {
+                        recovery::delete_recovery(&dir, &old_key);
+                    }
                 }
                 mark_saved(&doc_for_result);
             }
@@ -1005,6 +1151,17 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
     tab_label.append(&title_label);
     tab_label.append(&close_button);
 
+    // The untitled tabs' recovery ids (NR-43): session-unique, the
+    // sequence lives on the doc. A path tab needs no id (its key is
+    // the path itself).
+    let recovery_id = if path.is_none() {
+        let id = doc.untitled_seq.get() + 1;
+        doc.untitled_seq.set(id);
+        id
+    } else {
+        0
+    };
+
     let tab = Rc::new(Tab {
         buffer: text_view.buffer(),
         view: text_view.clone(),
@@ -1014,6 +1171,7 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         path: RefCell::new(path),
         dirty: Cell::new(false),
         snapshots: RefCell::new(SnapshotStack::default()),
+        recovery_id,
         // One burst-length in the PAST: the first typed burst after the
         // load is always a boundary, so the loaded state stays reachable
         // (an immediate start of typing would otherwise fold into a
@@ -1096,6 +1254,24 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
                 },
             );
         }
+        // The autosave debounces the same way (NR-43): one timer per
+        // typing burst — the snapshot follows the text a moment after
+        // the last keystroke. The timer reads the switch live and
+        // writes the tab's snapshot (or nothing, when the tab went
+        // clean in the burst).
+        if !doc_for_changed.autosave_scheduled.get() {
+            doc_for_changed.autosave_scheduled.set(true);
+            let tab_for_as = tab_for_changed.clone();
+            let doc_for_as = doc_for_changed.clone();
+            gtk::glib::timeout_add_local(
+                std::time::Duration::from_millis(recovery::AUTOSAVE_DEBOUNCE_MS),
+                move || {
+                    doc_for_as.autosave_scheduled.set(false);
+                    autosave_tab(&tab_for_as);
+                    gtk::glib::ControlFlow::Break
+                },
+            );
+        }
     });
 
     // The initial load ran BEFORE the handler above (set_document), so
@@ -1159,6 +1335,9 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
 /// closed text), and a fresh blank tab when the last one went — the
 /// editor never shows an empty shell.
 fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
+    // NR-43: the closed document is gone by user choice (clean, or
+    // discarded past the guard) — its recovery snapshot goes with it.
+    clear_recovery(tab);
     let index = doc.tabs.borrow().iter().position(|t| Rc::ptr_eq(t, tab));
     if let Some(index) = index {
         doc.notebook.remove_page(Some(index as u32));
@@ -2227,6 +2406,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             search_counter: gtk::Label::new(None),
             search_state: Rc::new(RefCell::new(SearchState::default())),
             retag_scheduled: Rc::new(Cell::new(false)),
+            untitled_seq: Cell::new(0),
+            autosave_scheduled: Rc::new(Cell::new(false)),
+            recovery_offered: Rc::new(Cell::new(false)),
         });
 
         // The struct-built action buttons carry their translated,
@@ -2975,8 +3157,19 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         window.add_controller(key_controller);
 
         app.add_window(&window);
+        // The crash-recovery offer (NR-43): once per window, on the
+        // first map — the dialog rides the SHOWN window (never before;
+        // hide/show re-maps are guarded by the flag).
+        let doc_for_map = doc.clone();
         *state.borrow_mut() = Some(doc);
         eprintln!("[re-gestalt] editor: window created");
+        window.connect_map(move |_win| {
+            if doc_for_map.recovery_offered.get() {
+                return;
+            }
+            doc_for_map.recovery_offered.set(true);
+            offer_recovery(&doc_for_map);
+        });
     }
 
     // present(): show + raise + focus (the trigger UX).

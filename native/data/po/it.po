@@ -398,3 +398,18 @@ msgstr "File recenti"
 
 msgid "No recent files"
 msgstr "Nessun file recente"
+
+msgid "Recovered documents"
+msgstr "Documenti recuperati"
+
+msgid "re-gestalt closed unexpectedly — unsaved documents were recovered. Restore them as tabs, or discard the snapshots?"
+msgstr "re.gestalt si è chiuso inaspettatamente — sono stati recuperati documenti non salvati. Ripristinarli come schede o scartare le istanze?"
+
+msgid "Restore"
+msgstr "Ripristina"
+
+msgid "Autosave for crash recovery"
+msgstr "Salvataggio automatico per recupero"
+
+msgid "Keeps a short-lived snapshot of unsaved documents in the cache folder — never in the document's own file."
+msgstr "Mantiene un'istantanea a breve termine dei documenti non salvati nella cartella cache — mai nel file stesso."

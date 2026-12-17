@@ -398,3 +398,18 @@ msgstr "Son açılan dosyalar"
 
 msgid "No recent files"
 msgstr "Son açılan dosya yok"
+
+msgid "Recovered documents"
+msgstr "Kurtarılan belgeler"
+
+msgid "re-gestalt closed unexpectedly — unsaved documents were recovered. Restore them as tabs, or discard the snapshots?"
+msgstr "re.gestalt beklenmedik şekilde kapandı — kaydedilmemiş belgeler kurtarıldı. Sekme olarak geri yükleyin veya anlık kopyaları atın?"
+
+msgid "Restore"
+msgstr "Geri yükle"
+
+msgid "Autosave for crash recovery"
+msgstr "Çökme kurtarması için otomatik kayıt"
+
+msgid "Keeps a short-lived snapshot of unsaved documents in the cache folder — never in the document's own file."
+msgstr "Kaydedilmemiş belgelerin kısa ömürlü bir anlık kopyasını önbellek klasöründe tutar — asla belgenin kendi dosyasında değil."

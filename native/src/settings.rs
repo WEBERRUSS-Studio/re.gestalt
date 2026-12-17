@@ -53,6 +53,7 @@ pub mod keys {
     pub const FIRST_RUN_COMPLETED: &str = "first-run-completed";
     pub const DEBUG_LOGGING: &str = "debug-logging";
     pub const RECENT_FILES: &str = "recent-files";
+    pub const EDITOR_AUTOSAVE: &str = "editor-autosave";
 }
 
 /// The store: GSettings when the schema + backend resolve, otherwise
@@ -458,6 +459,10 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "the recent-files list defaults to empty"
+        );
+        assert!(
+            key(keys::EDITOR_AUTOSAVE).get::<bool>().unwrap(),
+            "the crash-recovery autosave defaults ON (owner decision)"
         );
     }
 
