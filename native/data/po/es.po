@@ -431,3 +431,63 @@ msgstr "Documento completo"
 
 msgid "Selection · {count} characters"
 msgstr "Selección · {count} caracteres"
+msgid "Accepted"
+msgstr "Aceptado"
+
+msgid "Ask a question…"
+msgstr "Hacer una pregunta…"
+
+msgid "Clear history"
+msgstr "Borrar historial"
+
+msgid "Clear this document's conversation history?"
+msgstr "¿Borrar el historial de conversación de este documento?"
+
+msgid "Conversation"
+msgstr "Conversación"
+
+msgid "Copy"
+msgstr "Copiar"
+
+msgid "Copy failed — select the answer text and copy it manually"
+msgstr "Error al copiar — selecciona la respuesta y cópiala manualmente"
+
+msgid "Copy the answer (it is never applied to the document)"
+msgstr "Copiar la respuesta (nunca se aplica al documento)"
+
+msgid "Delete this document's conversation history (the document is untouched)"
+msgstr "Borrar el historial de conversación de este documento (el documento queda intacto)"
+
+msgid "Document"
+msgstr "Documento"
+
+msgid "Errored"
+msgstr "Con error"
+
+msgid "No conversation yet — rounds appear here."
+msgstr "Aún no hay conversación — los turnos aparecen aquí."
+
+msgid "Question"
+msgstr "Pregunta"
+
+msgid "Question mode — ask about the document instead of editing (read-only)"
+msgstr "Modo pregunta — preguntar sobre el documento en lugar de editarlo (solo lectura)"
+
+msgid "Recorded turn — viewing only"
+msgstr "Turno registrado — solo lectura"
+
+msgid "Rejected"
+msgstr "Rechazado"
+
+msgid "Selection"
+msgstr "Selección"
+
+msgid "The conversation history is deleted from disk. The document itself is untouched."
+msgstr "El historial de conversación se borra del disco. El documento en sí queda intacto."
+
+msgid "Unanswered"
+msgstr "Sin respuesta"
+
+msgid "{model} · {outcome}"
+msgstr "{model} · {outcome}"
+
