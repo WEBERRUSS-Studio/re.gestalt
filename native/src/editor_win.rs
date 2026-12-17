@@ -137,41 +137,125 @@ const SEARCH_CURRENT_ALPHA: f32 = 0.5;
 /// over a format background, e.g. a hit inside inline code).
 const SEARCH_TAG_PRIORITY: i32 = 10;
 
+/// The case-insensitive fold of one char (UX-03; audit F09): full
+/// case-folding semantics for the German surface — eszett -> "ss"
+/// (Rust's `to_lowercase` does NOT do this: it returns eszett
+/// unchanged, measured 2026-12-17), long-s -> "s", everything else via
+/// `to_lowercase` (A-umlaut -> a-umlaut). Accents are NOT stripped —
+/// "A" does not meet "a-umlaut" (the accent-sensitivity is correct:
+/// folding lowercases, it does not diacritic-strip). Hand-rolled: no
+/// new dependency (rule 2; full ICU folding is overkill for note-sized
+/// documents).
+fn push_folded(out: &mut Vec<char>, c: char) {
+    match c {
+        '\u{00df}' => {
+            // eszett -> ss (full case folding: "Strasse"/"STRASSE" meet).
+            out.push('s');
+            out.push('s');
+        }
+        '\u{017f}' => out.push('s'), // long-s (old German texts) -> s
+        c => out.extend(c.to_lowercase()),
+    }
+}
+
+/// The case-insensitive fold of a string (UX-03) — the needle side; the
+/// haystack side rides `push_folded` with the offset map (below).
+fn fold_str(s: &str) -> Vec<char> {
+    let mut out = Vec::with_capacity(s.chars().count());
+    for c in s.chars() {
+        push_folded(&mut out, c);
+    }
+    out
+}
+
 /// All non-overlapping matches of `needle` in `text`, as
 /// (start, end) CHARACTER offsets (the gtk text-buffer domain — never
 /// bytes), scanning left to right so a match never overlaps the next.
 /// An empty needle matches nothing (the contract: search needs a query).
-/// Case-insensitive folding is ASCII-only (a measured simplification —
-/// the editor's documents are markdown notes; locale-aware folding is a
-/// follow-up, not a silent claim).
+///
+/// The case-SENSITIVE path compares raw chars — the fold never runs
+/// here. The case-INSENSITIVE path folds with full case-folding
+/// semantics (UX-03): eszett -> ss EXPANDS, so the folded haystack is
+/// longer than the original — the scanner runs on the folded forms and
+/// maps each match back through the offset table (every folded char
+/// records the original char index it came from), so the matches stay
+/// in the character domain (the gtk contract).
 fn find_matches(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
     if needle.is_empty() {
         return Vec::new();
     }
     let hay: Vec<char> = text.chars().collect();
     let ndl: Vec<char> = needle.chars().collect();
-    if ndl.len() > hay.len() {
+
+    if case_sensitive {
+        // The raw scan (unchanged): char-by-char equality, the offsets
+        // are the original indices.
+        if ndl.len() > hay.len() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        let mut i = 0;
+        while i + ndl.len() <= hay.len() {
+            let mut hit = true;
+            for j in 0..ndl.len() {
+                if hay[i + j] != ndl[j] {
+                    hit = false;
+                    break;
+                }
+            }
+            if hit {
+                matches.push((i, i + ndl.len()));
+                i += ndl.len();
+            } else {
+                i += 1;
+            }
+        }
+        return matches;
+    }
+
+    // The folded scan (UX-03). The haystack folds with the offset map;
+    // the needle folds to chars. A match in folded space maps back
+    // through the table: the start is the source index of the first
+    // folded char, the end consumes the LAST folded char's source char
+    // fully (every source char is exactly one char), so a match ending
+    // mid-eszett-expansion still maps to the whole eszett.
+    let mut hay_folded: Vec<(char, usize)> = Vec::with_capacity(hay.len());
+    {
+        let mut buf: Vec<char> = Vec::with_capacity(2);
+        for (idx, &c) in hay.iter().enumerate() {
+            buf.clear();
+            push_folded(&mut buf, c);
+            for &f in &buf {
+                hay_folded.push((f, idx));
+            }
+        }
+    }
+    let ndl_folded = fold_str(needle);
+    if ndl_folded.is_empty() || ndl_folded.len() > hay_folded.len() {
         return Vec::new();
     }
     let mut matches = Vec::new();
     let mut i = 0;
-    while i + ndl.len() <= hay.len() {
+    while i + ndl_folded.len() <= hay_folded.len() {
         let mut hit = true;
-        for j in 0..ndl.len() {
-            let (a, b) = (hay[i + j], ndl[j]);
-            let same = if case_sensitive {
-                a == b
-            } else {
-                a.eq_ignore_ascii_case(&b)
-            };
-            if !same {
+        for j in 0..ndl_folded.len() {
+            if hay_folded[i + j].0 != ndl_folded[j] {
                 hit = false;
                 break;
             }
         }
         if hit {
-            matches.push((i, i + ndl.len()));
-            i += ndl.len();
+            let start = hay_folded[i].1;
+            let end = hay_folded[i + ndl_folded.len() - 1].1 + 1;
+            matches.push((start, end));
+            // Advance past the matched folded chars AND past any folded
+            // char still inside the matched original range: an eszett
+            // expansion split across the match boundary must not
+            // re-match (the non-overlap contract, in the char domain).
+            i += ndl_folded.len();
+            while i < hay_folded.len() && hay_folded[i].1 < end {
+                i += 1;
+            }
         } else {
             i += 1;
         }
@@ -3679,6 +3763,74 @@ mod tests {
         assert_eq!(matches, vec![(prefix, prefix + 3)]);
         // A needle longer than the text matches nothing.
         assert!(find_matches("ab", "abc", true).is_empty());
+    }
+
+    #[test]
+    fn the_fold_pins_the_german_surface() {
+        // UX-03: full case-folding semantics - eszett -> "ss", long-s ->
+        // "s", A-umlaut -> a-umlaut.
+        let folded = |s: &str| fold_str(s).into_iter().collect::<String>();
+        assert_eq!(folded("Stra\u{00df}e"), "strasse");
+        assert_eq!(folded("STRASSE"), "strasse");
+        assert_eq!(folded("\u{017f}"), "s");
+        assert_eq!(folded("\u{00c4}"), "\u{00e4}");
+    }
+
+    #[test]
+    fn strasse_and_strasse_meet_case_insensitively() {
+        // The audit's F09 promise: the owner's own text matches their
+        // own query. "Strasse" (6 chars) meets "STRASSE" (7 chars) - the
+        // eszett expansion shifts the folded lengths, the offsets stay in
+        // the character domain.
+        assert_eq!(
+            find_matches("Stra\u{00df}e", "STRASSE", false),
+            vec![(0, 6)]
+        );
+        assert_eq!(
+            find_matches("STRASSE", "Stra\u{00df}e", false),
+            vec![(0, 7)]
+        );
+        // The lowercased variant meets too.
+        assert_eq!(
+            find_matches("stra\u{00df}e", "STRASSE", false),
+            vec![(0, 6)]
+        );
+    }
+
+    #[test]
+    fn umlauts_fold_case_insensitively() {
+        // A-umlaut <-> a-umlaut meet (per-char lowercase, no expansion).
+        assert_eq!(
+            find_matches("\u{00c4}rger", "\u{00e4}rger", false),
+            vec![(0, 5)]
+        );
+        assert_eq!(find_matches("\u{00e4}", "\u{00c4}", false), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn accent_sensitivity_is_preserved() {
+        // Folding lowercases - it does NOT strip accents. "A" must not
+        // meet "a-umlaut" (the guard against a future over-fold).
+        assert!(find_matches("\u{00e4}", "A", false).is_empty());
+        assert!(find_matches("A", "\u{00e4}", false).is_empty());
+    }
+
+    #[test]
+    fn long_s_folds_to_s() {
+        // Long-s (U+017F - old German texts) meets "s": the old
+        // spelling of "Frost" (with a long-s) meets "Frost".
+        assert_eq!(find_matches("Fro\u{017f}t", "Frost", false), vec![(0, 5)]);
+    }
+
+    #[test]
+    fn an_expansion_split_across_a_match_boundary_does_not_re_match() {
+        // The non-overlap contract in the CHAR domain with eszett -> ss:
+        // needle "s" meets the eszett in "a-szett" ONCE - the scan must
+        // not re-match the second folded "s" of the same expansion
+        // (which would map to the same original range twice).
+        assert_eq!(find_matches("a\u{00df}", "s", false), vec![(1, 2)]);
+        // "ss" meets the eszett once, mapping to the whole eszett.
+        assert_eq!(find_matches("a\u{00df}b", "ss", false), vec![(1, 2)]);
     }
 
     #[test]
