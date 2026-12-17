@@ -398,3 +398,18 @@ msgstr "Zuletzt geöffnete Dateien"
 
 msgid "No recent files"
 msgstr "Keine zuletzt geöffneten Dateien"
+
+msgid "Recovered documents"
+msgstr "Wiederhergestellte Dokumente"
+
+msgid "re-gestalt closed unexpectedly — unsaved documents were recovered. Restore them as tabs, or discard the snapshots?"
+msgstr "re.gestalt wurde unerwartet beendet — ungespeicherte Dokumente wurden gesichert. Als Tabs wiederherstellen oder die Sicherungen verwerfen?"
+
+msgid "Restore"
+msgstr "Wiederherstellen"
+
+msgid "Autosave for crash recovery"
+msgstr "Autosicherung für Absturzwiederherstellung"
+
+msgid "Keeps a short-lived snapshot of unsaved documents in the cache folder — never in the document's own file."
+msgstr "Sichert ungespeicherte Dokumente kurzfristig im Cache-Ordner — niemals in die Datei selbst."
