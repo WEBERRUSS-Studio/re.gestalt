@@ -255,6 +255,9 @@ msgstr "Guardar como…"
 msgid "Close editor"
 msgstr "Cerrar editor"
 
+msgid "Open the editor"
+msgstr "Abrir el editor"
+
 msgid "Rendered"
 msgstr "Renderizado"
 
