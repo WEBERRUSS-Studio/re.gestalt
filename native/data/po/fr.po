@@ -491,3 +491,12 @@ msgstr "Sans réponse"
 msgid "{model} · {outcome}"
 msgstr "{model} · {outcome}"
 
+msgid "Line {line}"
+msgstr "Ligne {line}"
+
+msgid "{count} occurrences — choose one"
+msgstr "{count} occurrences — en choisir une"
+
+msgid "Apply this edit at this occurrence"
+msgstr "Appliquer cette modification à cette occurrence"
+

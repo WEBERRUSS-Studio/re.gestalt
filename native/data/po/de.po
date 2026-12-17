@@ -491,3 +491,12 @@ msgstr "Offen"
 msgid "{model} · {outcome}"
 msgstr "{model} · {outcome}"
 
+msgid "Line {line}"
+msgstr "Zeile {line}"
+
+msgid "{count} occurrences — choose one"
+msgstr "{count} Vorkommen — eines wählen"
+
+msgid "Apply this edit at this occurrence"
+msgstr "Diese Bearbeitung an diesem Vorkommen anwenden"
+
