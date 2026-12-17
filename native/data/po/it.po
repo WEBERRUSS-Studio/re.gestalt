@@ -255,6 +255,9 @@ msgstr "Salva con nome…"
 msgid "Close editor"
 msgstr "Chiudi editor"
 
+msgid "Open the editor"
+msgstr "Apri l’editor"
+
 msgid "Rendered"
 msgstr "Renderizzato"
 

@@ -255,6 +255,9 @@ msgstr "Farklı kaydet…"
 msgid "Close editor"
 msgstr "Editörü kapat"
 
+msgid "Open the editor"
+msgstr "Editörü aç"
+
 msgid "Rendered"
 msgstr "İşlenmiş"
 

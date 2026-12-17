@@ -376,6 +376,9 @@ enum Msg {
     SettingsChanged,
     /// Open (or present) the debug-log viewer.
     OpenLogViewer,
+    /// The header's editor switch (NR-46; DEC-0056): route into the
+    /// editor through the registered entry — the onboarding gate first.
+    OpenEditor,
 }
 
 /// How a send resolved (the `sendPrompt`'s three outcomes): success,
@@ -848,6 +851,14 @@ impl SimpleComponent for App {
                     self.log_viewer = Some(v);
                 }
             },
+            Msg::OpenEditor => {
+                // The in-app switch (NR-46; DEC-0056): the registered
+                // entry logic — the onboarding gate first, then the
+                // editor window. The tray "Editor" runs the SAME logic
+                // (one closure — the two entries cannot drift apart).
+                eprintln!("[re-gestalt] assistant: editor switch (header button)");
+                request_open_editor();
+            }
             Msg::SettingsChanged => {
                 self.ai_config = self.store.ai_config();
                 self.selected_model = self.ai_config.model.clone();
@@ -1190,6 +1201,14 @@ fn build_ui(_root: &adw::ApplicationWindow, sender: &ComponentSender<App>) -> As
     // up rightmost, so the saved button is packed first to keep the
     // original left-to-right order (save, saved).
     let header = adw::HeaderBar::new();
+    // The editor switch (NR-46; DEC-0056): the in-app way into the
+    // editor — the lead position (the editor window's own header leads
+    // with its document actions); the tray "Editor" stays the second
+    // entry. The tooltip carries the action (the in-app documentation
+    // pattern).
+    let editor_button = gtk::Button::from_icon_name("document-edit-symbolic");
+    i18n::tooltip(&editor_button, "Open the editor");
+    header.pack_start(&editor_button);
     let saved_button = gtk::Button::from_icon_name("user-bookmarks-symbolic");
     i18n::tooltip(&saved_button, "Saved prompts");
     let save_button = gtk::Button::from_icon_name("document-save-symbolic");
@@ -1200,6 +1219,8 @@ fn build_ui(_root: &adw::ApplicationWindow, sender: &ComponentSender<App>) -> As
     header.pack_end(&save_button);
     header.pack_end(&settings_button);
 
+    let sender_editor = sender.clone();
+    editor_button.connect_clicked(move |_| sender_editor.input(Msg::OpenEditor));
     let sender_save = sender.clone();
     save_button.connect_clicked(move |_| sender_save.input(Msg::OpenSaveSheet));
     let sender_saved = sender.clone();
@@ -1378,6 +1399,53 @@ fn build_ui(_root: &adw::ApplicationWindow, sender: &ComponentSender<App>) -> As
 fn needs_onboarding() -> bool {
     let store = re_gestalt::settings::Store::open();
     store.bool(re_gestalt::settings::keys::FIRST_RUN_COMPLETED) != Some(true)
+}
+
+// ---------------------------------------------------------------------------
+// The assistant→editor switch (NR-46; DEC-0056) — the bin-side bridge
+// ---------------------------------------------------------------------------
+
+/// The editor-entry decision (pure): the first run routes to onboarding,
+/// every other entry opens the editor window — the contract every entry
+/// point respects (pinned by the tests below).
+enum EditorEntry {
+    Onboarding,
+    Editor,
+}
+
+fn editor_entry(needs_onboarding: bool) -> EditorEntry {
+    if needs_onboarding {
+        EditorEntry::Onboarding
+    } else {
+        EditorEntry::Editor
+    }
+}
+
+type OpenEditorFn = Rc<dyn Fn()>;
+
+thread_local! {
+    /// The registered editor-entry closure: main() wires it at startup
+    /// with the EditorState + the onboarding gate. The assistant
+    /// component cannot reach main()'s state, so ONE closure is the
+    /// bridge — the mirror of DEC-0054's editor→assistant shape.
+    static OPEN_EDITOR: RefCell<Option<OpenEditorFn>> = RefCell::new(None);
+}
+
+/// Register the editor entry (main(), at startup — before any window).
+fn set_open_editor(f: impl Fn() + 'static) {
+    let g: OpenEditorFn = Rc::new(f);
+    OPEN_EDITOR.with(|slot| *slot.borrow_mut() = Some(g));
+}
+
+/// Request the editor entry — the assistant header button and the tray
+/// drain both run it (NR-46: ONE logic, two entries). No registration:
+/// an honest probe — main() always registers at startup.
+fn request_open_editor() {
+    let f = OPEN_EDITOR.with(|slot| slot.borrow().clone());
+    match f {
+        Some(f) => f(),
+        None => eprintln!("[re-gestalt] assistant: editor switch: no entry registered"),
+    }
 }
 
 /// Completes the first run (`first_run_completed` set to true),
@@ -1684,6 +1752,17 @@ fn main() {
     // search; the tray drain opens it.
     let editor_state: EditorState = Rc::new(RefCell::new(None));
     let editor_state_for_activate = editor_state.clone();
+    // The assistant→editor switch (NR-46; DEC-0056): ONE entry logic —
+    // the onboarding gate first (every entry point respects it), then
+    // the editor window. The tray drain and the assistant header button
+    // both run it through the registered closure.
+    let editor_state_for_switch = editor_state.clone();
+    set_open_editor(move || match editor_entry(needs_onboarding()) {
+        EditorEntry::Onboarding => relm4::main_application().activate(),
+        EditorEntry::Editor => {
+            editor_win::open_editor(&relm4::main_application(), &editor_state_for_switch)
+        }
+    });
     let gtk_app = relm4::main_application();
     // The live locale switch — the GSettings `language` key drives
     // it (the settings UI and `gsettings set` both reach the running
@@ -1806,7 +1885,6 @@ fn main() {
         }
     });
 
-    let editor_state_for_tray = editor_state.clone();
     glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
@@ -1814,15 +1892,12 @@ fn main() {
                     relm4::main_application().activate();
                 }
                 TrayCmd::Editor => {
-                    // The editor window — its own surface, no
-                    // capture (the assistant keeps the trigger path). The
-                    // first-run gate still routes through onboarding (the
-                    // contract: every entry point respects it).
-                    if needs_onboarding() {
-                        relm4::main_application().activate();
-                    } else {
-                        editor_win::open_editor(&relm4::main_application(), &editor_state_for_tray);
-                    }
+                    // The editor window — its own surface, no capture
+                    // (the assistant keeps the trigger path). The entry
+                    // logic (onboarding gate + open) is the registered
+                    // switch (NR-46: tray and header button run ONE
+                    // logic — they cannot drift apart).
+                    request_open_editor();
                 }
                 TrayCmd::Quit => relm4::main_application().quit(),
             }
@@ -1884,6 +1959,17 @@ mod tests {
         std::fs::write(&path, r#"{"first_run_completed": true}"#).unwrap();
         assert!(!needs_onboarding_at(&path));
         cleanup(&path);
+    }
+
+    #[test]
+    fn the_first_run_editor_entry_routes_to_onboarding() {
+        // NR-46: every entry point respects the first-run gate.
+        assert!(matches!(editor_entry(true), EditorEntry::Onboarding));
+    }
+
+    #[test]
+    fn every_other_editor_entry_opens_the_editor() {
+        assert!(matches!(editor_entry(false), EditorEntry::Editor));
     }
 
     #[test]
