@@ -72,6 +72,16 @@ struct PlanMsg {
     model: String,
 }
 
+/// The chat round-trip message (UX-08): the answer (or the error) plus
+/// the tab index at send time (the same landing rule) plus the round's
+/// instruction + model — the thread records the Question turn.
+struct ChatMsg {
+    outcome: Result<String, String>,
+    tab_index: Option<u32>,
+    instruction: String,
+    model: String,
+}
+
 /// The typing burst boundary for the snapshot stack: an edit
 /// that comes this long after the previous one starts a new undo step —
 /// typing folds in per burst, not per character.
@@ -624,6 +634,26 @@ pub struct EditorDoc {
     // keyed by its history key. The cache is the in-session copy (no
     // re-read per round); the disk file is the durable record. ---
     threads: RefCell<HashMap<String, history::Thread>>,
+    // --- The thread UI (UX-08): the conversation lives in the panel.
+    /// The question override (the "?" toggle): the next turn is a
+    /// Question turn (read-only chat) whatever the selection says —
+    /// the scope router's override leg (DEC-0057 §4.2).
+    question_toggle: gtk::ToggleButton,
+    /// The thread section: the title row (+ Clear history), the turn
+    /// list, and the re-show area.
+    thread_section: gtk::Box,
+    /// The turn rows (oldest first; the list repaints on every record).
+    thread_list: gtk::Box,
+    /// The empty state: a thread with no turns yet.
+    thread_empty: gtk::Label,
+    /// The Clear history button (the confirm dialog guards it).
+    thread_clear: gtk::Button,
+    /// The re-show area: a click on a turn fills it (viewing only —
+    /// no accept/reject ever rides a recorded turn).
+    thread_detail: gtk::Box,
+    /// The answer re-show text (selectable — the user copies it; it is
+    /// never applied to the document, DEC-0057 §7).
+    thread_answer_text: gtk::TextView,
     // --- Search & replace (window-level like the AI surfaces: a tab
     // switch drops the state, the tags live per buffer) ---
     search_bar: gtk::Box,
@@ -1774,28 +1804,49 @@ fn refresh_panel_signal(doc: &EditorDoc) {
     set_panel_signal(&doc.panel_toggle, waiting);
 }
 
-/// The panel header's scope chip (UX-05): what the next turn acts on —
-/// the selection (with its size), or the whole document. The input is no
-/// longer next to the selection, so the panel must say what the next turn
-/// acts on. This chip is the seed of the thread's scope chip (the plan's
-/// §4.2).
+/// The scope chip decision (PURE — the emitted-event probe): the chip
+/// states what the NEXT turn will be (DEC-0057 §4.2) — the question
+/// override wins over the selection (the scope is never a guess), the
+/// selection size rides the Selection state, no selection is the whole
+/// document. The display call re-states the literals at its own call
+/// site (the xgettext extraction contract — a msgid behind a function
+/// return is invisible to the pot).
+#[derive(Debug, PartialEq)]
+enum ChipState {
+    Question,
+    Selection(usize),
+    Document,
+}
+
+fn chip_decision(selection_chars: Option<usize>, question: bool) -> ChipState {
+    if question {
+        ChipState::Question
+    } else if let Some(count) = selection_chars {
+        ChipState::Selection(count)
+    } else {
+        ChipState::Document
+    }
+}
+
+/// The panel header's scope chip (UX-05, UX-08): what the next turn
+/// acts on — the selection (with its size), the whole document, or the
+/// question override. This chip is the thread's scope statement (the
+/// plan's §4.2): the scope is never a guess.
 fn update_panel_chip(doc: &EditorDoc) {
-    let Some(tab) = current_tab(doc) else {
-        i18n::label(&doc.chip, "Whole document");
-        return;
-    };
-    match tab.buffer.selection_bounds() {
-        Some((start, end)) if end.offset() > start.offset() => {
-            let count = tab.buffer.text(&start, &end, true).chars().count();
-            i18n::label_fmt(
-                &doc.chip,
-                "Selection \u{00b7} {count} characters",
-                vec![("count".to_string(), count.to_string())],
-            );
-        }
-        _ => {
-            i18n::label(&doc.chip, "Whole document");
-        }
+    let chars = current_tab(doc).and_then(|tab| {
+        tab.buffer.selection_bounds().and_then(|(start, end)| {
+            (end.offset() > start.offset())
+                .then(|| tab.buffer.text(&start, &end, true).chars().count())
+        })
+    });
+    match chip_decision(chars, doc.question_toggle.is_active()) {
+        ChipState::Question => i18n::label(&doc.chip, "Question"),
+        ChipState::Selection(count) => i18n::label_fmt(
+            &doc.chip,
+            "Selection \u{00b7} {count} characters",
+            vec![("count".to_string(), count.to_string())],
+        ),
+        ChipState::Document => i18n::label(&doc.chip, "Whole document"),
     }
 }
 
@@ -2331,18 +2382,26 @@ fn render_diff(doc: &EditorDoc, proposal: &PendingProposal) {
 /// Record one resolved turn on a document's thread (UX-07): the
 /// in-session cache avoids re-reading the disk per round; the write is
 /// best-effort (a failure is logged, never fatal — the thread never
-/// blocks the editor, the recovery contract).
-fn record_turn(doc: &EditorDoc, key: &str, turn: history::Turn) {
+/// blocks the editor, the recovery contract). The thread list follows
+/// the thread (UX-08): a record on the CURRENT document repaints the
+/// list — a record on another document does not touch the visible one.
+fn record_turn(doc: &Rc<EditorDoc>, key: &str, turn: history::Turn) {
     let Some(dir) = history::history_dir() else {
         return;
     };
-    let mut threads = doc.threads.borrow_mut();
-    let thread = threads
-        .entry(key.to_string())
-        .or_insert_with(|| history::read_history(&dir, key).unwrap_or_default());
-    history::append(thread, turn);
-    if let Err(e) = history::write_history(&dir, key, thread) {
-        eprintln!("[re-gestalt] editor: history write failed: {e}");
+    {
+        let mut threads = doc.threads.borrow_mut();
+        let thread = threads
+            .entry(key.to_string())
+            .or_insert_with(|| history::read_history(&dir, key).unwrap_or_default());
+        history::append(thread, turn);
+        if let Err(e) = history::write_history(&dir, key, thread) {
+            eprintln!("[re-gestalt] editor: history write failed: {e}");
+        }
+    }
+    let current = current_tab(doc).map(|t| tab_history_key(&t));
+    if current.as_deref() == Some(key) {
+        render_thread_list(doc);
     }
 }
 
@@ -2350,7 +2409,7 @@ fn record_turn(doc: &EditorDoc, key: &str, turn: history::Turn) {
 /// the proposal's OWN document (the key it was made for — a tab switch
 /// never retargets it), whatever the outcome: accepted, explicitly
 /// rejected, or abandoned (an edit, a switch, a replacement).
-fn record_pending(doc: &EditorDoc, pending: &PendingProposal, outcome: Outcome) {
+fn record_pending(doc: &Rc<EditorDoc>, pending: &PendingProposal, outcome: Outcome) {
     let mut turn = history::pending_turn(
         history::Scope::Selection,
         &pending.instruction,
@@ -2371,7 +2430,7 @@ fn record_pending(doc: &EditorDoc, pending: &PendingProposal, outcome: Outcome) 
 /// an error records as errored). The tab lookup is defensive: a
 /// closed tab's index records nothing.
 fn record_unlanded(
-    doc: &EditorDoc,
+    doc: &Rc<EditorDoc>,
     tab_index: Option<u32>,
     instruction: &str,
     model: &str,
@@ -2400,7 +2459,7 @@ fn record_unlanded(
 /// The plan variant of `record_unlanded` (the Document scope's round
 /// result: the resolved plan, or the error).
 fn record_unlanded_plan(
-    doc: &EditorDoc,
+    doc: &Rc<EditorDoc>,
     tab_index: Option<u32>,
     instruction: &str,
     model: &str,
@@ -2424,10 +2483,39 @@ fn record_unlanded_plan(
     record_turn(doc, &tab_history_key(&tab), turn);
 }
 
+/// The chat variant of `record_unlanded` (UX-08): the question round
+/// landed on another tab — the thread records it on its OWN document
+/// (the answer arrived but was never seen: Unanswered; an error records
+/// as errored).
+fn record_unlanded_chat(
+    doc: &Rc<EditorDoc>,
+    tab_index: Option<u32>,
+    instruction: &str,
+    model: &str,
+    landed: Result<String, String>,
+) {
+    let Some(index) = tab_index else {
+        return;
+    };
+    let Some(tab) = doc.tabs.borrow().get(index as usize).cloned() else {
+        return;
+    };
+    let mut turn = history::pending_turn(history::Scope::Question, instruction, model);
+    match landed {
+        Ok(answer) => {
+            history::set_answer(&mut turn, answer);
+        }
+        Err(e) => {
+            history::set_error(&mut turn, &e);
+        }
+    }
+    record_turn(doc, &tab_history_key(&tab), turn);
+}
+
 /// Mark the current document's latest plan turn as accepted (the
 /// apply path — applying a plan's edits IS its acceptance; the
 /// checklist only ever shows the latest plan, DEC-0057 §4.6).
-fn record_plan_applied(doc: &EditorDoc) {
+fn record_plan_applied(doc: &Rc<EditorDoc>) {
     let Some(dir) = history::history_dir() else {
         return;
     };
@@ -2435,16 +2523,20 @@ fn record_plan_applied(doc: &EditorDoc) {
         return;
     };
     let key = tab_history_key(&tab);
-    let mut threads = doc.threads.borrow_mut();
-    let Some(thread) = threads.get_mut(&key) else {
-        return;
-    };
-    if !history::resolve_latest_plan(&mut thread.turns) {
-        return;
+    {
+        let mut threads = doc.threads.borrow_mut();
+        let Some(thread) = threads.get_mut(&key) else {
+            return;
+        };
+        if !history::resolve_latest_plan(&mut thread.turns) {
+            return;
+        }
+        if let Err(e) = history::write_history(&dir, &key, thread) {
+            eprintln!("[re-gestalt] editor: history write failed: {e}");
+        }
     }
-    if let Err(e) = history::write_history(&dir, &key, thread) {
-        eprintln!("[re-gestalt] editor: history write failed: {e}");
-    }
+    // The applied plan's turn now reads Accepted — the list follows.
+    render_thread_list(doc);
 }
 
 /// Drop the pending proposal and hide the panel — the document changes
@@ -2453,7 +2545,7 @@ fn record_plan_applied(doc: &EditorDoc) {
 /// user's explicit decision) or `Unanswered` (an edit, a tab switch, a
 /// replacement or a stale range abandoned it). Every staleness path
 /// and the reject flow ride this one funnel.
-fn drop_proposal(doc: &EditorDoc, outcome: Outcome) {
+fn drop_proposal(doc: &Rc<EditorDoc>, outcome: Outcome) {
     if let Some(pending) = doc.proposal.borrow_mut().take() {
         record_pending(doc, &pending, outcome);
     }
@@ -2467,7 +2559,7 @@ fn drop_proposal(doc: &EditorDoc, outcome: Outcome) {
 /// contract — a later selection never redirects it) and put the caret
 /// after the replacement. A range the buffer outgrew is dropped, never
 /// guessed at.
-fn accept_proposal(doc: &EditorDoc) {
+fn accept_proposal(doc: &Rc<EditorDoc>) {
     let Some(tab) = current_tab(doc) else {
         return;
     };
@@ -2639,6 +2731,391 @@ fn render_plan(doc: &Rc<EditorDoc>) {
     let has_edits = !doc.plan_edits.borrow().is_empty();
     doc.plan_bar.set_visible(mode && !has_edits);
     doc.plan_panel.set_visible(mode && has_edits);
+}
+
+// ---------------------------------------------------------------------------
+// The AI thread UI (UX-08, DEC-0057) — the conversation lives in the panel
+// ---------------------------------------------------------------------------
+//
+// The store (UX-07) records turns at their terminal state; this section
+// PAINTS the thread: the list (one row per turn), the re-show area (a
+// click re-displays the result — viewing only, the trust boundary: no
+// accept/reject ever rides a recorded turn), Clear history (the user's
+// escape hatch), and the question override's chat round. The thread
+// survives tab switches and restarts (it is disk-persisted and keyed by
+// document identity — the re-entry the owner asked for).
+
+/// The scope chip (the list row + the detail head): the literals ride
+/// the match so xgettext sees them (the i18n extraction contract — a
+/// msgid behind a function return is invisible to the pot).
+fn scope_chip(w: &gtk::Label, scope: history::Scope) {
+    match scope {
+        history::Scope::Selection => i18n::label(w, "Selection"),
+        history::Scope::Document => i18n::label(w, "Document"),
+        history::Scope::Question => i18n::label(w, "Question"),
+    }
+}
+
+/// The outcome chip (the list row + the detail head). A pending turn
+/// never reaches the list (records land at the terminal state —
+/// DEC-0057 §4.6); the defensive arm sets a typographic ellipsis (not
+/// translatable text).
+fn outcome_chip(w: &gtk::Label, outcome: history::Outcome) {
+    match outcome {
+        history::Outcome::Pending => w.set_text("\u{2026}"),
+        history::Outcome::Accepted => i18n::label(w, "Accepted"),
+        history::Outcome::Rejected => i18n::label(w, "Rejected"),
+        history::Outcome::Errored => i18n::label(w, "Errored"),
+        history::Outcome::Unanswered => i18n::label(w, "Unanswered"),
+    }
+}
+
+/// The outcome as translated text (the row tooltip's arg — the same
+/// literals-ride-the-match contract).
+fn outcome_text(outcome: history::Outcome) -> String {
+    match outcome {
+        history::Outcome::Pending => "\u{2026}".to_string(),
+        history::Outcome::Accepted => i18n::msg("Accepted"),
+        history::Outcome::Rejected => i18n::msg("Rejected"),
+        history::Outcome::Errored => i18n::msg("Errored"),
+        history::Outcome::Unanswered => i18n::msg("Unanswered"),
+    }
+}
+
+/// The chat round's context (PURE — DEC-0057 §4.3): the selection with
+/// its neighbourhood when text is selected (the question is ABOUT it),
+/// the whole document otherwise.
+fn chat_context(selection: Option<(&str, &str, &str)>, document: &str) -> String {
+    match selection {
+        Some((sel, before, after)) => format!(
+            "Selected text:\n---\n{sel}\n---\nContext before:\n---\n{before}\n---\nContext after:\n---\n{after}\n---"
+        ),
+        None => document.to_string(),
+    }
+}
+
+/// The Clear-history confirmation (PURE — the emitted-event probe):
+/// only the confirmed "clear" response deletes; Cancel (and Escape via
+/// close_response) never does.
+fn clear_history_confirmed(response: &str) -> bool {
+    response == "clear"
+}
+
+/// The thread section's scaffolding (UX-08): the title row (+ Clear
+/// history), the turn list, the re-show area. Built once; the list and
+/// the detail repaint per record / per click.
+fn build_thread_ui(doc: &Rc<EditorDoc>) {
+    doc.thread_section.set_margin_start(12);
+    doc.thread_section.set_margin_end(12);
+    doc.thread_section.set_margin_bottom(8);
+    doc.thread_section.set_vexpand(true);
+
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let title = gtk::Label::new(None);
+    i18n::label(&title, "Conversation");
+    title.set_xalign(0.0);
+    title.add_css_class("heading");
+    head.append(&title);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    head.append(&spacer);
+    i18n::button(&doc.thread_clear, "Clear history");
+    i18n::tooltip(
+        &doc.thread_clear,
+        "Delete this document's conversation history (the document is untouched)",
+    );
+    head.append(&doc.thread_clear);
+    doc.thread_section.append(&head);
+
+    doc.thread_empty.set_xalign(0.0);
+    doc.thread_empty.set_wrap(true);
+    doc.thread_empty.add_css_class("dim-label");
+    i18n::label(
+        &doc.thread_empty,
+        "No conversation yet \u{2014} rounds appear here.",
+    );
+    doc.thread_empty.set_visible(false);
+    doc.thread_section.append(&doc.thread_empty);
+
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_max_content_height(200);
+    scroller.set_min_content_height(48);
+    scroller.set_vexpand(true);
+    scroller.set_propagate_natural_height(true);
+    scroller.set_child(Some(&doc.thread_list));
+    doc.thread_section.append(&scroller);
+
+    doc.thread_detail.set_visible(false);
+    doc.thread_section.append(&doc.thread_detail);
+
+    // Clear history: the confirm dialog guards the deletion (the
+    // destructive pattern — Cancel is the default; the document itself
+    // is never touched).
+    let doc_for_clear = doc.clone();
+    doc.thread_clear.connect_clicked(move |_| {
+        present_clear_history(&doc_for_clear);
+    });
+}
+
+/// The Clear-history confirmation dialog (UX-08): heading + body +
+/// Cancel (default) / Clear (destructive). The response rides the
+/// `clear_history_confirmed` probe — only the confirmed response
+/// deletes.
+fn present_clear_history(doc: &Rc<EditorDoc>) {
+    let dlg = adw::AlertDialog::new(None, None);
+    i18n::dialog_heading(
+        &dlg,
+        "Clear this document's conversation history?",
+        &[i18n::resp("cancel", "Cancel"), i18n::resp("clear", "Clear")],
+    );
+    i18n::dialog_body(
+        &dlg,
+        "The conversation history is deleted from disk. The document itself is untouched.",
+    );
+    dlg.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
+    dlg.set_default_response(Some("cancel"));
+    dlg.set_close_response("cancel");
+    let doc_for_response = doc.clone();
+    dlg.connect_response(None, move |_dlg, response| {
+        if clear_history_confirmed(response) {
+            clear_history(&doc_for_response);
+        }
+    });
+    dlg.present(Some(&doc.window));
+}
+
+/// Clear history (UX-08): delete the document's thread file + the
+/// in-session cache — the conversation empties, the DOCUMENT is
+/// untouched (the task card's hostile state).
+fn clear_history(doc: &Rc<EditorDoc>) {
+    let Some(dir) = history::history_dir() else {
+        return;
+    };
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let key = tab_history_key(&tab);
+    history::delete_history(&dir, &key);
+    doc.threads.borrow_mut().remove(&key);
+    render_thread_list(doc);
+    clear_turn_detail(doc);
+    eprintln!("[re-gestalt] editor: history cleared ({key})");
+}
+
+/// Paint the conversation (UX-08): one row per turn, oldest first —
+/// the scope chip, the instruction, the outcome (the model rides the
+/// tooltip; the panel is narrow, the density is the designer's call).
+/// The thread loads lazily from disk (the re-entry: a restart
+/// re-offers the thread).
+fn render_thread_list(doc: &Rc<EditorDoc>) {
+    while let Some(old) = doc.thread_list.first_child() {
+        doc.thread_list.remove(&old);
+    }
+    let Some(tab) = current_tab(doc) else {
+        doc.thread_empty.set_visible(true);
+        return;
+    };
+    let key = tab_history_key(&tab);
+    let dir = history::history_dir();
+    let turns = {
+        let mut threads = doc.threads.borrow_mut();
+        let thread = threads.entry(key.clone()).or_insert_with(|| {
+            dir.as_ref()
+                .and_then(|d| history::read_history(d, &key))
+                .unwrap_or_default()
+        });
+        thread.turns.clone()
+    };
+    doc.thread_empty.set_visible(turns.is_empty());
+    for turn in &turns {
+        doc.thread_list.append(&turn_row(doc, turn));
+    }
+}
+
+/// One turn's row (UX-08): the scope chip, the instruction (ellipsized
+/// — the full instruction rides the re-show), the outcome. Click
+/// re-shows the result.
+fn turn_row(doc: &Rc<EditorDoc>, turn: &history::Turn) -> gtk::Button {
+    let row = gtk::Button::new();
+    row.add_css_class("flat");
+    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let chip = gtk::Label::new(None);
+    scope_chip(&chip, turn.scope);
+    chip.add_css_class("dim-label");
+    let instruction = gtk::Label::new(Some(&turn.instruction));
+    instruction.set_xalign(0.0);
+    instruction.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    instruction.set_hexpand(true);
+    let outcome = gtk::Label::new(None);
+    outcome_chip(&outcome, turn.outcome);
+    outcome.add_css_class("dim-label");
+    row_box.append(&chip);
+    row_box.append(&instruction);
+    row_box.append(&outcome);
+    row.set_child(Some(&row_box));
+    i18n::tooltip_fmt(
+        &row,
+        "{model} \u{00b7} {outcome}",
+        vec![
+            ("model".to_string(), turn.model.clone()),
+            ("outcome".to_string(), outcome_text(turn.outcome)),
+        ],
+    );
+    let turn_for_click = turn.clone();
+    let doc_for_click = doc.clone();
+    row.connect_clicked(move |_| {
+        show_turn_detail(&doc_for_click, &turn_for_click);
+    });
+    row
+}
+
+/// Empty the re-show area (the detail is hidden — the list stands
+/// alone; Clear history empties it too).
+fn clear_turn_detail(doc: &EditorDoc) {
+    while let Some(old) = doc.thread_detail.first_child() {
+        doc.thread_detail.remove(&old);
+    }
+    doc.thread_detail.set_visible(false);
+    doc.thread_answer_text.buffer().set_text("");
+}
+
+/// Re-show a recorded turn (UX-08): the head (scope, outcome, model,
+/// the full instruction) + the result BY SHAPE — the proposal's diff,
+/// the plan's edits, the answer (selectable, with Copy), or the error.
+/// Viewing only: no accept/reject ever rides a recorded turn (DEC-0057
+/// §7 — the trust boundary lives in the LIVE surfaces; the record is a
+/// record). A thread with only Question turns re-shows answers — the
+/// UI never assumes a proposal exists.
+fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn) {
+    clear_turn_detail(doc);
+
+    let head = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let head_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let chip = gtk::Label::new(None);
+    scope_chip(&chip, turn.scope);
+    chip.add_css_class("dim-label");
+    let outcome = gtk::Label::new(None);
+    outcome_chip(&outcome, turn.outcome);
+    outcome.add_css_class("dim-label");
+    let model = gtk::Label::new(Some(&turn.model));
+    model.add_css_class("dim-label");
+    model.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    head_row.append(&chip);
+    head_row.append(&outcome);
+    head_row.append(&model);
+    head.append(&head_row);
+    let instruction = gtk::Label::new(Some(&turn.instruction));
+    instruction.set_wrap(true);
+    instruction.set_xalign(0.0);
+    head.append(&instruction);
+    doc.thread_detail.append(&head);
+
+    match turn.result {
+        Some(history::ResultShape::Proposal) => {
+            let note = gtk::Label::new(None);
+            i18n::label(&note, "Recorded turn \u{2014} viewing only");
+            note.add_css_class("dim-label");
+            note.set_wrap(true);
+            note.set_xalign(0.0);
+            doc.thread_detail.append(&note);
+            if let Some(proposal) = &turn.proposal {
+                for hunk in &proposal.diff {
+                    doc.thread_detail.append(&hunk_label(hunk));
+                }
+            }
+        }
+        Some(history::ResultShape::Plan) => {
+            let note = gtk::Label::new(None);
+            i18n::label(&note, "Recorded turn \u{2014} viewing only");
+            note.add_css_class("dim-label");
+            note.set_wrap(true);
+            note.set_xalign(0.0);
+            doc.thread_detail.append(&note);
+            if let Some(edits) = &turn.plan {
+                for resolved in edits {
+                    let old = gtk::Label::new(Some(resolved.edit.old.trim_end()));
+                    old.set_xalign(0.0);
+                    old.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                    old.add_css_class("monospace");
+                    doc.thread_detail.append(&old);
+                    for hunk in &resolved.diff {
+                        doc.thread_detail.append(&hunk_label(hunk));
+                    }
+                }
+            }
+        }
+        Some(history::ResultShape::Answer) => {
+            // The answer: selectable text (the user copies it — it is
+            // NEVER applied to the document, DEC-0057 §7) + Copy.
+            doc.thread_answer_text
+                .buffer()
+                .set_text(turn.answer.as_deref().unwrap_or(""));
+            let answer_scroller = gtk::ScrolledWindow::new();
+            answer_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+            answer_scroller.set_max_content_height(240);
+            answer_scroller.set_propagate_natural_height(true);
+            doc.thread_answer_text
+                .set_wrap_mode(gtk::WrapMode::WordChar);
+            doc.thread_answer_text.set_editable(false);
+            doc.thread_answer_text.set_cursor_visible(false);
+            doc.thread_answer_text.set_top_margin(4);
+            doc.thread_answer_text.set_bottom_margin(4);
+            answer_scroller.set_child(Some(&doc.thread_answer_text));
+            doc.thread_detail.append(&answer_scroller);
+
+            let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let copy = gtk::Button::new();
+            i18n::button(&copy, "Copy");
+            i18n::tooltip(
+                &copy,
+                "Copy the answer (it is never applied to the document)",
+            );
+            actions.append(&copy);
+            let status = gtk::Label::new(None);
+            status.set_xalign(0.0);
+            status.add_css_class("dim-label");
+            status.set_visible(false);
+            actions.append(&status);
+            doc.thread_detail.append(&actions);
+
+            let text_for_copy = doc.thread_answer_text.clone();
+            let status_for_copy = status.clone();
+            copy.connect_clicked(move |_| {
+                let buf = text_for_copy.buffer();
+                let answer = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), true)
+                    .to_string();
+                match crate::capture::Clipboard::new().write(&answer) {
+                    Ok(()) => {
+                        i18n::label(&status_for_copy, "Copied to clipboard");
+                        status_for_copy.remove_css_class("error");
+                        status_for_copy.set_visible(true);
+                    }
+                    Err(_) => {
+                        eprintln!("[re-gestalt] editor: answer copy failed");
+                        i18n::label(
+                            &status_for_copy,
+                            "Copy failed \u{2014} select the answer text and copy it manually",
+                        );
+                        status_for_copy.add_css_class("error");
+                        status_for_copy.set_visible(true);
+                    }
+                }
+            });
+        }
+        Some(history::ResultShape::Error) => {
+            let err = gtk::Label::new(Some(turn.error.as_deref().unwrap_or("")));
+            err.set_wrap(true);
+            err.set_xalign(0.0);
+            err.add_css_class("error");
+            doc.thread_detail.append(&err);
+        }
+        // A pending turn never reaches the list (records land at the
+        // terminal state); defensive — the head alone stands.
+        None => {}
+    }
+    doc.thread_detail.set_visible(true);
 }
 
 /// Programmatic document rewrite (plan applies): the applying guard keeps
@@ -2915,6 +3392,18 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         panel_toggle.set_icon_name("sidebar-show-right-symbolic");
         i18n::tooltip(&panel_toggle, "AI panel");
 
+        // The question override (UX-08) — the "?" affordance in the
+        // panel header: the next turn is a Question turn (the read-only
+        // chat call), whatever the selection says. The icon is the
+        // Adwaita question idiom (measured 2026-12-17:
+        // dialog-question-symbolic ships with the theme).
+        let question_toggle = gtk::ToggleButton::new();
+        question_toggle.set_icon_name("dialog-question-symbolic");
+        i18n::tooltip(
+            &question_toggle,
+            "Question mode — ask about the document instead of editing (read-only)",
+        );
+
         let doc = Rc::new(EditorDoc {
             window: window.clone(),
             toast: adw::ToastOverlay::new(),
@@ -2950,6 +3439,13 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             plan_edits: Rc::new(RefCell::new(Vec::new())),
             plan_busy: Rc::new(Cell::new(false)),
             threads: RefCell::new(HashMap::new()),
+            question_toggle: question_toggle.clone(),
+            thread_section: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            thread_list: gtk::Box::new(gtk::Orientation::Vertical, 2),
+            thread_empty: gtk::Label::new(None),
+            thread_clear: gtk::Button::new(),
+            thread_detail: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            thread_answer_text: gtk::TextView::new(),
             search_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
             search_entry: gtk::Entry::new(),
             replace_entry: gtk::Entry::new(),
@@ -3164,6 +3660,13 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         doc.chip.add_css_class("dim-label");
         i18n::label(&doc.chip, "Whole document");
         panel_header.append(&doc.chip);
+        // The question override (UX-08): the "?" affordance — the next
+        // turn is a Question turn (read-only chat) whatever the
+        // selection says (the scope router's override leg).
+        let header_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        header_spacer.set_hexpand(true);
+        panel_header.append(&header_spacer);
+        panel_header.append(&doc.question_toggle);
         panel.append(&panel_header);
         build_instruct_bar(&doc);
         panel.append(&doc.instruct_bar);
@@ -3174,6 +3677,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         build_plan_ui(&doc);
         panel.append(&doc.plan_bar);
         panel.append(&doc.plan_panel);
+        // The AI thread (UX-08, DEC-0057): the conversation lives in
+        // the panel — the turn list, the re-show area, Clear history.
+        build_thread_ui(&doc);
+        panel.append(&doc.thread_section);
 
         // The split view: sidebar = the AI panel (right), content = the
         // document. pin-sidebar (measured): the toggle fully owns
@@ -3225,6 +3732,44 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 toggle_n.set_active(split.shows_sidebar());
                 update_panel_chip(&doc_n);
                 refresh_panel_signal(&doc_n);
+                // The thread follows the panel: opening it shows the
+                // conversation (the lazy disk load — the re-entry after
+                // a restart re-offers the thread).
+                render_thread_list(&doc_n);
+            });
+        }
+
+        // The question override (UX-08): the toggle flips the next
+        // turn's scope — the chip AND the placeholder say so (the scope
+        // is never a guess, DEC-0057 §4.2).
+        {
+            let doc_q = doc.clone();
+            doc.question_toggle.connect_toggled(move |toggle| {
+                let question = toggle.is_active();
+                // The literals ride the call site (the xgettext
+                // extraction contract); the entry says what it is FOR
+                // — the input never lies about its scope.
+                if question {
+                    i18n::placeholder(&doc_q.instruct_entry, "Ask a question\u{2026}");
+                } else {
+                    i18n::placeholder(&doc_q.instruct_entry, "Instruct the AI\u{2026}");
+                }
+                // The toggle is a live affordance: turning the override
+                // ON shows the entry (the user is about to ask); OFF
+                // restores the hasSelection rule (the bar hides again
+                // unless the current tab still holds a selection).
+                if question {
+                    doc_q.instruct_bar.set_visible(true);
+                    reveal_panel(&doc_q);
+                } else {
+                    let has_selection = current_tab(&doc_q).is_some_and(|tab| {
+                        tab.buffer
+                            .selection_bounds()
+                            .is_some_and(|(s, e)| e.offset() > s.offset())
+                    });
+                    doc_q.instruct_bar.set_visible(has_selection);
+                }
+                update_panel_chip(&doc_q);
             });
         }
 
@@ -3383,6 +3928,65 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             });
         }
 
+        // The chat round (UX-08): the same bridge — the answer crosses
+        // to the main thread over an mpsc channel a glib timeout drains
+        // (only main-context code touches the Rc widgets).
+        let (chat_tx, chat_rx) = std::sync::mpsc::channel::<ChatMsg>();
+        {
+            let doc = doc.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                while let Ok(msg) = chat_rx.try_recv() {
+                    let ChatMsg {
+                        outcome,
+                        tab_index,
+                        instruction,
+                        model,
+                    } = msg;
+                    doc.inflight.set(false);
+                    doc.propose_button.set_sensitive(true);
+                    doc.instruct_preview.set_visible(false);
+                    if doc.notebook.current_page() != tab_index {
+                        eprintln!(
+                            "[re-gestalt] editor: answer for another tab \u{2014} the thread \
+                             records it on its OWN document"
+                        );
+                        // UX-07's rule (UX-08 applies it): the round
+                        // still happened against ITS document — the
+                        // answer arrived but was never seen
+                        // (Unanswered); an error records as errored.
+                        record_unlanded_chat(&doc, tab_index, &instruction, &model, outcome);
+                        continue;
+                    }
+                    let mut turn =
+                        history::pending_turn(history::Scope::Question, &instruction, &model);
+                    match outcome {
+                        Ok(answer) => {
+                            // The answer is delivered (Unanswered —
+                            // Copy is the user's act; applying never
+                            // happens, DEC-0057 §7).
+                            history::set_answer(&mut turn, answer);
+                            set_instruct_status(&doc, "", false);
+                        }
+                        Err(e) => {
+                            let text = e.clone();
+                            eprintln!("[re-gestalt] editor: chat failed: {text}");
+                            set_instruct_status(&doc, &text, true);
+                            history::set_error(&mut turn, &e);
+                        }
+                    }
+                    // The thread records the Question turn; the detail
+                    // re-shows the result (the list follows via the
+                    // record).
+                    if let Some(tab) = current_tab(&doc) {
+                        let key = tab_history_key(&tab);
+                        show_turn_detail(&doc, &turn);
+                        record_turn(&doc, &key, turn);
+                    }
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        }
+
         // The live deltas ride their OWN channel into the preview
         // label (the same tray bridge). One channel per flow for the
         // window's lifetime — the label is CLEARED at each round start,
@@ -3412,7 +4016,15 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         let idelta_for_propose = idelta_tx.clone();
         let doc_for_propose = doc.clone();
         let tx_for_propose = tx.clone();
-        let propose = move |doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<ProposeMsg>| {
+        let chat_tx_for_propose = chat_tx.clone();
+        // The scope router (DEC-0057 §4.2): ONE entry, TWO contracts —
+        // the question override routes the round to the chat call
+        // (Question); otherwise the selection routes it to the edit
+        // contract (Selection) and no selection is the no-selection
+        // status (the gate's honesty, UX-02).
+        let propose = move |doc: &Rc<EditorDoc>,
+                            tx: &std::sync::mpsc::Sender<ProposeMsg>,
+                            chat_tx: &std::sync::mpsc::Sender<ChatMsg>| {
             if doc.inflight.get() {
                 return; // one round at a time (the `proposing` guard)
             }
@@ -3435,6 +4047,72 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 .buffer
                 .selection_bounds()
                 .map(|(s, e)| (s.offset(), e.offset()));
+            let chars: Vec<char> = buffer_text(&tab.buffer).chars().collect();
+
+            if doc.question_toggle.is_active() {
+                // --- The Question round (UX-08): the chat call — free
+                // text, never JSON, never applied to the document
+                // (DEC-0057 §7). The context: the selection (the
+                // question is ABOUT it) or the whole document; the
+                // thread history rides along (the multi-turn value).
+                let context = match instruct_gate(sel_offsets) {
+                    Some((s, e)) if e <= chars.len() => {
+                        let selection: String = chars[s..e].iter().collect();
+                        let content: String = chars.iter().collect();
+                        let (before, after) = context_around(&content, s, e);
+                        chat_context(Some((&selection, &before, &after)), "")
+                    }
+                    _ => {
+                        let content: String = chars.iter().collect();
+                        chat_context(None, &content)
+                    }
+                };
+                doc.inflight.set(true);
+                doc.propose_button.set_sensitive(false);
+                set_instruct_status(doc, "Asking the AI\u{2026}", false);
+                doc.instruct_preview.clear();
+                doc.instruct_preview.set_visible(false);
+                // The config comes from the store (GSettings, JSON
+                // fallback) — same bridge as the edit round; without a
+                // key the round still fails honestly in the status line.
+                let config = crate::settings::Store::open().ai_config();
+                let model = config.model.clone();
+                // The thread history for the chat round (the lazy disk
+                // load — the restart re-offers the conversation).
+                let key = tab_history_key(&tab);
+                let history_lines = {
+                    let dir = history::history_dir();
+                    let mut threads = doc.threads.borrow_mut();
+                    let thread = threads.entry(key.clone()).or_insert_with(|| {
+                        dir.as_ref()
+                            .and_then(|d| history::read_history(d, &key))
+                            .unwrap_or_default()
+                    });
+                    history::history_context(&thread.turns)
+                };
+                let chat_tx = chat_tx.clone();
+                // Stream the answer live into the preview (the UX-04
+                // idiom — the same pump as the edit round).
+                let delta_tx = idelta_for_propose.clone();
+                relm4::spawn(async move {
+                    let outcome = ai::send_chat(
+                        &config,
+                        &history_lines,
+                        &context,
+                        &instruction,
+                        Some(delta_tx),
+                    )
+                    .await;
+                    let _ = chat_tx.send(ChatMsg {
+                        outcome,
+                        tab_index,
+                        instruction,
+                        model,
+                    });
+                });
+                return;
+            }
+
             let (sel_start, sel_end) = match instruct_gate(sel_offsets) {
                 Some((s, e)) => (s, e),
                 None => {
@@ -3446,7 +4124,6 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     return;
                 }
             };
-            let chars: Vec<char> = buffer_text(&tab.buffer).chars().collect();
             if sel_end > chars.len() {
                 return; // the buffer moved under us — drop, never guess
             }
@@ -3458,9 +4135,6 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             set_instruct_status(doc, "Asking the AI\u{2026}", false);
             doc.instruct_preview.clear();
             doc.instruct_preview.set_visible(false);
-            // The config comes from the store (GSettings, JSON
-            // fallback) — same bridge as the instruct bar; without a
-            // key the round still fails honestly in the status line.
             let config = crate::settings::Store::open().ai_config();
             let model = config.model.clone();
             let tx = tx.clone();
@@ -3488,16 +4162,18 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         };
         let propose_for_button = propose.clone();
         doc.propose_button.connect_clicked(move |_| {
-            propose_for_button(&doc_for_propose, &tx_for_propose);
+            propose_for_button(&doc_for_propose, &tx_for_propose, &chat_tx_for_propose);
         });
         let doc_for_enter = doc.clone();
         let tx_for_enter = tx.clone();
+        let chat_tx_for_enter = chat_tx.clone();
         let propose_for_keys = propose.clone();
+        let chat_tx_for_keys = chat_tx.clone();
         let propose_for_enter = propose;
         doc.instruct_entry.connect_activate(move |_| {
             // Enter in the instruction entry = the same propose (the
-            // form submit).
-            propose_for_enter(&doc_for_enter, &tx_for_enter);
+            // form submit — the scope router decides the contract).
+            propose_for_enter(&doc_for_enter, &tx_for_enter, &chat_tx_for_enter);
         });
 
         // Accept: splice EXACTLY the captured range (a later selection
@@ -3765,6 +4441,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // The chip follows the incoming tab's selection state
             // (UX-05): what the next turn acts on is the NEW tab's.
             update_panel_chip(doc);
+            // The thread follows the tab (UX-08): the incoming
+            // document's conversation (the lazy disk load — a switch
+            // never loses the thread).
+            render_thread_list(doc);
         });
 
         // The first tab: the window always shows at least one document
@@ -3993,8 +4673,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 Propagation::Stop
             } else if control && key == gtk::gdk::Key::Return {
                 // Ctrl+Enter = propose from anywhere (Enter in the
-                // entry runs the same closure).
-                propose_for_keys(&doc_for_keys, &tx_for_keys);
+                // entry runs the same closure — the scope router
+                // decides the contract).
+                propose_for_keys(&doc_for_keys, &tx_for_keys, &chat_tx_for_keys);
                 Propagation::Stop
             } else if state.contains(gtk::gdk::ModifierType::ALT_MASK)
                 && !control
@@ -4681,5 +5362,50 @@ mod tests {
                 "/b.md".to_string()
             ]
         );
+    }
+
+    // --- UX-08: the thread UI's pure decisions (the emitted-event
+    // probes — the house pattern: the suite stays display-free). ---
+
+    #[test]
+    fn the_scope_chip_states_the_question_override() {
+        // The override wins (DEC-0057 §4.2): a question round is a
+        // question whatever the selection says — the scope is never a
+        // guess.
+        assert_eq!(chip_decision(Some(42), true), ChipState::Question);
+        assert_eq!(chip_decision(None, true), ChipState::Question);
+    }
+
+    #[test]
+    fn the_scope_chip_states_the_selection_with_its_size() {
+        assert_eq!(chip_decision(Some(42), false), ChipState::Selection(42));
+    }
+
+    #[test]
+    fn the_scope_chip_states_the_whole_document_without_selection() {
+        assert_eq!(chip_decision(None, false), ChipState::Document);
+    }
+
+    #[test]
+    fn only_the_confirmed_clear_response_clears() {
+        // The Clear-history probe: Cancel (and Escape via
+        // close_response) never deletes — only the confirmed "clear"
+        // does.
+        assert!(clear_history_confirmed("clear"));
+        assert!(!clear_history_confirmed("cancel"));
+        assert!(!clear_history_confirmed(""));
+    }
+
+    #[test]
+    fn the_chat_context_carries_the_selection_or_the_document() {
+        // DEC-0057 §4.3: the selection (with its neighbourhood) when
+        // text is selected — the question is ABOUT it; the whole
+        // document otherwise.
+        let with = chat_context(Some(("SEL", "before", "after")), "");
+        assert!(with.contains("SEL"));
+        assert!(with.contains("before"));
+        assert!(with.contains("after"));
+        let without = chat_context(None, "the whole document");
+        assert_eq!(without, "the whole document");
     }
 }

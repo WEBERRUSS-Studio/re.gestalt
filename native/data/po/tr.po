@@ -431,3 +431,63 @@ msgstr "Tüm belge"
 
 msgid "Selection · {count} characters"
 msgstr "Seçim · {count} karakter"
+msgid "Accepted"
+msgstr "Kabul edildi"
+
+msgid "Ask a question…"
+msgstr "Bir soru sor…"
+
+msgid "Clear history"
+msgstr "Geçmişi temizle"
+
+msgid "Clear this document's conversation history?"
+msgstr "Bu belgenin sohbet geçmişi silinsin mi?"
+
+msgid "Conversation"
+msgstr "Sohbet"
+
+msgid "Copy"
+msgstr "Kopyala"
+
+msgid "Copy failed — select the answer text and copy it manually"
+msgstr "Kopyalama başarısız — yanıt metnini seçip elle kopyalayın"
+
+msgid "Copy the answer (it is never applied to the document)"
+msgstr "Yanıtı kopyala (belgeye asla uygulanmaz)"
+
+msgid "Delete this document's conversation history (the document is untouched)"
+msgstr "Bu belgenin sohbet geçmişini sil (belge etkilenmez)"
+
+msgid "Document"
+msgstr "Belge"
+
+msgid "Errored"
+msgstr "Hatalı"
+
+msgid "No conversation yet — rounds appear here."
+msgstr "Henüz sohbet yok — turlar burada görünür."
+
+msgid "Question"
+msgstr "Soru"
+
+msgid "Question mode — ask about the document instead of editing (read-only)"
+msgstr "Soru modu — belgeyi düzenlemek yerine belge hakkında sor (salt okunur)"
+
+msgid "Recorded turn — viewing only"
+msgstr "Kaydedilmiş tur — yalnızca görüntüleme"
+
+msgid "Rejected"
+msgstr "Reddedildi"
+
+msgid "Selection"
+msgstr "Seçim"
+
+msgid "The conversation history is deleted from disk. The document itself is untouched."
+msgstr "Sohbet geçmişi diskten silinir. Belgenin kendisi etkilenmez."
+
+msgid "Unanswered"
+msgstr "Yanıtsız"
+
+msgid "{model} · {outcome}"
+msgstr "{model} · {outcome}"
+
