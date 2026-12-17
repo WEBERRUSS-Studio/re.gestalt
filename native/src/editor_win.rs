@@ -40,13 +40,87 @@ use crate::ai;
 use crate::editor;
 use crate::history::{self, Outcome};
 use crate::i18n;
+use crate::prompt_build::PromptSelections;
 use crate::recovery;
 use crate::render;
+use crate::thinking::{self, ThinkingDepth};
 
 /// The shared editor instance (None until the first tray "Editor" opens
 /// it; then the SAME window is re-presented — hidden on close, never
 /// destroyed).
 pub type EditorState = Rc<RefCell<Option<Rc<EditorDoc>>>>;
+
+/// The thinking UI state (AW-04): the toggle + the picked depth + the
+/// picked preset. Session state — the rounds read it when they build
+/// their `PromptSelections`; the profile store (AW-07) will persist the
+/// textart/tone/taboo layer, the thinking controls ride the round.
+#[derive(Debug, Clone, Default)]
+struct ThinkingUiState {
+    enabled: bool,
+    depth: ThinkingDepth,
+    /// The index into `thinking::THINKING_PRESETS` (0 = "None").
+    preset: usize,
+}
+
+impl ThinkingUiState {
+    /// The selections for one round: the thinking toggle gates the
+    /// composition (DEC-0058) and the payload (DEC-0059) — the preset
+    /// prompt rides regardless (the assembler drops it when disabled).
+    fn selections(&self) -> PromptSelections {
+        let preset = thinking::THINKING_PRESETS
+            .get(self.preset)
+            .unwrap_or(&thinking::THINKING_PRESETS[0]);
+        PromptSelections {
+            thinking_enabled: self.enabled,
+            thinking_depth: self.depth,
+            thinking_preset: Some(preset.prompt.to_string()),
+            ..Default::default()
+        }
+    }
+}
+
+/// The exclusive picker group (the AW-04 thinking pickers): flat
+/// toggle-button rows, one active at a time — picking a row clears the
+/// others and fires `on_pick` with the row index. The labels are i18n
+/// msgids (registered — the live switch retranslates them).
+fn add_toggle_group(
+    parent: &gtk::Box,
+    msgids: &[&'static str],
+    initial: usize,
+    on_pick: Rc<dyn Fn(usize)>,
+) {
+    let buttons: Rc<Vec<gtk::ToggleButton>> = Rc::new(
+        msgids
+            .iter()
+            .map(|m| {
+                let b = gtk::ToggleButton::new();
+                b.add_css_class("flat");
+                b.set_halign(gtk::Align::Start);
+                i18n::toggle(&b, m);
+                b
+            })
+            .collect(),
+    );
+    for (i, button) in buttons.iter().enumerate() {
+        let siblings = buttons.clone();
+        let pick = on_pick.clone();
+        button.connect_toggled(move |b| {
+            if !b.is_active() {
+                return;
+            }
+            for (j, other) in siblings.iter().enumerate() {
+                if j != i {
+                    other.set_active(false);
+                }
+            }
+            pick(i);
+        });
+        parent.append(button);
+        if i == initial {
+            button.set_active(true);
+        }
+    }
+}
 
 /// The instruct round-trip message: the outcome plus the captured
 /// selection range plus the tab index at send time (the proposal
@@ -614,6 +688,9 @@ pub struct EditorDoc {
     /// One request in flight (the `proposing` guard: no re-entry
     /// while the AI round-trip runs).
     inflight: Rc<Cell<bool>>,
+    /// The thinking controls' state (AW-04): the rounds read it when
+    /// they build their `PromptSelections`.
+    thinking: Rc<RefCell<ThinkingUiState>>,
     // --- Plan mode: whole-document edits with anchored
     // resolution; the checklist re-resolves after every apply, stale
     // anchors stay unclear. ---
@@ -3706,6 +3783,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             untitled_seq: Cell::new(0),
             autosave_scheduled: Rc::new(Cell::new(false)),
             recovery_offered: Rc::new(Cell::new(false)),
+            thinking: Rc::new(RefCell::new(ThinkingUiState::default())),
         });
 
         // The struct-built action buttons carry their translated,
@@ -3875,6 +3953,114 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             });
         }
         header.pack_end(&model_dropdown);
+
+        // The thinking controls (AW-04): a menu button + popover with
+        // the enable toggle, the reasoning depth and the thinking
+        // style — the rounds read the state when they build their
+        // `PromptSelections` (the toggle gates composition AND the
+        // request payload, DEC-0058/0059).
+        let thinking_state = doc.thinking.clone();
+        let thinking_button = gtk::MenuButton::new();
+        // The MenuButton's label is set from the msgid at construction
+        // (the internal label is not addressable for the live-switch
+        // registry — measured: gtk4 0.11.5 MenuButton exposes no
+        // label widget; the popover's own widgets ARE registered).
+        thinking_button.set_label(&i18n::msg("Thinking"));
+        i18n::tooltip(
+            &thinking_button,
+            "Thinking controls — reasoning depth and style",
+        );
+        let thinking_popover = gtk::Popover::new();
+        thinking_popover.set_has_arrow(true);
+        let thinking_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        thinking_box.set_margin_top(10);
+        thinking_box.set_margin_bottom(10);
+        thinking_box.set_margin_start(12);
+        thinking_box.set_margin_end(12);
+
+        let thinking_enable = gtk::ToggleButton::new();
+        i18n::toggle(&thinking_enable, "Enable thinking");
+        {
+            let state = thinking_state.clone();
+            thinking_enable.connect_toggled(move |t| {
+                state.borrow_mut().enabled = t.is_active();
+            });
+        }
+        thinking_box.append(&thinking_enable);
+
+        let depth_label = gtk::Label::new(None);
+        i18n::label(&depth_label, "Reasoning depth");
+        depth_label.add_css_class("heading");
+        depth_label.set_halign(gtk::Align::Start);
+        depth_label.set_margin_top(6);
+        thinking_box.append(&depth_label);
+        {
+            // The depth label msgids — call-site literals (the
+            // `i18n::msgid` extraction marker: xgettext sees them, the
+            // coverage test pins the drift), paired with `ThinkingDepth::ALL`
+            // by index.
+            let depth_msgs: [&'static str; 5] = [
+                i18n::msgid("Unlimited"),
+                i18n::msgid("MAX"),
+                i18n::msgid("Deep"),
+                i18n::msgid("Normal"),
+                i18n::msgid("Quick"),
+            ];
+            let initial_depth = ThinkingDepth::ALL
+                .iter()
+                .position(|d| *d == ThinkingDepth::default())
+                .unwrap_or(0);
+            let state = thinking_state.clone();
+            let pick = Rc::new(move |i: usize| {
+                if let Some(depth) = ThinkingDepth::ALL.get(i) {
+                    state.borrow_mut().depth = *depth;
+                }
+            }) as Rc<dyn Fn(usize)>;
+            add_toggle_group(&thinking_box, &depth_msgs, initial_depth, pick);
+        }
+
+        let style_label = gtk::Label::new(None);
+        i18n::label(&style_label, "Thinking style");
+        style_label.add_css_class("heading");
+        style_label.set_halign(gtk::Align::Start);
+        style_label.set_margin_top(6);
+        thinking_box.append(&style_label);
+        {
+            // The preset label msgids — call-site literals (the
+            // `i18n::msgid` extraction marker), paired with
+            // `thinking::THINKING_PRESETS` by index (0 = "None").
+            let preset_msgs: [&'static str; 14] = [
+                i18n::msgid("None"),
+                i18n::msgid("Think Less"),
+                i18n::msgid("Think More"),
+                i18n::msgid("Extended Thinking"),
+                i18n::msgid("MAX Thinking"),
+                i18n::msgid("Step by Step"),
+                i18n::msgid("Devil's Advocate"),
+                i18n::msgid("First Principles"),
+                i18n::msgid("10x Hypotheses"),
+                i18n::msgid("Socratic"),
+                i18n::msgid("Rubber Duck"),
+                i18n::msgid("Pre-Mortem"),
+                i18n::msgid("Bayesian"),
+                i18n::msgid("Contrarian"),
+            ];
+            let state = thinking_state.clone();
+            let pick = Rc::new(move |i: usize| {
+                state.borrow_mut().preset = i;
+            }) as Rc<dyn Fn(usize)>;
+            let style_scroll = gtk::ScrolledWindow::new();
+            style_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+            style_scroll.set_max_content_height(320);
+            let style_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            add_toggle_group(&style_box, &preset_msgs, 0, pick);
+            style_scroll.set_child(Some(&style_box));
+            thinking_box.append(&style_scroll);
+        }
+
+        thinking_popover.set_child(Some(&thinking_box));
+        thinking_button.set_popover(Some(&thinking_popover));
+        header.pack_end(&thinking_button);
 
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
@@ -4347,10 +4533,13 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 // Stream the answer live into the preview (the UX-04
                 // idiom — the same pump as the edit round).
                 let delta_tx = idelta_for_propose.clone();
+                // The thinking controls (AW-04): the round reads the
+                // state at send time (owned — no borrow across await).
+                let selections = doc.thinking.borrow().selections();
                 relm4::spawn(async move {
                     let outcome = ai::send_chat(
                         &config,
-                        &crate::prompt_build::PromptSelections::default(),
+                        &selections,
                         &history_lines,
                         &context,
                         &instruction,
@@ -4394,10 +4583,13 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             let tx = tx.clone();
             // Stream the suggestion live into the preview.
             let delta_tx = idelta_for_propose.clone();
+            // The thinking controls (AW-04): the round reads the state
+            // at send time (owned — no borrow across await).
+            let selections = doc.thinking.borrow().selections();
             relm4::spawn(async move {
                 let outcome = ai::propose_edit_stream(
                     &config,
-                    &crate::prompt_build::PromptSelections::default(),
+                    &selections,
                     &selection,
                     &before,
                     &after,
@@ -4604,10 +4796,13 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             let tx = tx.clone();
             // Stream the plan live into the preview.
             let delta_tx = pdelta_for_run.clone();
+            // The thinking controls (AW-04): the round reads the state
+            // at send time (owned — no borrow across await).
+            let selections = doc.thinking.borrow().selections();
             relm4::spawn(async move {
                 let outcome = ai::propose_plan_stream(
                     &config,
-                    &crate::prompt_build::PromptSelections::default(),
+                    &selections,
                     &document,
                     &instruction,
                     Some(delta_tx),

@@ -34,7 +34,10 @@ documents on the next start.
 The chat panel (a collapsible right column) is one conversation per
 document: instruct, plan and question rounds accumulate as a thread,
 persisted on disk, so the next round builds on the earlier ones instead of
-starting over. The model is selected per document in the editor header.
+starting over. The model is selected per document in the editor header. A
+**Thinking** button in the same header toggles the model's reasoning: pick
+a depth (Quick → Unlimited) and a thinking style (from _Think Less_ to
+_MAX Thinking_) — with the toggle off, requests stay exactly as before.
 
 Nothing the AI produces touches the document by itself: every edit arrives as
 a **proposal → diff → accept/reject**, each tab keeps its own pending

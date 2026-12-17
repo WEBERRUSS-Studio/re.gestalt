@@ -27,6 +27,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::prompt_build::{self, PromptSelections};
+use crate::thinking;
 
 /// Overall timeout for a chat-completion request (connect + response).
 /// Without this, a hanging API endpoint would block the send button
@@ -45,6 +46,14 @@ struct ChatRequest {
     stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f32>,
+    /// The thinking payload (DEC-0059): `chat_template_kwargs` +
+    /// `reasoning_budget` ride the body ONLY when thinking is enabled —
+    /// with it off both are `None` and the body serializes exactly as
+    /// before the feature (the AW-03 no-op fence extends to the body).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_budget: Option<i32>,
 }
 
 /// `stream_options` of the chat-completions request: ask the provider to
@@ -363,6 +372,14 @@ pub async fn send_prompt(
 
     let endpoint = build_api_url(&config.api_endpoint, "/chat/completions");
 
+    // The thinking payload (DEC-0059): absent unless thinking is on.
+    // The clone keeps the originals alive for the non-streaming retry
+    // below — it carries the IDENTICAL request.
+    let (chat_template_kwargs, reasoning_budget) = thinking::payload(
+        opts.selections.thinking_enabled,
+        opts.selections.thinking_depth,
+    );
+
     let request = ChatRequest {
         model: used_model.clone(),
         messages: messages.clone(),
@@ -373,6 +390,8 @@ pub async fn send_prompt(
             include_usage: true,
         }),
         top_p: None,
+        chat_template_kwargs: chat_template_kwargs.clone(),
+        reasoning_budget,
     };
 
     let resp = client
@@ -435,6 +454,10 @@ pub async fn send_prompt(
             stream: false,
             stream_options: None,
             top_p: None,
+            // The retry carries the IDENTICAL request — including the
+            // thinking payload (DEC-0059).
+            chat_template_kwargs,
+            reasoning_budget,
         };
         return send_blocking(&endpoint, &config.api_key, &fallback, started).await;
     }
@@ -915,10 +938,14 @@ pub fn word_spans(old: &str, new: &str) -> (Vec<WordSpan>, Vec<WordSpan>) {
 /// request is parsed the blocking way.
 async fn chat_raw(
     config: &AIConfig,
+    sel: &PromptSelections,
     messages: Vec<ChatMessage>,
     delta_tx: Option<&std::sync::mpsc::Sender<String>>,
 ) -> Result<String, String> {
     let (used_temp, used_max) = sanitize_ai_params(config.temperature, config.max_tokens);
+    // The thinking payload (DEC-0059): absent unless thinking is on.
+    let (chat_template_kwargs, reasoning_budget) =
+        thinking::payload(sel.thinking_enabled, sel.thinking_depth);
     let client = reqwest::Client::builder()
         .timeout(AI_REQUEST_TIMEOUT)
         .build()
@@ -937,6 +964,8 @@ async fn chat_raw(
             // assistant's include_usage path keeps its own fallback).
             stream_options: None,
             top_p: None,
+            chat_template_kwargs,
+            reasoning_budget,
         };
         let resp = client
             .post(&endpoint)
@@ -951,8 +980,10 @@ async fn chat_raw(
             // Streaming rejected before the first chunk — the legacy
             // non-streaming round, unchanged behavior.
             eprintln!("[re-gestalt] ai: streaming rejected (400) — falling back to non-streaming");
-            return chat_raw_blocking(&client, &endpoint, config, messages, used_temp, used_max)
-                .await;
+            return chat_raw_blocking(
+                &client, &endpoint, config, sel, messages, used_temp, used_max,
+            )
+            .await;
         }
         if !resp.status().is_success() {
             return Err(api_error_message(resp).await);
@@ -997,17 +1028,24 @@ async fn chat_raw(
         return Ok(acc.content);
     }
 
-    chat_raw_blocking(&client, &endpoint, config, messages, used_temp, used_max).await
+    chat_raw_blocking(
+        &client, &endpoint, config, sel, messages, used_temp, used_max,
+    )
+    .await
 }
 
 async fn chat_raw_blocking(
     client: &reqwest::Client,
     endpoint: &str,
     config: &AIConfig,
+    sel: &PromptSelections,
     messages: Vec<ChatMessage>,
     used_temp: f32,
     used_max: u32,
 ) -> Result<String, String> {
+    // The thinking payload (DEC-0059): absent unless thinking is on.
+    let (chat_template_kwargs, reasoning_budget) =
+        thinking::payload(sel.thinking_enabled, sel.thinking_depth);
     let request = ChatRequest {
         model: config.model.clone(),
         messages,
@@ -1016,6 +1054,8 @@ async fn chat_raw_blocking(
         stream: false,
         stream_options: None,
         top_p: None,
+        chat_template_kwargs,
+        reasoning_budget,
     };
     let resp = client
         .post(endpoint)
@@ -1124,7 +1164,7 @@ pub async fn send_chat(
         .into_iter()
         .map(|(role, content)| ChatMessage { role, content })
         .collect();
-    let raw = chat_raw(config, messages, delta_tx.as_ref()).await?;
+    let raw = chat_raw(config, sel, messages, delta_tx.as_ref()).await?;
     Ok(strip_thinking_tags(&raw))
 }
 
@@ -1193,7 +1233,7 @@ pub async fn propose_edit_stream(
     // live suggestion view); extraction still runs on COMPLETION only —
     // a half-streamed JSON object is exactly the failure mode this
     // contract exists to survive, and the extractor is unchanged.
-    let raw = chat_raw(config, messages, delta_tx.as_ref()).await?;
+    let raw = chat_raw(config, sel, messages, delta_tx.as_ref()).await?;
 
     let replacement = extract_replacement(&raw)?;
     let diff = diff_selection(selection, &replacement);
@@ -1473,7 +1513,7 @@ pub async fn propose_plan_stream(
 
     let messages = plan_messages(sel, document, instruction);
 
-    let raw = chat_raw(config, messages, delta_tx.as_ref()).await?;
+    let raw = chat_raw(config, sel, messages, delta_tx.as_ref()).await?;
 
     let edits = extract_edits(&raw)?;
     let resolved = resolve_plan(document, &edits);
@@ -1529,11 +1569,12 @@ pub async fn fetch_models(config: &AIConfig) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHAT_SYSTEM_PROMPT, ChatResponse, EDIT_SYSTEM_PROMPT, INVALID_EDIT_RESPONSE,
+        CHAT_SYSTEM_PROMPT, ChatRequest, ChatResponse, EDIT_SYSTEM_PROMPT, INVALID_EDIT_RESPONSE,
         PLAN_SYSTEM_PROMPT, PromptSelections, StreamAccumulator, build_api_url, chat_messages,
         diff_selection, edit_messages, extract_replacement, plan_messages, raw_content_of,
-        sanitize_ai_params, strip_thinking_tags, word_spans,
+        sanitize_ai_params, strip_thinking_tags, thinking, word_spans,
     };
+    use crate::thinking::ThinkingDepth;
 
     #[test]
     fn endpoint_with_v1_does_not_duplicate_prefix() {
@@ -2293,5 +2334,54 @@ mod tests {
         // prompt byte-identical.
         let plain = chat_messages(&PromptSelections::default(), &history, "ctx", "q?");
         assert_eq!(plain[0].1, CHAT_SYSTEM_PROMPT);
+    }
+
+    // -----------------------------------------------------------------
+    // The thinking payload in the request body (AW-04, DEC-0059).
+    // -----------------------------------------------------------------
+
+    fn base_request(kwargs: Option<serde_json::Value>, budget: Option<i32>) -> ChatRequest {
+        ChatRequest {
+            model: "test-model".to_string(),
+            messages: vec![],
+            temperature: 0.7,
+            max_tokens: Some(2048),
+            stream: false,
+            stream_options: None,
+            top_p: None,
+            chat_template_kwargs: kwargs,
+            reasoning_budget: budget,
+        }
+    }
+
+    #[test]
+    fn request_body_omits_the_thinking_fields_when_thinking_is_off() {
+        // The no-op fence at the body level (DEC-0059): with thinking
+        // off the payload is absent and the body carries no
+        // chat_template_kwargs/reasoning_budget keys at all.
+        let (kwargs, budget) = thinking::payload(false, ThinkingDepth::Max);
+        let body = serde_json::to_value(base_request(kwargs, budget)).unwrap();
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert!(body.get("reasoning_budget").is_none());
+    }
+
+    #[test]
+    fn request_body_carries_the_thinking_payload_when_on() {
+        let (kwargs, budget) = thinking::payload(true, ThinkingDepth::Deep);
+        let body = serde_json::to_value(base_request(kwargs, budget)).unwrap();
+        assert_eq!(
+            body["chat_template_kwargs"],
+            serde_json::json!({ "enable_thinking": true })
+        );
+        assert_eq!(body["reasoning_budget"], 8192);
+    }
+
+    #[test]
+    fn unlimited_thinking_carries_the_negative_budget() {
+        // DEPTH_MAP: Unlimited = −1 (the server's own cap).
+        let (kwargs, budget) = thinking::payload(true, ThinkingDepth::Unlimited);
+        let body = serde_json::to_value(base_request(kwargs, budget)).unwrap();
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(body["reasoning_budget"], -1);
     }
 }

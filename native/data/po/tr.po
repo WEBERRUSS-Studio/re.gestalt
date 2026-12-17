@@ -509,3 +509,76 @@ msgstr "Yanıtı imleçe ekle (açık eylemin)"
 msgid "Copy the answer to the clipboard"
 msgstr "Yanıtı panoya kopyala"
 
+
+msgid "Thinking"
+msgstr "Düşünme"
+
+msgid "Thinking controls — reasoning depth and style"
+msgstr "Düşünme kontrolleri — akıl yürütme derinliği ve stili"
+
+msgid "Enable thinking"
+msgstr "Düşünmeyi etkinleştir"
+
+msgid "Reasoning depth"
+msgstr "Akıl yürütme derinliği"
+
+msgid "Thinking style"
+msgstr "Düşünme stili"
+
+msgid "Unlimited"
+msgstr "Sınırsız"
+
+msgid "MAX"
+msgstr "MAKS"
+
+msgid "Deep"
+msgstr "Derin"
+
+msgid "Normal"
+msgstr "Normal"
+
+msgid "Quick"
+msgstr "Hızlı"
+
+msgid "None"
+msgstr "Yok"
+
+msgid "Think Less"
+msgstr "Az düşün"
+
+msgid "Think More"
+msgstr "Daha çok düşün"
+
+msgid "Extended Thinking"
+msgstr "Genişletilmiş düşünme"
+
+msgid "MAX Thinking"
+msgstr "MAKS düşünme"
+
+msgid "Step by Step"
+msgstr "Adım adım"
+
+msgid "Devil's Advocate"
+msgstr "Şeytanın avukatı"
+
+msgid "First Principles"
+msgstr "Temel ilkeler"
+
+msgid "10x Hypotheses"
+msgstr "10x hipotez"
+
+msgid "Socratic"
+msgstr "Sokratik"
+
+msgid "Rubber Duck"
+msgstr "Rubber Duck"
+
+msgid "Pre-Mortem"
+msgstr "Pre-mortem"
+
+msgid "Bayesian"
+msgstr "Bayesian"
+
+msgid "Contrarian"
+msgstr "Karşıt"
+

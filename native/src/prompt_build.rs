@@ -6,7 +6,8 @@
 // taboo words, freeze passages — are managed separately and composed
 // into the request in the fixed order of the handoff §3.1:
 //
-//   1. the depth hint          (only when thinking is enabled)
+//   1. the depth hint          (only when thinking is enabled; derived
+//                               from the DEPTH_MAP level — AW-04)
 //   2. the thinking preset     (only when thinking is enabled and != None)
 //   3. the presentation preset (when != None)
 //   4. textart / tone / taboo-word / freeze instructions
@@ -22,6 +23,8 @@
 // the request is exactly what it was before this module existed. Every
 // later wave (the preset tables, the profile store, the contracts)
 // fills slots of `PromptSelections`; none of them may weaken the fence.
+
+use crate::thinking::ThinkingDepth;
 
 /// A taboo word/phrase entry: the word, why it is avoided, and what to
 /// use instead (the handoff §2 A "Mission" example). All parts optional
@@ -46,8 +49,10 @@ pub struct PromptSelections {
     /// thinking preset — when false, both are skipped regardless of the
     /// slots).
     pub thinking_enabled: bool,
-    /// Slot 1 — the DEPTH_HINT text (only injected when thinking is on).
-    pub depth_hint: Option<String>,
+    /// Slot 1 — the DEPTH_MAP level; the depth hint is derived from it
+    /// (`ThinkingDepth::hint`), so there is no second source of truth
+    /// (AW-04). Meaningful when `thinking_enabled`.
+    pub thinking_depth: ThinkingDepth,
     /// Slot 2 — the active THINKING_PRESET prompt (only injected when
     /// thinking is on).
     pub thinking_preset: Option<String>,
@@ -70,14 +75,12 @@ pub struct PromptSelections {
 pub fn instructions(sel: &PromptSelections) -> Vec<String> {
     let mut out = Vec::new();
 
-    // 1 + 2: the thinking slots — gated by the toggle.
+    // 1 + 2: the thinking slots — gated by the toggle. The depth hint
+    // derives from the DEPTH_MAP level (AW-04); the empty hint
+    // (Unlimited) drops through the blank filter.
     if sel.thinking_enabled {
-        if let Some(hint) = sel
-            .depth_hint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let hint = sel.thinking_depth.hint();
+        if !hint.trim().is_empty() {
             out.push(format!("Reasoning depth: {hint}"));
         }
         if let Some(preset) = sel
@@ -183,11 +186,12 @@ pub fn fallback_suffix(sel: &PromptSelections) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thinking::ThinkingDepth;
 
     fn full_sel() -> PromptSelections {
         PromptSelections {
             thinking_enabled: true,
-            depth_hint: Some("Think through the problem before answering.".to_string()),
+            thinking_depth: ThinkingDepth::Normal,
             thinking_preset: Some("Step by step.".to_string()),
             presentation_preset: Some("Bullet points.".to_string()),
             textart: Some("GitHub documentation".to_string()),
@@ -259,10 +263,11 @@ mod tests {
     fn blank_slots_are_skipped() {
         // An empty/whitespace slot carries no instruction (the "None"
         // presets serialize as empty text — they must not inject
-        // "Presentation: ").
+        // "Presentation: "). The Unlimited depth's empty hint drops the
+        // same way.
         let sel = PromptSelections {
             thinking_enabled: true,
-            depth_hint: Some("   ".to_string()),
+            thinking_depth: ThinkingDepth::Unlimited,
             thinking_preset: Some(String::new()),
             presentation_preset: Some(String::new()),
             tone: Some("Concise".to_string()),
@@ -272,6 +277,18 @@ mod tests {
         };
         let ins = instructions(&sel);
         assert_eq!(ins, vec!["Tone: Concise".to_string()]);
+    }
+
+    #[test]
+    fn unlimited_depth_injects_no_hint_but_keeps_the_budget() {
+        // §3.2: Unlimited's hint is empty — the composition drops it
+        // (the budget lives in the payload, not the prompt).
+        let sel = PromptSelections {
+            thinking_enabled: true,
+            thinking_depth: ThinkingDepth::Unlimited,
+            ..Default::default()
+        };
+        assert!(instructions(&sel).is_empty());
     }
 
     #[test]
