@@ -413,3 +413,6 @@ msgstr "Çökme kurtarması için otomatik kayıt"
 
 msgid "Keeps a short-lived snapshot of unsaved documents in the cache folder — never in the document's own file."
 msgstr "Kaydedilmemiş belgelerin kısa ömürlü bir anlık kopyasını önbellek klasöründe tutar — asla belgenin kendi dosyasında değil."
+
+msgid "Ask the assistant (Ctrl+Shift+A)"
+msgstr "Asistana sor (Ctrl+Shift+A)"

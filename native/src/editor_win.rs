@@ -767,6 +767,78 @@ fn offer_recovery(doc: &Rc<EditorDoc>) {
     dlg.present(Some(&doc.window));
 }
 
+// ---------------------------------------------------------------------------
+// Assistant handoff (NR-44) — the editor→assistant bridge
+// ---------------------------------------------------------------------------
+
+/// The handoff closure's shape (the alias keeps the thread_local
+/// declaration readable — clippy's complexity lint).
+type HandoffFn = Rc<dyn Fn(String)>;
+
+thread_local! {
+    /// The registered handoff closure: the assistant component wires
+    /// it at init (it owns the ComponentSender). The editor is a lib
+    /// module — it cannot see the bin's Msg, so the bridge is ONE
+    /// registered closure (the only editor→assistant path; DEC-0050).
+    static ASK_ASSISTANT: RefCell<Option<HandoffFn>> = RefCell::new(None);
+}
+
+/// Register the assistant handoff (the component's init, at startup —
+/// before any editor window exists).
+pub fn set_ask_assistant(f: impl Fn(String) + 'static) {
+    let g: HandoffFn = Rc::new(f);
+    ASK_ASSISTANT.with(|slot| *slot.borrow_mut() = Some(g));
+}
+
+/// Hand the payload to the assistant. The closure is cloned out of the
+/// slot BEFORE the call (a re-entrant registration never deadlocks the
+/// borrow). No registration: an honest probe — the native app always
+/// registers at init; the probe serves the lib's own tests.
+fn ask_assistant(text: String) {
+    let f = ASK_ASSISTANT.with(|slot| slot.borrow().clone());
+    match f {
+        Some(f) => f(text),
+        None => eprintln!("[re-gestalt] editor: handoff: no assistant registered"),
+    }
+}
+
+/// The handoff payload decision (pure): a selection that spans text
+/// wins; no selection — or a collapsed one — hands off the whole
+/// document (the edge the tests pin).
+fn handoff_choice(selection: Option<&str>, whole: &str) -> String {
+    match selection {
+        Some(sel) if !sel.is_empty() => sel.to_string(),
+        _ => whole.to_string(),
+    }
+}
+
+/// The assistant handoff (NR-44): the current selection — or the whole
+/// document without one — rides to the assistant window as an explicit
+/// text source. NO clipboard round-trip (DEC-0050: the freshness rule
+/// governs captures; there is none here); the answer still lands in
+/// the clipboard as shipped — the paste stays the user's act. An empty
+/// document with no selection hands off nothing: an honest probe, no
+/// assistant round (the refusal paths only ever fire on real captures).
+fn handoff_to_assistant(doc: &EditorDoc) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let selection = match tab.buffer.selection_bounds() {
+        Some((s, e)) if e.offset() > s.offset() => Some(tab.buffer.text(&s, &e, true).to_string()),
+        _ => None,
+    };
+    let payload = handoff_choice(selection.as_deref(), &buffer_text(&tab.buffer));
+    if payload.is_empty() {
+        eprintln!("[re-gestalt] editor: handoff: empty document — nothing to send");
+        return;
+    }
+    eprintln!(
+        "[re-gestalt] editor: handoff: {} character(s) to the assistant",
+        payload.chars().count()
+    );
+    ask_assistant(payload);
+}
+
 /// Land a loaded file through the decision table — the single landing
 /// path (chooser, recents and drops all arrive here): switch to the
 /// already-open tab, load the blank current tab in place, or open a
@@ -2419,6 +2491,15 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         i18n::button(&doc.replace_button, "Replace");
         i18n::button(&doc.replace_all_button, "Replace all");
 
+        // The assistant handoff (NR-44): the selection — or the whole
+        // document without one — rides to the assistant window as an
+        // explicit text source (Ctrl+Shift+A; DEC-0050). The tooltip
+        // carries the key (the in-app documentation pattern).
+        let ask_button = gtk::Button::from_icon_name("help-about-symbolic");
+        i18n::tooltip(&ask_button, "Ask the assistant (Ctrl+Shift+A)");
+        let doc_for_ask = doc.clone();
+        ask_button.connect_clicked(move |_| handoff_to_assistant(&doc_for_ask));
+
         // --- The chrome (the pattern: ToolbarView + HeaderBar as
         // content). The document actions lead; the view toggle and the
         // close action trail.
@@ -2467,6 +2548,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         header.pack_start(&save_as_button);
         header.pack_start(&undo_button);
         header.pack_start(&redo_button);
+        header.pack_start(&ask_button);
         header.pack_end(&close_button);
         header.pack_end(&toggle_button);
         header.pack_end(&plan_toggle);
@@ -3021,6 +3103,15 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 }
                 Propagation::Stop
             } else if control
+                && state.contains(gtk::gdk::ModifierType::SHIFT_MASK)
+                && (key_a.is_some_and(|k| k == key) || key_upper_a.is_some_and(|k| k == key))
+            {
+                // Ctrl+Shift+A: the assistant handoff (NR-44) — the
+                // selection (or the whole document) rides to the
+                // assistant as an explicit text source.
+                handoff_to_assistant(&doc_for_keys);
+                Propagation::Stop
+            } else if control
                 && (key_z.is_some_and(|k| k == key) || key_upper_z.is_some_and(|k| k == key))
             {
                 // Ctrl+Z = undo, Ctrl+Shift+Z = redo (the editor
@@ -3188,6 +3279,24 @@ pub fn editor_window(state: &EditorState) -> Option<adw::ApplicationWindow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_handoff_choice_gives_the_selection_the_priority() {
+        assert_eq!(handoff_choice(Some("selected"), "whole doc"), "selected");
+    }
+
+    #[test]
+    fn no_selection_hands_off_the_whole_document() {
+        assert_eq!(handoff_choice(None, "whole doc"), "whole doc");
+    }
+
+    #[test]
+    fn a_collapsed_selection_hands_off_the_whole_document() {
+        // The empty-selection edge: a selection that spans nothing IS
+        // no selection (the caller never even reaches handoff_choice
+        // with a collapsed range — this pins the decision either way).
+        assert_eq!(handoff_choice(Some(""), "whole doc"), "whole doc");
+    }
 
     #[test]
     fn context_around_gives_the_neighbouring_lines() {
