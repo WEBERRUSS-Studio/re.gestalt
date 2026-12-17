@@ -422,3 +422,12 @@ msgstr "Den Assistenten fragen (Strg+Umschalt+A)"
 
 msgid "Select text first — or use Plan mode for the whole document"
 msgstr "Markiere zuerst Text — oder nutze den Plan-Modus für das ganze Dokument"
+
+msgid "AI panel"
+msgstr "KI-Panel"
+
+msgid "Whole document"
+msgstr "Ganzes Dokument"
+
+msgid "Selection · {count} characters"
+msgstr "Auswahl · {count} Zeichen"

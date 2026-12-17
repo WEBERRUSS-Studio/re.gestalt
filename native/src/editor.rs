@@ -18,6 +18,14 @@
 // callback-based, so this module stays relm4-agnostic: the editor surface
 // closes its sender over the callback.
 
+// The gtk_v4_10 libadwaita feature (UX-05 — AdwOverlaySplitView, the
+// collapsible AI panel the owner chose) enables gtk-rs's v4_10 cfg, which
+// marks the pre-4.10 GTK APIs this file uses deprecated (FileChooserNative
+// — kept deliberately: it routes through the XDG portal, see above). The
+// runtime is GTK 4.24 — they work; migrating to the 4.10+ replacements is
+// separate future work. The allow keeps the `-D warnings` gate green.
+#![allow(deprecated)]
+
 use std::path::Path;
 
 // The lib target sees the raw crate name (the bin's `gtk` comes from

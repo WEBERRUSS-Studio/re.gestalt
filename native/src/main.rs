@@ -45,6 +45,13 @@
 // (--background suppresses the startup activation only; a forwarded
 // trigger shows the window), and there is no liveness protocol.
 
+// The gtk_v4_10 libadwaita feature (UX-05 — AdwOverlaySplitView, the
+// collapsible AI panel the owner chose) enables gtk-rs's v4_10 cfg, which
+// marks Widget::hide deprecated (used in the init + onboarding paths). The
+// runtime is GTK 4.24 — it works; migrating to set_visible is separate
+// future work. The allow keeps the `-D warnings` gate green.
+#![allow(deprecated)]
+
 use adw::prelude::*;
 use gtk::glib::{self, ControlFlow, Propagation};
 use ksni::TrayMethods;

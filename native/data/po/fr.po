@@ -422,3 +422,12 @@ msgstr "Demander à l'assistant (Ctrl+Maj+A)"
 
 msgid "Select text first — or use Plan mode for the whole document"
 msgstr "Sélectionnez d'abord du texte — ou utilisez le mode Plan pour l'ensemble du document"
+
+msgid "AI panel"
+msgstr "Panneau IA"
+
+msgid "Whole document"
+msgstr "Document entier"
+
+msgid "Selection · {count} characters"
+msgstr "Sélection · {count} caractères"

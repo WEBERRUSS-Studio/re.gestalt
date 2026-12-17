@@ -16,6 +16,14 @@
 // flow, the plan surface, the tabs and the undo stack each landed in an
 // earlier step.
 
+// The gtk_v4_10 libadwaita feature (UX-05 — AdwOverlaySplitView, the
+// collapsible AI panel the owner chose) enables gtk-rs's v4_10 cfg, which
+// marks the pre-4.10 GTK APIs this file uses deprecated (StyleContext::
+// lookup_color for the search/markdown accents, Widget::hide). The runtime
+// is GTK 4.24 — they work; migrating to the 4.10+ replacements is separate
+// future work. The allow keeps the `-D warnings` gate green.
+#![allow(deprecated)]
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -548,6 +556,16 @@ pub struct EditorDoc {
     /// snapshot stack.
     undo_button: gtk::Button,
     redo_button: gtk::Button,
+    // --- The AI panel (UX-05; audit F02): a right column beside the
+    // document that does not squeeze it; it collapses when AI use is
+    // not happening ---
+    /// The split view: the document keeps its height, the AI surfaces
+    /// live in its sidebar.
+    split: adw::OverlaySplitView,
+    /// The panel header's scope chip: what the next turn acts on.
+    chip: gtk::Label,
+    /// The header's panel toggle: flips the split view's sidebar.
+    panel_toggle: gtk::ToggleButton,
     // --- Instruct → diff → accept/reject ---
     instruct_bar: gtk::Box,
     instruct_entry: gtk::Entry,
@@ -905,6 +923,23 @@ fn instruct_gate(selection: Option<(i32, i32)>) -> Option<(usize, usize)> {
     selection
         .filter(|&(start, end)| end > start)
         .map(|(start, end)| (start as usize, end as usize))
+}
+
+/// The AI-panel reveal decision (UX-05; pure): a flow surface becoming
+/// visible makes the panel reachable — the panel reveals itself so the
+/// surface is never hidden behind a collapsed panel (the instruct bar
+/// and the plan surfaces are the flows; a pending proposal signals
+/// instead — see `proposal_waits`).
+fn panel_reveals(has_instruct: bool, has_plan: bool) -> bool {
+    has_instruct || has_plan
+}
+
+/// The pending-proposal signal (UX-05 edge; pure): a proposal that
+/// arrives while the panel is collapsed must not be silent — the toggle
+/// carries the signal (the user opens the panel to act on it). A proposal
+/// with the panel OPEN needs no signal (the diff review is right there).
+fn proposal_waits(panel_open: bool, proposal_arrived: bool) -> bool {
+    proposal_arrived && !panel_open
 }
 
 /// The assistant handoff (NR-44): the current selection — or the whole
@@ -1394,6 +1429,9 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         let page_num = doc.notebook.page_num(&tab_for_changed.page);
         if page_num.is_some_and(|n| doc.notebook.current_page() == Some(n)) {
             update_title(doc);
+            // The chip's selection size follows edits in the CURRENT
+            // tab's selection (UX-05); a background tab's edit leaves it.
+            update_panel_chip(doc);
         }
         // A burst snapshot may have just been pushed (insert/delete
         // fired first) — the Undo/Redo pair follows the stacks.
@@ -1463,7 +1501,9 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
 
     // The instruct bar reveal (the hasSelection rule): the
     // buffer's HAS-SELECTION property is the exact counterpart — and
-    // only the CURRENT tab's selection may show the shared bar.
+    // only the CURRENT tab's selection may show the shared bar. UX-05:
+    // the chip states what the next turn acts on, and a selection is AI
+    // intent — the panel reveals itself so the bar is reachable.
     let doc_for_sel = doc.clone();
     let page_for_sel = tab.page.clone();
     tab.buffer.connect_has_selection_notify(move |buffer| {
@@ -1471,9 +1511,12 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
             .selection_bounds()
             .is_some_and(|(s, e)| e.offset() > s.offset());
         let page_num = doc_for_sel.notebook.page_num(&page_for_sel);
-        doc_for_sel
-            .instruct_bar
-            .set_visible(has && page_num == doc_for_sel.notebook.current_page());
+        let shows_instruct = has && page_num == doc_for_sel.notebook.current_page();
+        doc_for_sel.instruct_bar.set_visible(shows_instruct);
+        update_panel_chip(&doc_for_sel);
+        if panel_reveals(shows_instruct, doc_for_sel.plan_bar.is_visible()) {
+            reveal_panel(&doc_for_sel);
+        }
     });
 
     // The tab close button: the per-tab dirty guard (the
@@ -1651,6 +1694,67 @@ fn set_instruct_status(doc: &EditorDoc, msgid: &str, error: bool) {
     if error {
         doc.instruct_status.add_css_class("error");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The AI panel (UX-05; audit F02) — the chip, the signal, the reveal
+// ---------------------------------------------------------------------------
+
+/// The pending-proposal signal on the panel toggle (UX-05): the toggle
+/// carries the accent when a proposal waits behind a collapsed panel —
+/// no silent state (the user opens the panel to act on it). The accent
+/// is the theme's own `suggested-action` styling — no painted constant
+/// ships (rule 9).
+fn set_panel_signal(toggle: &gtk::ToggleButton, on: bool) {
+    if on {
+        toggle.add_css_class("suggested-action");
+    } else {
+        toggle.remove_css_class("suggested-action");
+    }
+}
+
+/// Refresh the panel signal from the state (UX-05): a proposal that
+/// waits behind a COLLAPSED panel signals; with the panel open, the diff
+/// review is right there (no signal). Called wherever the proposal or the
+/// panel's visibility changes — the signal never goes stale.
+fn refresh_panel_signal(doc: &EditorDoc) {
+    let waiting = proposal_waits(!doc.split.shows_sidebar(), doc.proposal.borrow().is_some());
+    set_panel_signal(&doc.panel_toggle, waiting);
+}
+
+/// The panel header's scope chip (UX-05): what the next turn acts on —
+/// the selection (with its size), or the whole document. The input is no
+/// longer next to the selection, so the panel must say what the next turn
+/// acts on. This chip is the seed of the thread's scope chip (the plan's
+/// §4.2).
+fn update_panel_chip(doc: &EditorDoc) {
+    let Some(tab) = current_tab(doc) else {
+        i18n::label(&doc.chip, "Whole document");
+        return;
+    };
+    match tab.buffer.selection_bounds() {
+        Some((start, end)) if end.offset() > start.offset() => {
+            let count = tab.buffer.text(&start, &end, true).chars().count();
+            i18n::label_fmt(
+                &doc.chip,
+                "Selection \u{00b7} {count} characters",
+                vec![("count".to_string(), count.to_string())],
+            );
+        }
+        _ => {
+            i18n::label(&doc.chip, "Whole document");
+        }
+    }
+}
+
+/// Reveal the AI panel (UX-05): a flow surface became visible — the
+/// panel opens so the surface is reachable, and the chip + signal refresh
+/// to the fresh state. Idempotent (opening an open panel is a no-op that
+/// still refreshes the chip — a selection may have changed).
+fn reveal_panel(doc: &EditorDoc) {
+    doc.split.set_show_sidebar(true);
+    update_panel_chip(doc);
+    refresh_panel_signal(doc);
 }
 
 // ---------------------------------------------------------------------------
@@ -2177,6 +2281,9 @@ fn render_diff(doc: &EditorDoc, proposal: &PendingProposal) {
 fn drop_proposal(doc: &EditorDoc) {
     *doc.proposal.borrow_mut() = None;
     doc.diff_panel.set_visible(false);
+    // UX-05: the pending-proposal signal follows the proposal — once
+    // dropped, nothing waits (the toggle's accent clears).
+    refresh_panel_signal(doc);
 }
 
 /// Accept: splice EXACTLY the captured range (the `proposalRange`
@@ -2614,6 +2721,15 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             "Describe changes for the whole document (Ctrl+Shift+I)",
         );
 
+        // The panel toggle (UX-05) — built before the doc (field),
+        // packed into the header below. The icon is the GNOME sidebar
+        // idiom (measured 2026-12-17: sidebar-show-right-symbolic ships
+        // with the Adwaita theme); the toggle's active state IS the
+        // panel state (the show-sidebar notify syncs it).
+        let panel_toggle = gtk::ToggleButton::new();
+        panel_toggle.set_icon_name("sidebar-show-right-symbolic");
+        i18n::tooltip(&panel_toggle, "AI panel");
+
         let doc = Rc::new(EditorDoc {
             window: window.clone(),
             toast: adw::ToastOverlay::new(),
@@ -2623,6 +2739,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             tabs: Rc::new(RefCell::new(Vec::new())),
             undo_button: undo_button.clone(),
             redo_button: redo_button.clone(),
+            split: adw::OverlaySplitView::new(),
+            chip: gtk::Label::new(None),
+            panel_toggle: panel_toggle.clone(),
             instruct_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
             instruct_entry: gtk::Entry::new(),
             instruct_status: gtk::Label::new(None),
@@ -2728,6 +2847,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         header.pack_end(&close_button);
         header.pack_end(&toggle_button);
         header.pack_end(&plan_toggle);
+        header.pack_end(&panel_toggle);
 
         // The model selector (UX-01; audit F01/F10): the editor shows
         // the active model and lets the user pick one — the SAME store
@@ -2829,31 +2949,102 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
 
-        // The source page: the text surface + the instruct bar + the diff
-        // panel (the editor layout — both bars live BELOW the
-        // text and start hidden).
+        // The source page: the text surface + the search bar (UX-05: the
+        // AI surfaces moved to the right panel — the document keeps its
+        // full height; audit F02). The search bar STAYS below the text
+        // (UX-F4 decides its home after the panel's real width is
+        // measured).
         let source_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
         source_page.append(&doc.notebook);
-        // The search bar (hidden until Ctrl+F/Ctrl+H) sits between the
-        // notebook and the instruct bar — the same below-the-text pattern.
         let (prev_button, next_button, close_button) = build_search_bar(&doc);
         source_page.append(&doc.search_bar);
-        build_instruct_bar(&doc);
-        source_page.append(&doc.instruct_bar);
-        let (accept_button, reject_button) = build_diff_panel(&doc);
-        source_page.append(&doc.diff_panel);
-        // The plan surfaces: the instruction bar and the
-        // checklist — the layout, both below the text.
-        build_plan_ui(&doc);
-        source_page.append(&doc.plan_bar);
-        source_page.append(&doc.plan_panel);
 
         doc.stack.add_named(&source_page, Some("source"));
         doc.stack.add_named(&rendered_scroll, Some("rendered"));
         doc.stack.set_visible_child_name("source");
 
+        // The AI panel (UX-05; audit F02): a right column beside the
+        // document — the instruct bar, the proposal review, the plan
+        // surfaces. It collapses when AI use is not happening: the header
+        // toggle flips it, and a breakpoint collapses the layout on narrow
+        // windows (the sidebar becomes an overlay instead of squeezing the
+        // document; the 720px default stays side-by-side — measured).
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let panel_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        panel_header.set_margin_top(6);
+        panel_header.set_margin_bottom(6);
+        panel_header.set_margin_start(12);
+        panel_header.set_margin_end(12);
+        doc.chip.add_css_class("dim-label");
+        i18n::label(&doc.chip, "Whole document");
+        panel_header.append(&doc.chip);
+        panel.append(&panel_header);
+        build_instruct_bar(&doc);
+        panel.append(&doc.instruct_bar);
+        let (accept_button, reject_button) = build_diff_panel(&doc);
+        panel.append(&doc.diff_panel);
+        // The plan surfaces: the instruction bar and the checklist —
+        // now panel residents (UX-05).
+        build_plan_ui(&doc);
+        panel.append(&doc.plan_bar);
+        panel.append(&doc.plan_panel);
+
+        // The split view: sidebar = the AI panel (right), content = the
+        // document. pin-sidebar (measured): the toggle fully owns
+        // show-sidebar — a collapse/uncollapse otherwise auto-hides/shows
+        // the sidebar, which would fight the user's toggle across width
+        // changes.
+        doc.split.set_sidebar_position(gtk::PackType::End);
+        doc.split.set_pin_sidebar(true);
+        doc.split.set_show_sidebar(false); // collapsed at open — AI use is not happening
+        doc.split.set_sidebar(Some(&panel));
+
+        // The narrow collapse — the documented AdwBreakpoint pattern:
+        // below 600px the sidebar becomes an overlay (collapsed=true)
+        // instead of squeezing the document. The 720px default window
+        // stays side-by-side (measured: the default_width is 720). The
+        // crate exposes no declarative breakpoint setter (measured), so
+        // the apply/unapply signals drive `collapsed` (v1_4 feature).
+        {
+            let condition = adw::BreakpointCondition::new_length(
+                adw::BreakpointConditionLengthType::MaxWidth,
+                600.0,
+                adw::LengthUnit::Sp,
+            );
+            let breakpoint = adw::Breakpoint::new(condition);
+            let split_collapse = doc.split.clone();
+            breakpoint.connect_apply(move |_| {
+                split_collapse.set_collapsed(true);
+            });
+            let split_expand = doc.split.clone();
+            breakpoint.connect_unapply(move |_| {
+                split_expand.set_collapsed(false);
+            });
+            doc.window.add_breakpoint(breakpoint);
+        }
+
+        // The panel toggle flips the split view's sidebar; the
+        // show-sidebar notify is the single sync point (the toggle's
+        // active state, the chip refresh, the pending-proposal signal).
+        {
+            let doc_t = doc.clone();
+            doc.panel_toggle.connect_toggled(move |toggle| {
+                doc_t.split.set_show_sidebar(toggle.is_active());
+            });
+        }
+        {
+            let doc_n = doc.clone();
+            let toggle_n = doc.panel_toggle.clone();
+            doc.split.connect_show_sidebar_notify(move |split| {
+                toggle_n.set_active(split.shows_sidebar());
+                update_panel_chip(&doc_n);
+                refresh_panel_signal(&doc_n);
+            });
+        }
+
         doc.toast.set_child(Some(&doc.stack));
-        toolbar.set_content(Some(&doc.toast));
+        doc.split.set_content(Some(&doc.toast));
+        toolbar.set_content(Some(&doc.split));
         window.set_content(Some(&toolbar));
 
         // The view toggle: switching to Rendered rebuilds the
@@ -2935,6 +3126,11 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                             render_diff(&doc, &pending);
                             *doc.proposal.borrow_mut() = Some(pending);
                             doc.diff_panel.set_visible(true);
+                            // UX-05: a proposal that arrived while the
+                            // panel was collapsed signals on the toggle
+                            // (no silent state); with the panel open the
+                            // diff review is right there (no signal).
+                            refresh_panel_signal(&doc);
                             set_instruct_status(&doc, "", false);
                         }
                         Err(e) => {
@@ -3164,6 +3360,11 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 doc_for_plan_toggle.plan_input.set_text("");
             }
             render_plan(&doc_for_plan_toggle);
+            // UX-05: plan mode is a flow — the panel reveals so the
+            // plan surfaces are reachable (idempotent when already open).
+            if on {
+                reveal_panel(&doc_for_plan_toggle);
+            }
         });
 
         let pdelta_for_run = pdelta_tx.clone();
@@ -3278,6 +3479,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // Undo/Redo are PER TAB — the incoming tab's stacks
             // drive the buttons.
             refresh_undo_ui(doc);
+            // The chip follows the incoming tab's selection state
+            // (UX-05): what the next turn acts on is the NEW tab's.
+            update_panel_chip(doc);
         });
 
         // The first tab: the window always shows at least one document
@@ -3487,13 +3691,20 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 if state.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
                     // Ctrl+Shift+I = plan mode: flip the header toggle
                     // (its toggled handler reveals the bar exactly like
-                    // a click) and focus the input.
+                    // a click) and focus the input. UX-05: the panel
+                    // reveals so the plan surfaces are reachable (the
+                    // explicit reveal covers the already-on case, where
+                    // set_active is a no-op).
                     doc_for_keys.plan_toggle.set_active(true);
+                    reveal_panel(&doc_for_keys);
                     doc_for_keys.plan_input.grab_focus();
                 } else {
                     // Ctrl+I = instruct: reveal the bar (writing the
                     // instruction first is fine) and focus the entry.
+                    // UX-05: the panel reveals first, so the entry is
+                    // visible when it takes focus.
                     doc_for_keys.instruct_bar.set_visible(true);
+                    reveal_panel(&doc_for_keys);
                     doc_for_keys.instruct_entry.grab_focus();
                 }
                 Propagation::Stop
@@ -3515,7 +3726,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             } else if key == gtk::gdk::Key::Escape {
                 // Escape closes what is on screen, topmost first: the
                 // search bar, then the pending proposal, then the plan
-                // checklist. With none of the three, the key is the user's.
+                // checklist, then the AI panel. With none of them, the
+                // key is the user's.
                 if doc_for_keys.search_bar.is_visible() {
                     close_search(&doc_for_keys);
                     if let Some(tab) = current_tab(&doc_for_keys) {
@@ -3528,6 +3740,15 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 } else if !doc_for_keys.plan_edits.borrow().is_empty() {
                     doc_for_keys.plan_edits.borrow_mut().clear();
                     render_plan(&doc_for_keys);
+                    Propagation::Stop
+                } else if doc_for_keys.split.shows_sidebar() {
+                    // UX-05: Escape backs the AI panel out too — the
+                    // keyboard-only path to collapse it; focus returns to
+                    // the text.
+                    doc_for_keys.split.set_show_sidebar(false);
+                    if let Some(tab) = current_tab(&doc_for_keys) {
+                        tab.view.grab_focus();
+                    }
                     Propagation::Stop
                 } else {
                     Propagation::Proceed
@@ -3597,6 +3818,30 @@ mod tests {
         // no selection (the caller never even reaches handoff_choice
         // with a collapsed range — this pins the decision either way).
         assert_eq!(handoff_choice(Some(""), "whole doc"), "whole doc");
+    }
+
+    #[test]
+    fn the_panel_reveals_when_a_flow_surface_appears() {
+        // UX-05: a flow surface becoming visible makes the panel
+        // reachable — the panel reveals so the surface is never hidden
+        // behind a collapsed panel.
+        assert!(panel_reveals(true, false));
+        assert!(panel_reveals(false, true));
+        assert!(panel_reveals(true, true));
+        // No flow surface — no reveal (the panel stays as the user left
+        // it; the toggle collapses it).
+        assert!(!panel_reveals(false, false));
+    }
+
+    #[test]
+    fn a_proposal_waiting_behind_a_collapsed_panel_signals() {
+        // UX-05 edge: no silent state — a proposal that arrives while
+        // the panel is collapsed signals on the toggle. With the panel
+        // open, the diff review is right there (no signal).
+        assert!(proposal_waits(false, true));
+        assert!(!proposal_waits(true, true));
+        assert!(!proposal_waits(false, false));
+        assert!(!proposal_waits(true, false));
     }
 
     #[test]
