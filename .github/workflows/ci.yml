@@ -112,19 +112,17 @@ jobs:
       - name: cargo clippy
         run: cd native && cargo clippy --all-targets -- -D warnings
 
-      # Two tests are measured environment-bound in CI containers and stay
-      # covered by the local suite (hard rule 5): the atomic-write failure
-      # test (its read-only-dir trick cannot block root, and the measured
-      # Gitea-era container ran jobs as root) and the i18n coverage test
-      # (the container images' xgettext does not know --language=Rust;
-      # build.rs degrades to a warning instead of failing the build).
-      # Follow-up NR-45: measure on GitHub runners (non-root) and drop the
-      # skips once the tests are proven environment-independent.
+      # NR-45: the two former --skip tests are now environment-
+      # independent — each probes its environment and skips itself with
+      # a NAMED reason where the injection/extraction is impossible
+      # (the atomic-write trick where root bypasses the permission bits;
+      # the i18n coverage gate where xgettext lacks --language=Rust),
+      # and runs in full otherwise. On the GitHub runners (non-root,
+      # Rust-capable gettext) both run for real — the filtered count in
+      # the run log is the measurement. The local suite stays the gate
+      # (hard rule 5) either way.
       - name: cargo test
-        run: |
-          cd native && cargo test \
-            -- --skip atomic_write_failure_leaves_the_original_intact \
-            --skip every_locale_carries_exactly_the_extracted_msgids
+        run: cd native && cargo test
 
   package-release:
     name: Package release (native)

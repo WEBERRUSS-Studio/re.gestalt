@@ -698,8 +698,40 @@ mod tests {
         parts.join("")
     }
 
+    /// The toolchain probe (NR-45): the coverage gate compares the
+    /// dictionaries against the POT the build extracted — a container
+    /// image whose xgettext does not know `--language=Rust` makes
+    /// build.rs degrade to a warning (the POT cannot carry the Rust
+    /// strings), and the comparison would then fail on missing entries,
+    /// not on the dictionaries. The probe runs the same toolchain check
+    /// on a small fixture: exit 0 = Rust-capable gettext. Unsupported:
+    /// the test skips itself with a named reason (the local suite stays
+    /// the gate — hard rule 5).
+    fn xgettext_knows_rust() -> bool {
+        let fixture = std::env::temp_dir().join(format!(
+            "re-gestalt-xgettext-probe-{}.rs",
+            std::process::id()
+        ));
+        std::fs::write(&fixture, "fn main() { tr(\"Hello\"); }\n").unwrap();
+        let ok = std::process::Command::new("xgettext")
+            .args(["--language=Rust", "--keyword=tr:1", "-o", "/dev/null"])
+            .arg(&fixture)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = std::fs::remove_file(&fixture);
+        ok
+    }
+
     #[test]
     fn every_locale_carries_exactly_the_extracted_msgids_with_full_translations() {
+        if !xgettext_knows_rust() {
+            eprintln!(
+                "SKIP (named reason): xgettext lacks --language=Rust — \
+                 the i18n coverage gate needs a Rust-capable gettext"
+            );
+            return;
+        }
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let pot_path = std::path::Path::new(env!("OUT_DIR"))
             .join("po")
