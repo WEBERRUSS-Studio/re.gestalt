@@ -353,3 +353,39 @@ msgstr "No hay registros disponibles."
 
 msgid "Enable debug logging"
 msgstr "Activar registro de depuración"
+
+msgid "Search in document"
+msgstr "Buscar en el documento"
+
+msgid "Find in document (Ctrl+F)"
+msgstr "Buscar en el documento (Ctrl+F)"
+
+msgid "Match case (Aa)"
+msgstr "Distinguir mayúsculas y minúsculas (Aa)"
+
+msgid "Previous match (Shift+F3)"
+msgstr "Coincidencia anterior (Shift+F3)"
+
+msgid "Next match (F3)"
+msgstr "Siguiente coincidencia (F3)"
+
+msgid "Close search (Esc)"
+msgstr "Cerrar búsqueda (Esc)"
+
+msgid "Replace with"
+msgstr "Reemplazar con"
+
+msgid "Replace in document (Ctrl+H)"
+msgstr "Reemplazar en el documento (Ctrl+H)"
+
+msgid "Replace"
+msgstr "Reemplazar"
+
+msgid "Replace all"
+msgstr "Reemplazar todo"
+
+msgid "No matches"
+msgstr "Sin coincidencias"
+
+msgid "{current} of {total}"
+msgstr "{current} de {total}"

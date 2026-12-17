@@ -353,3 +353,39 @@ msgstr "Kullanılabilir günlük yok."
 
 msgid "Enable debug logging"
 msgstr "Hata günlüğünü etkinleştir"
+
+msgid "Search in document"
+msgstr "Belgede ara"
+
+msgid "Find in document (Ctrl+F)"
+msgstr "Belgede ara (Ctrl+F)"
+
+msgid "Match case (Aa)"
+msgstr "Büyük/küçük harfe duyarlı (Aa)"
+
+msgid "Previous match (Shift+F3)"
+msgstr "Önceki eşleşme (Shift+F3)"
+
+msgid "Next match (F3)"
+msgstr "Sonraki eşleşme (F3)"
+
+msgid "Close search (Esc)"
+msgstr "Aramayı kapat (Esc)"
+
+msgid "Replace with"
+msgstr "Şununla değiştir"
+
+msgid "Replace in document (Ctrl+H)"
+msgstr "Belgede değiştir (Ctrl+H)"
+
+msgid "Replace"
+msgstr "Değiştir"
+
+msgid "Replace all"
+msgstr "Tümünü değiştir"
+
+msgid "No matches"
+msgstr "Eşleşme yok"
+
+msgid "{current} of {total}"
+msgstr "{current} / {total}"

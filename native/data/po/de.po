@@ -353,3 +353,39 @@ msgstr "Keine Logs verfügbar."
 
 msgid "Enable debug logging"
 msgstr "Debug-Logging aktivieren"
+
+msgid "Search in document"
+msgstr "Im Dokument suchen"
+
+msgid "Find in document (Ctrl+F)"
+msgstr "Im Dokument suchen (Strg+F)"
+
+msgid "Match case (Aa)"
+msgstr "Groß-/Kleinschreibung beachten (Aa)"
+
+msgid "Previous match (Shift+F3)"
+msgstr "Vorheriger Treffer (Umschalt+F3)"
+
+msgid "Next match (F3)"
+msgstr "Nächster Treffer (F3)"
+
+msgid "Close search (Esc)"
+msgstr "Suche schließen (Esc)"
+
+msgid "Replace with"
+msgstr "Ersetzen durch"
+
+msgid "Replace in document (Ctrl+H)"
+msgstr "Im Dokument ersetzen (Strg+H)"
+
+msgid "Replace"
+msgstr "Ersetzen"
+
+msgid "Replace all"
+msgstr "Alle ersetzen"
+
+msgid "No matches"
+msgstr "Keine Treffer"
+
+msgid "{current} of {total}"
+msgstr "{current} von {total}"

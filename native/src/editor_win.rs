@@ -104,6 +104,132 @@ struct PendingProposal {
     end: usize,
 }
 
+/// The search state (search & replace): the query, the case flag, the
+/// non-overlapping matches of the CURRENT buffer (character offsets — the
+/// gtk domain) and the current match's index. Window-level like the
+/// proposal/plan surfaces: a tab switch drops it (it belonged to the
+/// document it was computed against).
+#[derive(Default)]
+struct SearchState {
+    query: String,
+    case_sensitive: bool,
+    matches: Vec<(usize, usize)>,
+    current: usize,
+}
+
+/// The search tag names — the TextBuffer tag layer the format tags
+/// (the markdown highlighting step) will share. Per buffer: created with
+/// the tab, styled from the theme's accent color on every refresh (the
+/// dark/light switch re-paints without a restart).
+const SEARCH_HIT_TAG: &str = "re-gestalt-search-hit";
+const SEARCH_CURRENT_TAG: &str = "re-gestalt-search-current";
+
+/// The alpha pair of the search layer: every match at the low alpha,
+/// the CURRENT match at the higher one (theme accent, resolved through
+/// the StyleContext — no painted constant; the fallback only fires when
+/// the theme resolves no accent at all).
+const SEARCH_HIT_ALPHA: f32 = 0.22;
+const SEARCH_CURRENT_ALPHA: f32 = 0.5;
+
+/// All non-overlapping matches of `needle` in `text`, as
+/// (start, end) CHARACTER offsets (the gtk text-buffer domain — never
+/// bytes), scanning left to right so a match never overlaps the next.
+/// An empty needle matches nothing (the contract: search needs a query).
+/// Case-insensitive folding is ASCII-only (a measured simplification —
+/// the editor's documents are markdown notes; locale-aware folding is a
+/// follow-up, not a silent claim).
+fn find_matches(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let hay: Vec<char> = text.chars().collect();
+    let ndl: Vec<char> = needle.chars().collect();
+    if ndl.len() > hay.len() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let mut i = 0;
+    while i + ndl.len() <= hay.len() {
+        let mut hit = true;
+        for j in 0..ndl.len() {
+            let (a, b) = (hay[i + j], ndl[j]);
+            let same = if case_sensitive {
+                a == b
+            } else {
+                a.eq_ignore_ascii_case(&b)
+            };
+            if !same {
+                hit = false;
+                break;
+            }
+        }
+        if hit {
+            matches.push((i, i + ndl.len()));
+            i += ndl.len();
+        } else {
+            i += 1;
+        }
+    }
+    matches
+}
+
+/// Replace every match of `needle` with `replacement`: the new text plus
+/// the replacement count. Spliced ascending over the char domain (the
+/// offsets stay valid because the matches never overlap).
+fn replace_all(
+    text: &str,
+    needle: &str,
+    replacement: &str,
+    case_sensitive: bool,
+) -> (String, usize) {
+    let matches = find_matches(text, needle, case_sensitive);
+    if matches.is_empty() {
+        return (text.to_string(), 0);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let repl: Vec<char> = replacement.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut prev = 0;
+    for &(s, e) in &matches {
+        out.extend_from_slice(&chars[prev..s]);
+        out.extend_from_slice(&repl);
+        prev = e;
+    }
+    out.extend_from_slice(&chars[prev..]);
+    (out.into_iter().collect(), matches.len())
+}
+
+/// Splice `replacement` into the CHARACTER-offset range (the gtk domain —
+/// byte indexing would split multibyte characters).
+fn splice_at_chars(text: &str, start: usize, end: usize, replacement: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let repl: Vec<char> = replacement.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len() - (end - start) + repl.len());
+    out.extend_from_slice(&chars[..start]);
+    out.extend_from_slice(&repl);
+    out.extend_from_slice(&chars[end..]);
+    out.into_iter().collect()
+}
+
+/// The next/previous match index with wrap (F3 / Shift+F3); total 0 stays
+/// 0 (nothing to navigate).
+fn next_current(current: usize, total: usize, forward: bool) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    if forward {
+        (current + 1) % total
+    } else {
+        (current + total - 1) % total
+    }
+}
+
+/// The first match starting at or after `pos` (the caret lands on the
+/// next occurrence after a replace); None when the tail holds none.
+fn first_match_at_or_after(matches: &[(usize, usize)], pos: usize) -> Option<usize> {
+    matches.iter().position(|&(s, _)| s >= pos)
+}
+
 /// The live document behind the editor window — a TAB HOST:
 /// each open document is a `Tab` (its own buffer + save state) in a
 /// GtkNotebook inside the source page — one window, many documents.
@@ -156,6 +282,16 @@ pub struct EditorDoc {
     plan_apply_all: gtk::Button,
     plan_edits: Rc<RefCell<Vec<ai::ResolvedEdit>>>,
     plan_busy: Rc<Cell<bool>>,
+    // --- Search & replace (window-level like the AI surfaces: a tab
+    // switch drops the state, the tags live per buffer) ---
+    search_bar: gtk::Box,
+    search_entry: gtk::Entry,
+    replace_entry: gtk::Entry,
+    replace_button: gtk::Button,
+    replace_all_button: gtk::Button,
+    case_toggle: gtk::ToggleButton,
+    search_counter: gtk::Label,
+    search_state: Rc<RefCell<SearchState>>,
 }
 
 /// One open document: the per-tab surface and save state. The
@@ -163,6 +299,9 @@ pub struct EditorDoc {
 /// never loses them, closing a tab runs its own discard guard.
 struct Tab {
     buffer: gtk::TextBuffer,
+    /// The tab's text surface (the scroll target for search matches —
+    /// the buffer alone cannot scroll).
+    view: gtk::TextView,
     /// The notebook page child (the look-up key for the tab index).
     page: gtk::ScrolledWindow,
     title_label: gtk::Label,
@@ -556,6 +695,7 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
 
     let tab = Rc::new(Tab {
         buffer: text_view.buffer(),
+        view: text_view.clone(),
         page: page.clone(),
         title_label: title_label.clone(),
         placeholder: placeholder.clone(),
@@ -621,6 +761,11 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         // A burst snapshot may have just been pushed (insert/delete
         // fired first) — the Undo/Redo pair follows the stacks.
         refresh_undo_ui(doc);
+        // A search in flight re-runs over the typed text (only while
+        // the bar is open; a closed bar stays closed).
+        if doc_for_changed.search_bar.is_visible() {
+            refresh_search(&doc_for_changed, true, false);
+        }
     });
 
     // Gate-event undo: the insert/delete signals fire BEFORE
@@ -691,6 +836,8 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
     drop_proposal(doc);
     doc.plan_edits.borrow_mut().clear();
     render_plan(doc);
+    // The search state belonged to the closed document.
+    close_search(doc);
     if doc.tabs.borrow().is_empty() {
         add_tab(doc, None, "");
     }
@@ -755,6 +902,310 @@ fn set_instruct_status(doc: &EditorDoc, msgid: &str, error: bool) {
     if error {
         doc.instruct_status.add_css_class("error");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Search & replace — the search bar builders and the search flow
+// ---------------------------------------------------------------------------
+
+/// The search bar: two rows — the query row (entry + case toggle +
+/// counter + prev/next + close) and the replace row (entry + Replace +
+/// Replace all). Built once, hidden until Ctrl+F/Ctrl+H; same below-the-
+/// text pattern as the instruct and plan bars. Returns the three row
+/// buttons (the build_diff_panel pattern — main()'s wiring connects them).
+fn build_search_bar(doc: &EditorDoc) -> (gtk::Button, gtk::Button, gtk::Button) {
+    doc.search_bar.set_margin_start(12);
+    doc.search_bar.set_margin_end(12);
+    doc.search_bar.set_margin_bottom(4);
+
+    let query_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    i18n::placeholder(&doc.search_entry, "Search in document");
+    i18n::tooltip(&doc.search_entry, "Find in document (Ctrl+F)");
+    doc.search_entry.set_hexpand(true);
+    query_row.append(&doc.search_entry);
+
+    // The case toggle carries the conventional "Aa" symbol — NOT a
+    // translatable word (same class as the dirty dot: a symbol, the
+    // tooltip carries the meaning).
+    doc.case_toggle.set_label("Aa");
+    i18n::tooltip(&doc.case_toggle, "Match case (Aa)");
+    query_row.append(&doc.case_toggle);
+
+    doc.search_counter.set_xalign(0.5);
+    doc.search_counter.add_css_class("dim-label");
+    doc.search_counter.set_visible(false);
+    query_row.append(&doc.search_counter);
+
+    let prev_button = gtk::Button::from_icon_name("go-up-symbolic");
+    i18n::tooltip(&prev_button, "Previous match (Shift+F3)");
+    query_row.append(&prev_button);
+    let next_button = gtk::Button::from_icon_name("go-down-symbolic");
+    i18n::tooltip(&next_button, "Next match (F3)");
+    query_row.append(&next_button);
+
+    let close_button = gtk::Button::from_icon_name("window-close-symbolic");
+    i18n::tooltip(&close_button, "Close search (Esc)");
+    query_row.append(&close_button);
+    doc.search_bar.append(&query_row);
+
+    let replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    i18n::placeholder(&doc.replace_entry, "Replace with");
+    i18n::tooltip(&doc.replace_entry, "Replace in document (Ctrl+H)");
+    doc.replace_entry.set_hexpand(true);
+    replace_row.append(&doc.replace_entry);
+    replace_row.append(&doc.replace_button);
+    replace_row.append(&doc.replace_all_button);
+    doc.search_bar.append(&replace_row);
+
+    doc.search_bar.set_visible(false);
+    (prev_button, next_button, close_button)
+}
+
+/// The theme accent as RGBA — resolved through the window's StyleContext
+/// on every call (the dark/light switch re-paints the tags without a
+/// restart). The fallback fires only when the theme resolves no accent
+/// at all (a non-libadwaita theme); it is the layer's only painted value.
+fn search_accent(doc: &EditorDoc) -> gtk::gdk::RGBA {
+    doc.window
+        .style_context()
+        .lookup_color("@accent_color")
+        .unwrap_or_else(|| gtk::gdk::RGBA::new(0.22, 0.55, 0.95, 1.0))
+}
+
+/// The search tag layer on the buffer: create the two tags once (the
+/// first search), re-style them from the CURRENT theme accent on every
+/// call (the scheme switch). Tags are not buffer edits — the dirty flag
+/// and the undo stack never see them.
+fn ensure_search_tags(doc: &EditorDoc, tab: &Tab) {
+    let table = tab.buffer.tag_table();
+    let accent = search_accent(doc);
+    match table.lookup(SEARCH_HIT_TAG) {
+        Some(tag) => {
+            tag.set_background_rgba(Some(&accent.with_alpha(SEARCH_HIT_ALPHA)));
+        }
+        None => {
+            let tag = gtk::TextTag::builder()
+                .name(SEARCH_HIT_TAG)
+                .background_rgba(&accent.with_alpha(SEARCH_HIT_ALPHA))
+                .build();
+            table.add(&tag);
+        }
+    }
+    match table.lookup(SEARCH_CURRENT_TAG) {
+        Some(tag) => {
+            tag.set_background_rgba(Some(&accent.with_alpha(SEARCH_CURRENT_ALPHA)));
+        }
+        None => {
+            let tag = gtk::TextTag::builder()
+                .name(SEARCH_CURRENT_TAG)
+                .background_rgba(&accent.with_alpha(SEARCH_CURRENT_ALPHA))
+                .background_full_height(true)
+                .build();
+            table.add(&tag);
+        }
+    }
+}
+
+/// Remove every search tag from the buffer (the bar closing or a tab
+/// switch: stale highlights die with the state).
+fn clear_search_tags(tab: &Tab) {
+    let start = tab.buffer.start_iter();
+    let end = tab.buffer.end_iter();
+    tab.buffer.remove_tag_by_name(SEARCH_HIT_TAG, &start, &end);
+    tab.buffer
+        .remove_tag_by_name(SEARCH_CURRENT_TAG, &start, &end);
+}
+
+/// Re-run the search over the CURRENT buffer and repaint: the matches,
+/// the hit tags, the current tag and the counter. `keep_current` keeps
+/// the navigation index (a buffer change clamps it); a query/case change
+/// passes false (the index belongs to the old match list). `scroll` moves
+/// the view to the current match (navigation and replaces scroll; plain
+/// refreshes do not).
+fn refresh_search(doc: &Rc<EditorDoc>, keep_current: bool, scroll: bool) {
+    if !doc.search_bar.is_visible() {
+        return;
+    }
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    ensure_search_tags(doc, &tab);
+    let (query, case_sensitive) = {
+        let st = doc.search_state.borrow();
+        (st.query.clone(), st.case_sensitive)
+    };
+    let text = buffer_text(&tab.buffer);
+    let matches = find_matches(&text, &query, case_sensitive);
+    {
+        let mut st = doc.search_state.borrow_mut();
+        st.matches = matches;
+        st.current = if keep_current {
+            st.current.min(st.matches.len().saturating_sub(1))
+        } else {
+            0
+        };
+    }
+    paint_search(doc, &tab, scroll);
+}
+
+/// Paint the match list: clear the old tags, apply the hit tags, mark
+/// the current match, update the counter, and scroll when asked.
+fn paint_search(doc: &Rc<EditorDoc>, tab: &Tab, scroll: bool) {
+    clear_search_tags(tab);
+    let st = doc.search_state.borrow();
+    for (i, &(s, e)) in st.matches.iter().enumerate() {
+        let ts = tab.buffer.iter_at_offset(s as i32);
+        let te = tab.buffer.iter_at_offset(e as i32);
+        tab.buffer.apply_tag_by_name(SEARCH_HIT_TAG, &ts, &te);
+        if i == st.current && !st.matches.is_empty() {
+            tab.buffer.apply_tag_by_name(SEARCH_CURRENT_TAG, &ts, &te);
+        }
+    }
+    // The counter: no query stays quiet, no matches says so, otherwise
+    // the position of the current match (placeholders survive the
+    // translation — the coverage test enforces it).
+    if st.query.is_empty() {
+        doc.search_counter.set_text("");
+        doc.search_counter.set_visible(false);
+    } else if st.matches.is_empty() {
+        i18n::label(&doc.search_counter, "No matches");
+        doc.search_counter.set_visible(true);
+    } else {
+        i18n::label_fmt(
+            &doc.search_counter,
+            "{current} of {total}",
+            vec![
+                ("current".to_string(), (st.current + 1).to_string()),
+                ("total".to_string(), st.matches.len().to_string()),
+            ],
+        );
+        doc.search_counter.set_visible(true);
+    }
+    if scroll && let Some(&(s, _)) = st.matches.get(st.current) {
+        let mut iter = tab.buffer.iter_at_offset(s as i32);
+        tab.view.scroll_to_iter(&mut iter, 0.25, false, 0.0, 0.0);
+    }
+}
+
+/// Navigate to the next/previous match (F3 / Shift+F3, Enter in the
+/// query entry) — wraps at both ends.
+fn move_current_match(doc: &Rc<EditorDoc>, forward: bool) {
+    if !doc.search_bar.is_visible() {
+        return;
+    }
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let total = doc.search_state.borrow().matches.len();
+    if total == 0 {
+        return;
+    }
+    let current = doc.search_state.borrow().current;
+    let next = next_current(current, total, forward);
+    doc.search_state.borrow_mut().current = next;
+    paint_search(doc, &tab, true);
+}
+
+/// Open the search bar (Ctrl+F / Ctrl+H): prefill the query from the
+/// current selection when the entry is empty (the GNOME-Text-Editor
+/// behaviour), reveal, focus, and run the first search.
+fn open_search(doc: &Rc<EditorDoc>, focus_replace: bool) {
+    if doc.search_entry.text().is_empty()
+        && let Some(tab) = current_tab(doc)
+        && let Some((s, e)) = tab.buffer.selection_bounds()
+        && e.offset() > s.offset()
+    {
+        let text = buffer_text(&tab.buffer);
+        let chars: Vec<char> = text.chars().collect();
+        let sel: String = chars[s.offset() as usize..e.offset() as usize]
+            .iter()
+            .collect();
+        if !sel.is_empty() {
+            doc.search_entry.set_text(&sel);
+        }
+    }
+    doc.search_bar.set_visible(true);
+    if focus_replace {
+        doc.replace_entry.grab_focus();
+    } else {
+        doc.search_entry.grab_focus();
+    }
+    refresh_search(doc, false, false);
+}
+
+/// Close the search bar (Esc / the close button): hide, clear the query,
+/// the replace field and the state, and kill the tags on the current
+/// buffer. Focus returns to the text surface (the caller's chain decides
+/// — a tab switch does not re-focus).
+fn close_search(doc: &Rc<EditorDoc>) {
+    doc.search_bar.set_visible(false);
+    doc.search_entry.set_text("");
+    doc.replace_entry.set_text("");
+    {
+        let mut st = doc.search_state.borrow_mut();
+        st.query.clear();
+        st.case_sensitive = doc.case_toggle.is_active();
+        st.matches.clear();
+        st.current = 0;
+    }
+    if let Some(tab) = current_tab(doc) {
+        clear_search_tags(&tab);
+    }
+}
+
+/// Replace the CURRENT match (the Replace button / Enter in the replace
+/// field): the write rides the undo gate (write_document_text), then the
+/// search re-runs and the caret lands on the first match at or after the
+/// replacement — the next occurrence, never the same offset twice.
+fn replace_current(doc: &Rc<EditorDoc>) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let replacement = doc.replace_entry.text();
+    let (start, end, caret) = {
+        let st = doc.search_state.borrow();
+        match st.matches.get(st.current) {
+            Some(&(s, e)) => (s, e, s + replacement.chars().count()),
+            None => return,
+        }
+    };
+    let text = buffer_text(&tab.buffer);
+    let new_text = splice_at_chars(&text, start, end, &replacement);
+    write_document_text(doc, &new_text);
+    refresh_search(doc, false, false);
+    let mut st = doc.search_state.borrow_mut();
+    if let Some(idx) = first_match_at_or_after(&st.matches, caret) {
+        st.current = idx;
+    }
+    drop(st);
+    if let Some(tab) = current_tab(doc) {
+        paint_search(doc, &tab, true);
+    }
+    eprintln!("[re-gestalt] editor: replaced one occurrence");
+}
+
+/// Replace every match (the Replace all button): one gated write for the
+/// whole pass (one undo step — the count rides the log, never a guess).
+fn replace_all_occurrences(doc: &Rc<EditorDoc>) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let replacement = doc.replace_entry.text();
+    let (query, case_sensitive) = {
+        let st = doc.search_state.borrow();
+        (st.query.clone(), st.case_sensitive)
+    };
+    if query.is_empty() {
+        return;
+    }
+    let text = buffer_text(&tab.buffer);
+    let (new_text, count) = replace_all(&text, &query, &replacement, case_sensitive);
+    if count == 0 {
+        return;
+    }
+    write_document_text(doc, &new_text);
+    refresh_search(doc, false, false);
+    eprintln!("[re-gestalt] editor: replaced {count} occurrences");
 }
 
 /// The diff panel: the hunk list (the paint-the-hunks contract
@@ -1328,6 +1779,14 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             plan_apply_all: gtk::Button::new(),
             plan_edits: Rc::new(RefCell::new(Vec::new())),
             plan_busy: Rc::new(Cell::new(false)),
+            search_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
+            search_entry: gtk::Entry::new(),
+            replace_entry: gtk::Entry::new(),
+            replace_button: gtk::Button::new(),
+            replace_all_button: gtk::Button::new(),
+            case_toggle: gtk::ToggleButton::new(),
+            search_counter: gtk::Label::new(None),
+            search_state: Rc::new(RefCell::new(SearchState::default())),
         });
 
         // The struct-built action buttons carry their translated,
@@ -1335,6 +1794,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         i18n::button(&doc.propose_button, "Propose");
         i18n::button(&doc.plan_run, "Create plan");
         i18n::button(&doc.plan_apply_all, "Apply all unique");
+        i18n::button(&doc.replace_button, "Replace");
+        i18n::button(&doc.replace_all_button, "Replace all");
 
         // --- The chrome (the pattern: ToolbarView + HeaderBar as
         // content). The document actions lead; the view toggle and the
@@ -1368,6 +1829,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         // text and start hidden).
         let source_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
         source_page.append(&doc.notebook);
+        // The search bar (hidden until Ctrl+F/Ctrl+H) sits between the
+        // notebook and the instruct bar — the same below-the-text pattern.
+        let (prev_button, next_button, close_button) = build_search_bar(&doc);
+        source_page.append(&doc.search_bar);
         build_instruct_bar(&doc);
         source_page.append(&doc.instruct_bar);
         let (accept_button, reject_button) = build_diff_panel(&doc);
@@ -1720,6 +2185,40 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         doc.plan_apply_all
             .connect_clicked(move |_| apply_all_unique(&doc_for_apply_all));
 
+        // --- Search & replace wiring. The query/case live in the state;
+        // every change re-runs the search over the CURRENT buffer (the
+        // document stays small — an editor card, not a file viewer). ---
+        let doc_for_query = doc.clone();
+        doc.search_entry.connect_changed(move |_| {
+            let doc = &doc_for_query;
+            doc.search_state.borrow_mut().query = doc.search_entry.text().to_string();
+            refresh_search(doc, false, false);
+        });
+        let doc_for_case = doc.clone();
+        doc.case_toggle.connect_toggled(move |toggle| {
+            let doc = &doc_for_case;
+            doc.search_state.borrow_mut().case_sensitive = toggle.is_active();
+            refresh_search(doc, false, false);
+        });
+        let doc_for_search_enter = doc.clone();
+        doc.search_entry
+            .connect_activate(move |_| move_current_match(&doc_for_search_enter, true));
+        let doc_for_replace_enter = doc.clone();
+        doc.replace_entry
+            .connect_activate(move |_| replace_current(&doc_for_replace_enter));
+        let doc_for_prev_btn = doc.clone();
+        prev_button.connect_clicked(move |_| move_current_match(&doc_for_prev_btn, false));
+        let doc_for_next_btn = doc.clone();
+        next_button.connect_clicked(move |_| move_current_match(&doc_for_next_btn, true));
+        let doc_for_close_btn = doc.clone();
+        close_button.connect_clicked(move |_| close_search(&doc_for_close_btn));
+        let doc_for_replace_btn = doc.clone();
+        doc.replace_button
+            .connect_clicked(move |_| replace_current(&doc_for_replace_btn));
+        let doc_for_replace_all_btn = doc.clone();
+        doc.replace_all_button
+            .connect_clicked(move |_| replace_all_occurrences(&doc_for_replace_all_btn));
+
         // Tab switching: the window-level AI surfaces belong to
         // the document they were resolved against — switching drops them
         // (the same staleness rule as any edit), and the title follows the
@@ -1737,6 +2236,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             }
             set_instruct_status(doc, "", false);
             doc.instruct_bar.set_visible(false);
+            // The search state belonged to the outgoing document (the
+            // same staleness rule as the proposal/plan surfaces).
+            close_search(doc);
             if let Some(tab) = doc.tabs.borrow().get(num as usize).cloned() {
                 apply_editor_title(doc, tab.path.borrow().as_deref(), tab.dirty.get());
             }
@@ -1841,6 +2343,11 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         let key_upper_i = gtk::gdk::Key::from_name("I");
         let key_a = gtk::gdk::Key::from_name("a");
         let key_upper_a = gtk::gdk::Key::from_name("A");
+        let key_f = gtk::gdk::Key::from_name("f");
+        let key_upper_f = gtk::gdk::Key::from_name("F");
+        let key_h = gtk::gdk::Key::from_name("h");
+        let key_upper_h = gtk::gdk::Key::from_name("H");
+        let key_f3 = gtk::gdk::Key::from_name("F3");
         let tx_for_keys = tx.clone();
         let doc_for_keys = doc.clone();
         let key_controller = gtk::EventControllerKey::new();
@@ -1891,6 +2398,26 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     confirm_discard(&parent, dirty, move || close_tab_now(&doc_c, &tab));
                 }
                 Propagation::Stop
+            } else if control
+                && (key_f.is_some_and(|k| k == key) || key_upper_f.is_some_and(|k| k == key))
+            {
+                // Ctrl+F = search (the entry prefills from the selection).
+                open_search(&doc_for_keys, false);
+                Propagation::Stop
+            } else if control
+                && (key_h.is_some_and(|k| k == key) || key_upper_h.is_some_and(|k| k == key))
+            {
+                // Ctrl+H = search + replace (the replace field focused).
+                open_search(&doc_for_keys, true);
+                Propagation::Stop
+            } else if !control
+                && !state.contains(gtk::gdk::ModifierType::ALT_MASK)
+                && key_f3.is_some_and(|k| k == key)
+            {
+                // F3 / Shift+F3 walk the matches (wraps at both ends).
+                let forward = !state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+                move_current_match(&doc_for_keys, forward);
+                Propagation::Stop
             } else if control && key == gtk::gdk::Key::Tab {
                 // Ctrl+Tab / Ctrl+Shift+Tab cycle the tabs (wrap; the
                 // notebook also keeps its Ctrl+Page_Up/Down default).
@@ -1937,10 +2464,16 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 }
                 Propagation::Stop
             } else if key == gtk::gdk::Key::Escape {
-                // Escape rejects what is on screen: the pending proposal
-                // first, then the plan checklist. With neither, the key
-                // is the user's.
-                if doc_for_keys.proposal.borrow().is_some() {
+                // Escape closes what is on screen, topmost first: the
+                // search bar, then the pending proposal, then the plan
+                // checklist. With none of the three, the key is the user's.
+                if doc_for_keys.search_bar.is_visible() {
+                    close_search(&doc_for_keys);
+                    if let Some(tab) = current_tab(&doc_for_keys) {
+                        tab.view.grab_focus();
+                    }
+                    Propagation::Stop
+                } else if doc_for_keys.proposal.borrow().is_some() {
                     drop_proposal(&doc_for_keys);
                     Propagation::Stop
                 } else if !doc_for_keys.plan_edits.borrow().is_empty() {
@@ -2162,5 +2695,115 @@ mod tests {
             open_target(&paths, "/c.md", false),
             OpenTarget::New
         ));
+    }
+
+    #[test]
+    fn find_matches_returns_non_overlapping_character_offsets() {
+        // "aa" in "aaa": the scan is left-to-right and never overlaps —
+        // one match at 0..2; the trailing single "a" cannot form another.
+        assert_eq!(find_matches("aaa", "aa", true), vec![(0, 2)]);
+        // "aa" in "aaaa": two non-overlapping matches, never a third.
+        assert_eq!(find_matches("aaaa", "aa", true), vec![(0, 2), (2, 4)]);
+        assert_eq!(
+            find_matches("hello world hello", "hello", true),
+            vec![(0, 5), (12, 17)]
+        );
+        // A match spanning a line boundary still counts (the offsets are
+        // buffer offsets, not line-relative).
+        assert_eq!(find_matches("ab\ncd", "b\nc", true), vec![(1, 4)]);
+    }
+
+    #[test]
+    fn find_matches_is_case_insensitive_when_asked() {
+        assert_eq!(
+            find_matches("Hello HELLO hello", "hello", false),
+            vec![(0, 5), (6, 11), (12, 17)]
+        );
+        // The case-sensitive scan keeps the case exactly.
+        assert_eq!(
+            find_matches("Hello HELLO hello", "hello", true),
+            vec![(12, 17)]
+        );
+    }
+
+    #[test]
+    fn an_empty_query_never_matches() {
+        assert!(find_matches("anything", "", true).is_empty());
+        assert!(find_matches("", "", false).is_empty());
+    }
+
+    #[test]
+    fn find_matches_works_in_the_character_domain() {
+        // gtk offsets count CHARACTERS: a multibyte prefix must not shift
+        // the matches (the literals stay as \u escapes — the language
+        // audit sees no raw non-ASCII in source).
+        let text = "\u{e4}\u{f6}\u{fc} bar foo";
+        let prefix = "\u{e4}\u{f6}\u{fc} ".chars().count();
+        let matches = find_matches(text, "bar", true);
+        assert_eq!(matches, vec![(prefix, prefix + 3)]);
+        // A needle longer than the text matches nothing.
+        assert!(find_matches("ab", "abc", true).is_empty());
+    }
+
+    #[test]
+    fn replace_all_replaces_every_match_and_counts() {
+        let (text, count) = replace_all("one two one three one", "one", "1", true);
+        assert_eq!(text, "1 two 1 three 1");
+        assert_eq!(count, 3);
+        // The case-insensitive pass replaces the case variants too.
+        let (text, count) = replace_all("Ab ab AB", "ab", "x", false);
+        assert_eq!(text, "x x x");
+        assert_eq!(count, 3);
+        // An empty replacement deletes the matches (the count stays the
+        // replacements that happened).
+        let (text, count) = replace_all("a-b-c", "-", "", true);
+        assert_eq!(text, "abc");
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn replace_all_without_matches_changes_nothing() {
+        let (text, count) = replace_all("hello", "zzz", "x", true);
+        assert_eq!(text, "hello");
+        assert_eq!(count, 0);
+        // An empty query replaces nothing (the search contract).
+        let (text, count) = replace_all("hello", "", "x", true);
+        assert_eq!(text, "hello");
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn splice_at_chars_replaces_the_character_range() {
+        assert_eq!(
+            splice_at_chars("hello world", 6, 11, "there"),
+            "hello there"
+        );
+        assert_eq!(splice_at_chars("abc", 0, 3, ""), "");
+        assert_eq!(splice_at_chars("abc", 0, 0, "X"), "Xabc");
+        // Multibyte: the range counts characters, never bytes.
+        assert_eq!(
+            splice_at_chars("\u{e4}\u{f6}\u{fc} bar", 4, 7, "baz"),
+            "\u{e4}\u{f6}\u{fc} baz"
+        );
+    }
+
+    #[test]
+    fn next_current_wraps_at_both_ends() {
+        assert_eq!(next_current(0, 5, true), 1);
+        assert_eq!(next_current(4, 5, true), 0);
+        assert_eq!(next_current(0, 5, false), 4);
+        assert_eq!(next_current(2, 1, true), 0);
+        // No matches: the index stays put (nothing to navigate).
+        assert_eq!(next_current(3, 0, true), 0);
+    }
+
+    #[test]
+    fn first_match_at_or_after_finds_the_next_occurrence() {
+        let matches = vec![(0, 3), (10, 13), (25, 28)];
+        assert_eq!(first_match_at_or_after(&matches, 0), Some(0));
+        assert_eq!(first_match_at_or_after(&matches, 3), Some(1));
+        assert_eq!(first_match_at_or_after(&matches, 10), Some(1));
+        assert_eq!(first_match_at_or_after(&matches, 28), None);
+        assert_eq!(first_match_at_or_after(&[], 0), None);
     }
 }

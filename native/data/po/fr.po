@@ -353,3 +353,39 @@ msgstr "Aucun journal disponible."
 
 msgid "Enable debug logging"
 msgstr "Activer le journal de débogage"
+
+msgid "Search in document"
+msgstr "Rechercher dans le document"
+
+msgid "Find in document (Ctrl+F)"
+msgstr "Rechercher dans le document (Ctrl+F)"
+
+msgid "Match case (Aa)"
+msgstr "Respecter la casse (Aa)"
+
+msgid "Previous match (Shift+F3)"
+msgstr "Résultat précédent (Maj+F3)"
+
+msgid "Next match (F3)"
+msgstr "Résultat suivant (F3)"
+
+msgid "Close search (Esc)"
+msgstr "Fermer la recherche (Échap)"
+
+msgid "Replace with"
+msgstr "Remplacer par"
+
+msgid "Replace in document (Ctrl+H)"
+msgstr "Remplacer dans le document (Ctrl+H)"
+
+msgid "Replace"
+msgstr "Remplacer"
+
+msgid "Replace all"
+msgstr "Tout remplacer"
+
+msgid "No matches"
+msgstr "Aucun résultat"
+
+msgid "{current} of {total}"
+msgstr "{current} sur {total}"
