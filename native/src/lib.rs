@@ -23,6 +23,9 @@
 // The prompt-build module — the modular system-prompt assembly
 // (DEC-0058): the writing controls composed in the handoff §3.1 order,
 // with the no-op fence.
+// The thinking module — the DEPTH_MAP + depth hints + the thinking
+// preset table (handoff §3.2/3.3, verbatim) and the request-body
+// payload mapping (DEC-0059).
 
 pub mod ai;
 pub mod autostart;
@@ -38,6 +41,7 @@ pub mod recovery;
 pub mod render;
 pub mod settings;
 pub mod settings_win;
+pub mod thinking;
 
 use std::path::PathBuf;
 

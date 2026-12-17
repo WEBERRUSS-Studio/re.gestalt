@@ -509,3 +509,76 @@ msgstr "Die Antwort an den Cursor einfügen (deine bewusste Handlung)"
 msgid "Copy the answer to the clipboard"
 msgstr "Die Antwort in die Zwischenablage kopieren"
 
+
+msgid "Thinking"
+msgstr "Denken"
+
+msgid "Thinking controls — reasoning depth and style"
+msgstr "Denk-Steuerung — Tiefe und Stil des Reasonings"
+
+msgid "Enable thinking"
+msgstr "Denken aktivieren"
+
+msgid "Reasoning depth"
+msgstr "Reasoning-Tiefe"
+
+msgid "Thinking style"
+msgstr "Denk-Stil"
+
+msgid "Unlimited"
+msgstr "Unbegrenzt"
+
+msgid "MAX"
+msgstr "MAX"
+
+msgid "Deep"
+msgstr "Tief"
+
+msgid "Normal"
+msgstr "Normal"
+
+msgid "Quick"
+msgstr "Schnell"
+
+msgid "None"
+msgstr "Kein"
+
+msgid "Think Less"
+msgstr "Weniger denken"
+
+msgid "Think More"
+msgstr "Mehr denken"
+
+msgid "Extended Thinking"
+msgstr "Erweitertes Denken"
+
+msgid "MAX Thinking"
+msgstr "MAX-Denken"
+
+msgid "Step by Step"
+msgstr "Schritt für Schritt"
+
+msgid "Devil's Advocate"
+msgstr "Advocatus Diaboli"
+
+msgid "First Principles"
+msgstr "Erste Prinzipien"
+
+msgid "10x Hypotheses"
+msgstr "10x Hypothesen"
+
+msgid "Socratic"
+msgstr "Sokratisch"
+
+msgid "Rubber Duck"
+msgstr "Rubber Duck"
+
+msgid "Pre-Mortem"
+msgstr "Pre-Mortem"
+
+msgid "Bayesian"
+msgstr "Bayesianisch"
+
+msgid "Contrarian"
+msgstr "Konträr"
+
