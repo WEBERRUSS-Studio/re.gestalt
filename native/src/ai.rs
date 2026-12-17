@@ -1229,6 +1229,13 @@ pub struct ResolvedEdit {
     pub status: String,
     /// Byte range `[start, end)` of the `old` span — only when unique.
     pub range: Option<[usize; 2]>,
+    /// The byte ranges `[start, end)` of EVERY `old` match — only when
+    /// `ambiguous` (UX-F2: the checklist offers the user a choice
+    /// instead of a dead end; the chip names the problem, the
+    /// occurrences give the fix). Additive field: the thread store
+    /// persists plans; the contract's shape is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrences: Option<Vec<[usize; 2]>>,
     /// The per-edit diff hunks (old vs new), ready for the diff panel.
     pub diff: Vec<DiffHunk>,
 }
@@ -1305,15 +1312,21 @@ pub fn resolve_anchor(document: &str, edit: &PlannedEdit) -> ResolvedEdit {
     let anchor_hits = find_occurrences(document, &anchor);
     let old_hits = find_occurrences(document, &edit.old);
 
-    let (status, range) = if anchor_hits.len() == 1 {
+    let (status, range, occurrences) = if anchor_hits.len() == 1 {
         let start = anchor_hits[0] + edit.context_before.len();
-        ("unique", Some([start, start + edit.old.len()]))
+        ("unique", Some([start, start + edit.old.len()]), None)
     } else if old_hits.len() == 1 {
-        ("unique", Some([old_hits[0], old_hits[0] + edit.old.len()]))
+        (
+            "unique",
+            Some([old_hits[0], old_hits[0] + edit.old.len()]),
+            None,
+        )
     } else if old_hits.len() > 1 {
-        ("ambiguous", None)
+        let occurrences: Vec<[usize; 2]> =
+            old_hits.iter().map(|h| [*h, *h + edit.old.len()]).collect();
+        ("ambiguous", None, Some(occurrences))
     } else {
-        ("missing", None)
+        ("missing", None, None)
     };
 
     let diff = diff_selection(&edit.old, &edit.new);
@@ -1321,6 +1334,39 @@ pub fn resolve_anchor(document: &str, edit: &PlannedEdit) -> ResolvedEdit {
         edit: edit.clone(),
         status: status.to_string(),
         range,
+        occurrences,
+        diff,
+    }
+}
+
+/// Resolve one planned edit at a USER-CHOSEN occurrence (UX-F2): the
+/// picker's contract — the occurrence INDEX rides the user's explicit
+/// choice, but the OFFSETS re-resolve against the document the call
+/// receives (the apply-time re-resolution — never a stored range). A
+/// stale pick (the occurrence moved or vanished) answers `ambiguous`
+/// (the checklist re-resolves; the user picks again) or `missing` (the
+/// target text is gone) — never a guess.
+pub fn resolve_anchor_at(document: &str, edit: &PlannedEdit, occurrence: usize) -> ResolvedEdit {
+    let old_hits = find_occurrences(document, &edit.old);
+    let (status, range) = if old_hits.is_empty() {
+        ("missing", None)
+    } else if occurrence < old_hits.len() {
+        let start = old_hits[occurrence];
+        ("unique", Some([start, start + edit.old.len()]))
+    } else {
+        ("ambiguous", None)
+    };
+    let occurrences = if status == "ambiguous" {
+        Some(old_hits.iter().map(|h| [*h, *h + edit.old.len()]).collect())
+    } else {
+        None
+    };
+    let diff = diff_selection(&edit.old, &edit.new);
+    ResolvedEdit {
+        edit: edit.clone(),
+        status: status.to_string(),
+        range,
+        occurrences,
         diff,
     }
 }
@@ -1817,7 +1863,7 @@ mod tests {
 
     use super::{
         PLAN_ANCHOR_AMBIGUOUS, PLAN_ANCHOR_MISSING, PlannedEdit, apply_resolved, extract_edits,
-        resolve_anchor, resolve_plan,
+        resolve_anchor, resolve_anchor_at, resolve_plan,
     };
 
     fn edit(before: &str, old: &str, new: &str, after: &str) -> PlannedEdit {
@@ -1913,8 +1959,67 @@ mod tests {
         let r = resolve_anchor(doc, &e);
         assert_eq!(r.status, "ambiguous");
         assert_eq!(r.range, None);
+        // UX-F2: the ambiguous state carries EVERY occurrence range —
+        // the checklist offers the user the choice (the chip names the
+        // problem, the occurrences give the fix).
+        assert_eq!(r.occurrences, Some(vec![[4, 7], [8, 11]]));
         // The diff is still computed — the UI can SHOW what would change.
         assert!(!r.diff.is_empty());
+    }
+
+    #[test]
+    fn the_occurrence_pick_resolves_the_chosen_occurrence() {
+        // UX-F2: the user's explicit choice — occurrence index 1 of
+        // "two two" — resolves unique at the SECOND hit; applying it
+        // splices that span and nothing else.
+        let doc = "one two two three\n";
+        let e = edit("", "two", "2", "");
+        let r = resolve_anchor_at(doc, &e, 1);
+        assert_eq!(r.status, "unique");
+        let [start, end] = r.range.unwrap();
+        assert_eq!(&doc[start..end], "two");
+        assert_eq!(start, 8);
+        let out = apply_resolved(doc, &r).unwrap();
+        assert_eq!(out, "one two 2 three\n");
+    }
+
+    #[test]
+    fn the_occurrence_pick_with_a_stale_index_answers_ambiguous() {
+        // The pick outlived its list (an edit applied in between): the
+        // answer is the honest re-resolution — ambiguous with the NEW
+        // occurrence list, never a guess.
+        let doc = "one two two three\n";
+        let e = edit("", "two", "2", "");
+        let r = resolve_anchor_at(doc, &e, 5);
+        assert_eq!(r.status, "ambiguous");
+        assert_eq!(r.occurrences, Some(vec![[4, 7], [8, 11]]));
+    }
+
+    #[test]
+    fn the_occurrence_pick_with_a_vanished_target_answers_missing() {
+        let doc = "one three\n";
+        let e = edit("", "two", "2", "");
+        let r = resolve_anchor_at(doc, &e, 0);
+        assert_eq!(r.status, "missing");
+        assert_eq!(r.occurrences, None);
+    }
+
+    #[test]
+    fn the_occurrence_pick_re_resolves_against_the_current_text() {
+        // The apply-time contract: the picker takes the DOCUMENT the
+        // call receives — a stored range never rides the pick. The
+        // text changed since the list rendered (the first "two" is
+        // gone); occurrence 0 now lands on the SECOND original hit.
+        let rendered = "one two two three\n";
+        let changed = "one two three\n";
+        let e = edit("", "two", "2", "");
+        let at_render = resolve_anchor(rendered, &e);
+        assert_eq!(at_render.occurrences, Some(vec![[4, 7], [8, 11]]));
+        let r = resolve_anchor_at(changed, &e, 0);
+        assert_eq!(r.status, "unique");
+        let [start, _] = r.range.unwrap();
+        assert_eq!(start, 4); // the "two" of the CHANGED text
+        assert_eq!(&changed[start..start + 3], "two");
     }
 
     #[test]

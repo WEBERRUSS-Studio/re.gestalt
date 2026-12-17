@@ -467,6 +467,7 @@ mod tests {
             },
             status: "unique".to_string(),
             range: Some([0, old.len()]),
+            occurrences: None,
             diff: Vec::new(),
         }]
     }

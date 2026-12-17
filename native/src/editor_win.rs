@@ -2665,6 +2665,24 @@ fn status_label_text(status: &str) -> String {
     }
 }
 
+/// The 1-based line number of a byte offset (UX-F2 — the occurrence
+/// rows name WHERE the pick lands).
+fn occurrence_line(document: &str, offset: usize) -> usize {
+    document[..offset.min(document.len())].matches('\n').count() + 1
+}
+
+/// The document line carrying an offset, trimmed (UX-F2 — the
+/// occurrence rows show a snippet; the label ellipsizes the rest).
+fn occurrence_snippet(document: &str, offset: usize) -> String {
+    let offset = offset.min(document.len());
+    let line_start = document[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = document[offset..]
+        .find('\n')
+        .map(|i| offset + i)
+        .unwrap_or(document.len());
+    document[line_start..line_end].trim().to_string()
+}
+
 /// Paint the checklist (every list change re-renders — the captured row
 /// indices stay valid until the next repaint, which every change
 /// triggers). Visibility follows the rule: the instruction bar
@@ -2674,6 +2692,9 @@ fn render_plan(doc: &Rc<EditorDoc>) {
         doc.plan_items.remove(&old);
     }
     let edits = doc.plan_edits.borrow().clone();
+    // The occurrence rows name WHERE a pick lands (line + snippet) —
+    // the CURRENT text (the checklist re-resolves after every apply).
+    let document = current_text(doc).unwrap_or_default();
     for (index, resolved) in edits.iter().enumerate() {
         let item = gtk::Box::new(gtk::Orientation::Vertical, 4);
 
@@ -2696,6 +2717,54 @@ fn render_plan(doc: &Rc<EditorDoc>) {
 
         for hunk in &resolved.diff {
             item.append(&hunk_label(hunk));
+        }
+
+        // UX-F2: an ambiguous edit is not a dead end — the chip names
+        // the problem, the occurrences give the fix: one row per
+        // occurrence (line + snippet), the user's explicit choice
+        // applies it (apply-time re-resolution — the pick never
+        // carries a stored range).
+        if resolved.status == "ambiguous"
+            && let Some(occurrences) = &resolved.occurrences
+        {
+            let prompt = gtk::Label::new(None);
+            i18n::label_fmt(
+                &prompt,
+                "{count} occurrences — choose one",
+                vec![("count".to_string(), occurrences.len().to_string())],
+            );
+            prompt.set_xalign(0.0);
+            prompt.add_css_class("dim-label");
+            item.append(&prompt);
+            for (occ_index, range) in occurrences.iter().enumerate() {
+                let occ = gtk::Button::new();
+                occ.add_css_class("flat");
+                let occ_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let line_label = gtk::Label::new(None);
+                i18n::label_fmt(
+                    &line_label,
+                    "Line {line}",
+                    vec![(
+                        "line".to_string(),
+                        occurrence_line(&document, range[0]).to_string(),
+                    )],
+                );
+                line_label.add_css_class("monospace");
+                let snippet = gtk::Label::new(Some(&occurrence_snippet(&document, range[0])));
+                snippet.set_xalign(0.0);
+                snippet.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                snippet.add_css_class("monospace");
+                snippet.add_css_class("dim-label");
+                occ_box.append(&line_label);
+                occ_box.append(&snippet);
+                occ.set_child(Some(&occ_box));
+                i18n::tooltip(&occ, "Apply this edit at this occurrence");
+                let doc_for_occ = doc.clone();
+                occ.connect_clicked(move |_| {
+                    accept_plan_edit_at(&doc_for_occ, index, occ_index);
+                });
+                item.append(&occ);
+            }
         }
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -3262,6 +3331,61 @@ fn accept_plan_edit(doc: &Rc<EditorDoc>, index: usize) {
     set_plan_status(doc, "", false);
     render_plan(doc);
     eprintln!("[re-gestalt] editor: plan edit {index} applied, anchors re-resolved");
+}
+
+/// Apply an ambiguous edit at the user's CHOSEN occurrence (UX-F2):
+/// the picker is the ambiguous edit's fix — the chip names the problem,
+/// the occurrence rows give the choice. The apply-time contract holds:
+/// the offsets RE-RESOLVE against the current text (never the stored
+/// list); a stale pick refuses honestly and the checklist re-resolves.
+fn accept_plan_edit_at(doc: &Rc<EditorDoc>, index: usize, occurrence: usize) {
+    let edits = doc.plan_edits.borrow().clone();
+    let Some(target) = edits.get(index) else {
+        return;
+    };
+    // The picker belongs to the AMBIGUOUS edits — the unique accept
+    // path stays the resolver's own.
+    if target.status != "ambiguous" {
+        return;
+    }
+    let document = match current_text(doc) {
+        Some(document) => document,
+        None => return,
+    };
+    let resolved = ai::resolve_anchor_at(&document, &target.edit, occurrence);
+    let next = match ai::apply_resolved(&document, &resolved) {
+        Ok(next) => next,
+        Err(e) => {
+            // The pick is stale (the occurrence moved or vanished) —
+            // name it, change nothing, re-resolve the list.
+            eprintln!("[re-gestalt] editor: occurrence pick refused: {e}");
+            set_plan_status(doc, &e, true);
+            let anchors: Vec<ai::PlannedEdit> = edits.iter().map(|r| r.edit.clone()).collect();
+            *doc.plan_edits.borrow_mut() = ai::resolve_plan(&document, &anchors);
+            render_plan(doc);
+            return;
+        }
+    };
+    write_document_text(doc, &next);
+    // UX-07: applying a plan's edit IS the plan's acceptance — the
+    // thread's latest plan turn records it.
+    record_plan_applied(doc);
+    let rest: Vec<ai::PlannedEdit> = edits
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != index)
+        .map(|(_, e)| e.edit.clone())
+        .collect();
+    *doc.plan_edits.borrow_mut() = if rest.is_empty() {
+        Vec::new()
+    } else {
+        ai::resolve_plan(&next, &rest)
+    };
+    set_plan_status(doc, "", false);
+    render_plan(doc);
+    eprintln!(
+        "[re-gestalt] editor: plan edit {index} applied at occurrence {occurrence}, anchors re-resolved"
+    );
 }
 
 /// Apply all UNIQUE edits (unclear ones stay in the checklist for the
@@ -5407,5 +5531,31 @@ mod tests {
         assert!(with.contains("after"));
         let without = chat_context(None, "the whole document");
         assert_eq!(without, "the whole document");
+    }
+
+    // --- UX-F2: the occurrence rows' pure decisions. ---
+
+    #[test]
+    fn the_occurrence_line_numbers_the_offset() {
+        let doc = "first\nsecond\nthird\n";
+        // "first\n" = 0..6, "second\n" = 6..13, "third\n" = 13..19;
+        // the newlines sit at 5, 12, 18.
+        assert_eq!(occurrence_line(doc, 0), 1);
+        assert_eq!(occurrence_line(doc, 6), 2); // "second" starts at 6
+        assert_eq!(occurrence_line(doc, 12), 2); // the newline after "second"
+        assert_eq!(occurrence_line(doc, 13), 3); // "third" starts at 13
+        // The tail (past the final newline) is the empty line 4 —
+        // honest, though occurrences never land there.
+        assert_eq!(occurrence_line(doc, doc.len()), 4);
+    }
+
+    #[test]
+    fn the_occurrence_snippet_carries_the_line_trimmed() {
+        let doc = "first\n  indented line  \nthird\n";
+        assert_eq!(occurrence_snippet(doc, 0), "first");
+        assert_eq!(occurrence_snippet(doc, 8), "indented line");
+        assert_eq!(occurrence_snippet(doc, 25), "third");
+        // The tail offset carries the empty line — honest.
+        assert_eq!(occurrence_snippet(doc, doc.len()), "");
     }
 }

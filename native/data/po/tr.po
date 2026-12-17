@@ -491,3 +491,12 @@ msgstr "Yanıtsız"
 msgid "{model} · {outcome}"
 msgstr "{model} · {outcome}"
 
+msgid "Line {line}"
+msgstr "Satır {line}"
+
+msgid "{count} occurrences — choose one"
+msgstr "{count} eşleşme — birini seçin"
+
+msgid "Apply this edit at this occurrence"
+msgstr "Bu düzenlemeyi bu eşleşmede uygula"
+
