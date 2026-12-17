@@ -419,3 +419,6 @@ msgstr "Conserve une copie temporaire des documents non enregistrés dans le dos
 
 msgid "Ask the assistant (Ctrl+Shift+A)"
 msgstr "Demander à l'assistant (Ctrl+Maj+A)"
+
+msgid "Select text first — or use Plan mode for the whole document"
+msgstr "Sélectionnez d'abord du texte — ou utilisez le mode Plan pour l'ensemble du document"

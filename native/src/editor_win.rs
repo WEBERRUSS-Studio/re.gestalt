@@ -812,6 +812,17 @@ fn handoff_choice(selection: Option<&str>, whole: &str) -> String {
     }
 }
 
+/// The instruct gate (UX-02; audit F04; pure): a selection counts only
+/// when it SPANS text — a collapsed one (or none) is the no-selection
+/// case, and the bar says so instead of dying silently. The offsets are
+/// gtk buffer iteration offsets (the character domain); the gate decides
+/// reach, the caller cuts the window.
+fn instruct_gate(selection: Option<(i32, i32)>) -> Option<(usize, usize)> {
+    selection
+        .filter(|&(start, end)| end > start)
+        .map(|(start, end)| (start as usize, end as usize))
+}
+
 /// The assistant handoff (NR-44): the current selection — or the whole
 /// document without one — rides to the assistant window as an explicit
 /// text source. NO clipboard round-trip (DEC-0054: the freshness rule
@@ -2832,11 +2843,23 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 None => return,
             };
             let tab_index = doc.notebook.page_num(&tab.page);
-            let (sel_start, sel_end) = match tab.buffer.selection_bounds() {
-                Some((s, e)) if e.offset() > s.offset() => {
-                    (s.offset() as usize, e.offset() as usize)
+            // The selection gate (UX-02): a collapsed selection or none
+            // is the no-selection case — the status line says so instead
+            // of the round dying silently (the audit's F04 dead end).
+            let sel_offsets = tab
+                .buffer
+                .selection_bounds()
+                .map(|(s, e)| (s.offset(), e.offset()));
+            let (sel_start, sel_end) = match instruct_gate(sel_offsets) {
+                Some((s, e)) => (s, e),
+                None => {
+                    set_instruct_status(
+                        doc,
+                        "Select text first \u{2014} or use Plan mode for the whole document",
+                        true,
+                    );
+                    return;
                 }
-                _ => return, // no selection: the bar could not be shown anyway
             };
             let chars: Vec<char> = buffer_text(&tab.buffer).chars().collect();
             if sel_end > chars.len() {
@@ -3407,6 +3430,31 @@ mod tests {
         // no selection (the caller never even reaches handoff_choice
         // with a collapsed range — this pins the decision either way).
         assert_eq!(handoff_choice(Some(""), "whole doc"), "whole doc");
+    }
+
+    #[test]
+    fn the_instruct_gate_lets_a_spanning_selection_through() {
+        // A selection that spans text reaches the round (UX-02).
+        assert_eq!(instruct_gate(Some((2, 7))), Some((2, 7)));
+    }
+
+    #[test]
+    fn the_instruct_gate_treats_a_collapsed_selection_as_no_selection() {
+        // The collapsed edge (the audit's F04): start == end spans
+        // nothing — the gate returns None, the caller shows the message.
+        assert_eq!(instruct_gate(Some((3, 3))), None);
+    }
+
+    #[test]
+    fn the_instruct_gate_treats_no_selection_as_no_selection() {
+        assert_eq!(instruct_gate(None), None);
+    }
+
+    #[test]
+    fn the_instruct_gate_rejects_a_reversed_range() {
+        // end < start is not a valid span (defensive — the buffer never
+        // yields one, but the gate pins the contract).
+        assert_eq!(instruct_gate(Some((7, 2))), None);
     }
 
     #[test]

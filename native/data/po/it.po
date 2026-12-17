@@ -419,3 +419,6 @@ msgstr "Mantiene un'istantanea a breve termine dei documenti non salvati nella c
 
 msgid "Ask the assistant (Ctrl+Shift+A)"
 msgstr "Chiedi all'assistente (Ctrl+Shift+A)"
+
+msgid "Select text first — or use Plan mode for the whole document"
+msgstr "Seleziona prima il testo — oppure usa la modalità Piano per l'intero documento"
