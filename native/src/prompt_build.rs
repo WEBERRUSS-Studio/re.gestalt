@@ -262,6 +262,22 @@ mod tests {
     }
 
     #[test]
+    fn budgeted_contract_uses_the_existing_prompt_slot() {
+        let sel = PromptSelections {
+            contract: Some(
+                crate::contracts::shorten_contract()
+                    .with_budget(crate::contracts::ChangeBudget::Minimal),
+            ),
+            ..Default::default()
+        };
+        let ins = instructions(&sel);
+        assert_eq!(ins.len(), 1);
+        assert!(ins[0].starts_with("Contract: Shorten the selected text"));
+        assert!(ins[0].contains("Change budget (Minimal)"));
+        assert!(!ins[0].contains("semantic distance"));
+    }
+
+    #[test]
     fn thinking_slots_are_gated_by_the_toggle() {
         // §3.1: the depth hint and the thinking preset inject ONLY when
         // thinking is enabled — with the toggle off both stay out even

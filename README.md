@@ -59,6 +59,21 @@ are labeled **Intent — not verified** rather than passed. The report appears
 in the diff and in the recorded conversation; accepting the proposal remains
 the user's explicit act.
 
+The contract picker also has a **Change budget** control:
+
+- **Minimal** preserves paragraph order and sentence structure, with minimal
+  stylistic changes.
+- **Moderate** preserves paragraph order, allows limited sentence restructuring,
+  and keeps stylistic changes moderate.
+- **Radical** allows paragraph reordering and sentence restructuring, with broad
+  stylistic changes.
+
+All three retain the contract's core-statement, no-new-claims, and tone
+intentions. The budget is a UX label, not a measured semantic-distance value;
+its rules and prompt text travel through the same contract and report path, and
+the level-specific rules remain labeled **Intent — not verified** rather than
+passed. Existing protected-content rules remain in force.
+
 Nothing the AI produces touches the document by itself: every edit arrives as
 a **proposal → diff → accept/reject**, each tab keeps its own pending
 proposal when you switch away, and a question answer enters the text only

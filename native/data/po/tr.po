@@ -786,3 +786,45 @@ msgstr "Yeni iddia incelemesi gerekli — bu bir amaçtır, doğrulanmış bir k
 msgid "Tone review required — this is an intention, not a verified check."
 msgstr "Ton incelemesi gerekli — bu bir amaçtır, doğrulanmış bir kontrol değildir."
 
+msgid "Change budget"
+msgstr "Değişim bütçesi"
+
+msgid "UX abstraction over concrete contract rules; not a measured semantic distance"
+msgstr "Somut sözleşme kuralları üzerinde UX soyutlaması; ölçülmüş anlamsal mesafe değildir"
+
+msgid "Minimal"
+msgstr "Minimum"
+
+msgid "Moderate"
+msgstr "Orta"
+
+msgid "Radical"
+msgstr "Köklü"
+
+msgid "Paragraph order preserved"
+msgstr "Paragraf sırası korunmalı"
+
+msgid "Sentence structure preserved"
+msgstr "Cümle yapısı korunmalı"
+
+msgid "Minimal stylistic changes"
+msgstr "Minimum üslup değişiklikleri"
+
+msgid "Limited sentence restructuring"
+msgstr "Sınırlı cümle yeniden yapılandırması"
+
+msgid "Moderate stylistic changes"
+msgstr "Orta düzeyde üslup değişiklikleri"
+
+msgid "Paragraph reordering allowed"
+msgstr "Paragraf yeniden sıralamasına izin verilir"
+
+msgid "Sentence restructuring allowed"
+msgstr "Cümle yeniden yapılandırmasına izin verilir"
+
+msgid "Broad stylistic changes"
+msgstr "Kapsamlı üslup değişiklikleri"
+
+msgid "Budget rule review required — this is an intention, not a verified check."
+msgstr "Bütçe kuralı incelemesi gerekli — bu bir niyettir, doğrulanmış bir kontrol değildir."
+

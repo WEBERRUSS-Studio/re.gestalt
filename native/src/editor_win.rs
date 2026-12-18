@@ -739,6 +739,9 @@ pub struct EditorDoc {
     /// The transformation contract index (AW-08): 0 = None; 1 = the
     /// shorten contract. Later intent actions use the same contract list.
     contract: Rc<Cell<usize>>,
+    /// The semantic change budget index (AW-09): 0 = Minimal, 1 = Moderate,
+    /// 2 = Radical. It is applied only when a contract is selected.
+    budget: Rc<Cell<usize>>,
     // --- Plan mode: whole-document edits with anchored
     // resolution; the checklist re-resolves after every apply, stale
     // anchors stay unclear. ---
@@ -2569,6 +2572,13 @@ fn append_contract_report(parent: &gtk::Box, report: &contracts::ContractReport)
     contract_name.set_xalign(0.0);
     contract_name.add_css_class("dim-label");
     parent.append(&contract_name);
+    if let Some(budget) = report.budget {
+        let budget_label = gtk::Label::new(None);
+        i18n::label(&budget_label, budget.name());
+        budget_label.set_xalign(0.0);
+        budget_label.add_css_class("dim-label");
+        parent.append(&budget_label);
+    }
     for result in contract_report_rows(report) {
         let status_msgid = match result.status {
             RuleStatus::Passed => i18n::msgid("Passed"),
@@ -3901,6 +3911,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             textart: Rc::new(Cell::new(0)),
             tone: Rc::new(Cell::new(0)),
             contract: Rc::new(Cell::new(0)),
+            budget: Rc::new(Cell::new(1)),
         });
 
         // The struct-built action buttons carry their translated,
@@ -4515,6 +4526,26 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             }) as Rc<dyn Fn(usize)>;
             add_toggle_group(&contract_box, &msgs, 0, pick);
         }
+        {
+            let budget_label = gtk::Label::new(None);
+            i18n::label(&budget_label, "Change budget");
+            i18n::tooltip(
+                &budget_label,
+                "UX abstraction over concrete contract rules; not a measured semantic distance",
+            );
+            budget_label.add_css_class("heading");
+            budget_label.set_halign(gtk::Align::Start);
+            contract_box.append(&budget_label);
+            let msgs: Vec<String> = contracts::ChangeBudget::ALL
+                .into_iter()
+                .map(|budget| budget.name().to_string())
+                .collect();
+            let budget_state = doc.budget.clone();
+            let pick = Rc::new(move |i: usize| {
+                budget_state.set(i);
+            }) as Rc<dyn Fn(usize)>;
+            add_toggle_group(&contract_box, &msgs, 1, pick);
+        }
         contract_popover.set_child(Some(&contract_box));
         contract_button.set_popover(Some(&contract_popover));
         header.pack_end(&contract_button);
@@ -5045,7 +5076,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // contract belongs to this targeted edit round only; plan and
             // question rounds do not silently inherit an unvalidated one.
             let mut selections = round_selections(doc);
-            selections.contract = contracts::contract_at(doc.contract.get());
+            let budget = contracts::change_budget_at(doc.budget.get());
+            selections.contract = contracts::contract_at(doc.contract.get())
+                .map(|contract| contract.with_budget(budget));
             relm4::spawn(async move {
                 let outcome = ai::propose_edit_stream(
                     &config,
