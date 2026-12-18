@@ -26,6 +26,7 @@ use futures_util::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::contracts::{self, ContractReport};
 use crate::prompt_build::{self, PromptSelections};
 use crate::sampling::{self, SamplingParams};
 use crate::thinking;
@@ -757,6 +758,10 @@ pub struct WordSpan {
 pub struct EditProposal {
     pub replacement: String,
     pub diff: Vec<DiffHunk>,
+    /// The contract validation report, when a contract was selected.
+    /// Additive and optional so old thread files still deserialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_report: Option<ContractReport>,
 }
 
 /// Error code the UI maps to its `invalid_edit_response` case.
@@ -1269,6 +1274,22 @@ fn edit_messages(
     ]
 }
 
+/// Build the proposal and its contract report in one pure step. Keeping
+/// this separate from transport makes the violation-surfacing contract
+/// testable without a network or a display.
+fn edit_proposal(sel: &PromptSelections, selection: &str, replacement: String) -> EditProposal {
+    let diff = diff_selection(selection, &replacement);
+    let contract_report = sel
+        .contract
+        .as_ref()
+        .map(|contract| contracts::validate(contract, selection, &replacement));
+    EditProposal {
+        replacement,
+        diff,
+        contract_report,
+    }
+}
+
 /// The edit contract. `selection` is the text the user
 /// marked in the editor, `before`/`after` its surrounding context (the
 /// window the UI sends), `instruction` the user's request. Returns
@@ -1310,15 +1331,15 @@ pub async fn propose_edit_stream(
     let raw = chat_raw(config, sel, messages, delta_tx.as_ref()).await?;
 
     let replacement = extract_replacement(&raw)?;
-    let diff = diff_selection(selection, &replacement);
+    let proposal = edit_proposal(sel, selection, replacement);
     eprintln!(
         "[re-gestalt] ai: edit proposal ok: {} -> {} chars, {} hunks in {:?}",
         selection.len(),
-        replacement.len(),
-        diff.len(),
+        proposal.replacement.len(),
+        proposal.diff.len(),
         started.elapsed()
     );
-    Ok(EditProposal { replacement, diff })
+    Ok(proposal)
 }
 
 // ---------------------------------------------------------------------------
@@ -1645,9 +1666,9 @@ mod tests {
     use super::{
         AIConfig, CHAT_SYSTEM_PROMPT, ChatRequest, ChatResponse, EDIT_SYSTEM_PROMPT,
         INVALID_EDIT_RESPONSE, PLAN_SYSTEM_PROMPT, PromptSelections, StreamAccumulator,
-        build_api_url, chat_messages, diff_selection, edit_messages, extract_replacement,
-        plan_messages, raw_content_of, sampling, sampling_body, sanitize_ai_params,
-        strip_thinking_tags, thinking, word_spans,
+        build_api_url, chat_messages, diff_selection, edit_messages, edit_proposal,
+        extract_replacement, plan_messages, raw_content_of, sampling, sampling_body,
+        sanitize_ai_params, strip_thinking_tags, thinking, word_spans,
     };
     use crate::thinking::ThinkingDepth;
 
@@ -2369,6 +2390,26 @@ mod tests {
                 .contains("Selected text:\n---\nsel\n---")
         );
         assert!(!messages[1].content.contains("Writing controls"));
+    }
+
+    #[test]
+    fn edit_proposal_carries_the_contract_report_and_violations() {
+        let sel = PromptSelections {
+            contract: Some(crate::contracts::shorten_contract()),
+            ..Default::default()
+        };
+        let proposal = edit_proposal(&sel, "Value 1 and more text.", "Value 2".to_string());
+        let report = proposal.contract_report.unwrap();
+        assert_eq!(report.contract_id, "shorten-25");
+        assert!(report.has_violations());
+        assert!(report.rules.iter().any(|rule| {
+            rule.rule_id == "numbers-verbatim"
+                && rule.status == crate::contracts::RuleStatus::Violated
+        }));
+        assert!(report.rules.iter().any(|rule| {
+            rule.rule_id == "tone-preserved"
+                && rule.status == crate::contracts::RuleStatus::IntentNotVerified
+        }));
     }
 
     #[test]

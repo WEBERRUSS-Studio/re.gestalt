@@ -50,6 +50,15 @@ active one) and the taboo words — each entry with its reason and
 replacement, stored in your config directory and injected as negative
 constraints.
 
+An **Edit contract** adds a transformation contract to a targeted edit round.
+The first contract, **Shorten (~25%)**, asks for a measured length reduction
+while preserving protected content. Its report distinguishes mechanical
+checks (numbers, quoted passages and character-length target) from semantic
+intentions such as core statements, proper names, new claims and tone, which
+are labeled **Intent — not verified** rather than passed. The report appears
+in the diff and in the recorded conversation; accepting the proposal remains
+the user's explicit act.
+
 Nothing the AI produces touches the document by itself: every edit arrives as
 a **proposal → diff → accept/reject**, each tab keeps its own pending
 proposal when you switch away, and a question answer enters the text only

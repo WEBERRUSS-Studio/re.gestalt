@@ -37,6 +37,7 @@ use adw::prelude::*;
 use gtk4::glib::Propagation;
 
 use crate::ai;
+use crate::contracts::{self, RuleStatus};
 use crate::editor;
 use crate::history::{self, Outcome};
 use crate::i18n;
@@ -735,6 +736,9 @@ pub struct EditorDoc {
     /// 1.. map onto the store's sorted tone list. The Style button's
     /// label carries the ACTIVE target (1–2 words, handoff §2A).
     tone: Rc<Cell<usize>>,
+    /// The transformation contract index (AW-08): 0 = None; 1 = the
+    /// shorten contract. Later intent actions use the same contract list.
+    contract: Rc<Cell<usize>>,
     // --- Plan mode: whole-document edits with anchored
     // resolution; the checklist re-resolves after every apply, stale
     // anchors stay unclear. ---
@@ -2546,13 +2550,74 @@ fn hunk_label(hunk: &ai::DiffHunk) -> gtk::Label {
     label
 }
 
-/// Paint the proposal's hunks.
+/// The rows a contract report contributes to a result surface. Keeping
+/// this pure makes the violation-surfacing contract testable without GTK.
+fn contract_report_rows(report: &contracts::ContractReport) -> Vec<&contracts::RuleResult> {
+    report.rules.iter().collect()
+}
+
+/// Append the complete report, including every violated and unverified
+/// rule, to a diff or recorded-turn surface.
+fn append_contract_report(parent: &gtk::Box, report: &contracts::ContractReport) {
+    let heading = gtk::Label::new(None);
+    i18n::label(&heading, "Contract validation");
+    heading.set_xalign(0.0);
+    heading.add_css_class("heading");
+    parent.append(&heading);
+    let contract_name = gtk::Label::new(None);
+    i18n::label(&contract_name, &report.contract_name);
+    contract_name.set_xalign(0.0);
+    contract_name.add_css_class("dim-label");
+    parent.append(&contract_name);
+    for result in contract_report_rows(report) {
+        let status_msgid = match result.status {
+            RuleStatus::Passed => i18n::msgid("Passed"),
+            RuleStatus::Violated => i18n::msgid("Violated"),
+            RuleStatus::IntentNotVerified => i18n::msgid("Intent \u{2014} not verified"),
+        };
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let rule_label = gtk::Label::new(None);
+        i18n::label(&rule_label, &result.label);
+        rule_label.set_xalign(0.0);
+        rule_label.set_hexpand(true);
+        rule_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        rule_label.set_selectable(true);
+        head.append(&rule_label);
+        let status_label = gtk::Label::new(None);
+        i18n::label(&status_label, status_msgid);
+        status_label.add_css_class(match result.status {
+            RuleStatus::Passed => "success",
+            RuleStatus::Violated => "error",
+            RuleStatus::IntentNotVerified => "dim-label",
+        });
+        head.append(&status_label);
+        row.append(&head);
+        let detail_label = gtk::Label::new(None);
+        let args: Vec<(String, String)> = result
+            .detail_args
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        i18n::label_fmt(&detail_label, &result.detail, args);
+        detail_label.set_xalign(0.0);
+        detail_label.set_wrap(true);
+        detail_label.set_selectable(true);
+        row.append(&detail_label);
+        parent.append(&row);
+    }
+}
+
+/// Paint the proposal's hunks and its validation report.
 fn render_diff(doc: &EditorDoc, proposal: &PendingProposal) {
     while let Some(old) = doc.diff_rows.first_child() {
         doc.diff_rows.remove(&old);
     }
     for hunk in &proposal.proposal.diff {
         doc.diff_rows.append(&hunk_label(hunk));
+    }
+    if let Some(report) = &proposal.proposal.contract_report {
+        append_contract_report(&doc.diff_rows, report);
     }
 }
 
@@ -3279,6 +3344,9 @@ fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn) {
                 for hunk in &proposal.diff {
                     doc.thread_detail.append(&hunk_label(hunk));
                 }
+                if let Some(report) = &proposal.contract_report {
+                    append_contract_report(&doc.thread_detail, report);
+                }
             }
         }
         Some(history::ResultShape::Plan) => {
@@ -3832,6 +3900,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             presentation: Rc::new(Cell::new(0)),
             textart: Rc::new(Cell::new(0)),
             tone: Rc::new(Cell::new(0)),
+            contract: Rc::new(Cell::new(0)),
         });
 
         // The struct-built action buttons carry their translated,
@@ -4415,6 +4484,41 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         style_button.set_popover(Some(&style_popover));
         header.pack_end(&style_button);
 
+        // The transformation contract picker (AW-08): index 0 is the
+        // explicit None choice; every later choice is a contract from the
+        // same list, never a parallel prompt path.
+        let contract_button = gtk::MenuButton::new();
+        contract_button.set_label(&i18n::tr("Edit contract"));
+        i18n::tooltip(
+            &contract_button,
+            "Transformation contract and validator rules for a targeted edit",
+        );
+        let contract_popover = gtk::Popover::new();
+        contract_popover.set_has_arrow(true);
+        let contract_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        contract_box.set_margin_top(10);
+        contract_box.set_margin_bottom(10);
+        contract_box.set_margin_start(12);
+        contract_box.set_margin_end(12);
+        let contract_label = gtk::Label::new(None);
+        i18n::label(&contract_label, "Edit contract");
+        contract_label.add_css_class("heading");
+        contract_label.set_halign(gtk::Align::Start);
+        contract_box.append(&contract_label);
+        {
+            let choices = contracts::contract_choices();
+            let mut msgs: Vec<String> = vec![i18n::msgid("None").to_string()];
+            msgs.extend(choices.iter().map(|choice| choice.name.clone()));
+            let contract_state = doc.contract.clone();
+            let pick = Rc::new(move |i: usize| {
+                contract_state.set(i);
+            }) as Rc<dyn Fn(usize)>;
+            add_toggle_group(&contract_box, &msgs, 0, pick);
+        }
+        contract_popover.set_child(Some(&contract_box));
+        contract_button.set_popover(Some(&contract_popover));
+        header.pack_end(&contract_button);
+
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
 
@@ -4937,8 +5041,11 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // Stream the suggestion live into the preview.
             let delta_tx = idelta_for_propose.clone();
             // The thinking controls (AW-04): the round reads the state
-            // at send time (owned — no borrow across await).
-            let selections = round_selections(doc);
+            // at send time (owned — no borrow across await). The edit
+            // contract belongs to this targeted edit round only; plan and
+            // question rounds do not silently inherit an unvalidated one.
+            let mut selections = round_selections(doc);
+            selections.contract = contracts::contract_at(doc.contract.get());
             relm4::spawn(async move {
                 let outcome = ai::propose_edit_stream(
                     &config,
@@ -5610,6 +5717,25 @@ pub fn editor_window(state: &EditorState) -> Option<adw::ApplicationWindow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contract_validation_rows_include_every_violation() {
+        let report = contracts::validate(
+            &contracts::shorten_contract(),
+            "Value 1 and more text.",
+            "Value 2",
+        );
+        let rows = contract_report_rows(&report);
+        assert_eq!(rows.len(), report.rules.len());
+        assert!(
+            rows.iter()
+                .any(|row| row.rule_id == "numbers-verbatim" && row.status == RuleStatus::Violated)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.status == RuleStatus::IntentNotVerified)
+        );
+    }
 
     #[test]
     fn the_handoff_choice_gives_the_selection_the_priority() {

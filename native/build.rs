@@ -120,6 +120,9 @@ fn main() {
         .arg("--keyword=group_title:2")
         .arg("--keyword=dialog_title:2")
         .arg("--keyword=msgid:1")
+        .arg("--keyword=rule:2")
+        .arg("--keyword=result:3")
+        .arg("--keyword=semantic_result:2")
         .arg("-o")
         .arg(&pot);
     for file in [
@@ -128,6 +131,7 @@ fn main() {
         "src/settings_win.rs",
         "src/logger.rs",
         "src/profiles.rs",
+        "src/contracts.rs",
     ] {
         // Re-run the extraction when a UI source changes (the pot feeds
         // the coverage test).

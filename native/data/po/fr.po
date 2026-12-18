@@ -708,3 +708,81 @@ msgstr "Concis"
 msgid "Diplomatic"
 msgstr "Diplomatique"
 
+msgid "Contract validation"
+msgstr "Validation du contrat"
+
+msgid "Passed"
+msgstr "Réussi"
+
+msgid "Violated"
+msgstr "Non respecté"
+
+msgid "Intent — not verified"
+msgstr "Intention — non vérifiée"
+
+msgid "Edit contract"
+msgstr "Contrat de modification"
+
+msgid "Transformation contract and validator rules for a targeted edit"
+msgstr "Contrat de transformation et règles de validation pour une modification ciblée"
+
+msgid "Shorten (~25%)"
+msgstr "Raccourcir (~25 %)"
+
+msgid "Numbers preserved"
+msgstr "Nombres préservés"
+
+msgid "Proper names preserved"
+msgstr "Noms propres préservés"
+
+msgid "Quoted passages preserved"
+msgstr "Passages cités préservés"
+
+msgid "Length target met"
+msgstr "Objectif de longueur atteint"
+
+msgid "Core statements preserved"
+msgstr "Énoncés essentiels préservés"
+
+msgid "No new claims"
+msgstr "Aucune nouvelle affirmation"
+
+msgid "Tone preserved"
+msgstr "Ton préservé"
+
+msgid "Number tokens are unchanged."
+msgstr "Les nombres sont inchangés."
+
+msgid "Number tokens changed — before: [{before}]; after: [{after}]."
+msgstr "Nombres modifiés — avant : [{before}] ; après : [{after}]."
+
+msgid "Quoted passages are unchanged."
+msgstr "Les passages cités sont inchangés."
+
+msgid "Quoted passages changed — before: [{before}]; after: [{after}]."
+msgstr "Passages cités modifiés — avant : [{before}] ; après : [{after}]."
+
+msgid "Length target met (empty text)."
+msgstr "Objectif de longueur atteint (texte vide)."
+
+msgid "Length target cannot be met from empty text."
+msgstr "L'objectif de longueur ne peut pas être atteint à partir d'un texte vide."
+
+msgid "Length ratio {ratio}% is within the target {target}% ± {tolerance} percentage points."
+msgstr "Le ratio de longueur {ratio}% est dans la cible {target}% ± {tolerance} points de pourcentage."
+
+msgid "Length ratio {ratio}% is outside the target {target}% ± {tolerance} percentage points."
+msgstr "Le ratio de longueur {ratio}% est hors de la cible {target}% ± {tolerance} points de pourcentage."
+
+msgid "Proper-name review required — this is an intention, not a verified check."
+msgstr "Vérification des noms propres requise — il s'agit d'une intention, pas d'une vérification."
+
+msgid "Core-statement review required — this is an intention, not a verified check."
+msgstr "Vérification des énoncés essentiels requise — il s'agit d'une intention, pas d'une vérification."
+
+msgid "New-claim review required — this is an intention, not a verified check."
+msgstr "Vérification des nouvelles affirmations requise — il s'agit d'une intention, pas d'une vérification."
+
+msgid "Tone review required — this is an intention, not a verified check."
+msgstr "Vérification du ton requise — il s'agit d'une intention, pas d'une vérification."
+
