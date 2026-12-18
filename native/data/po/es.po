@@ -786,3 +786,45 @@ msgstr "Revisión de afirmaciones nuevas requerida — es una intención, no una
 msgid "Tone review required — this is an intention, not a verified check."
 msgstr "Revisión del tono requerida — es una intención, no una comprobación verificada."
 
+msgid "Change budget"
+msgstr "Presupuesto de cambio"
+
+msgid "UX abstraction over concrete contract rules; not a measured semantic distance"
+msgstr "Abstracción de UX sobre reglas concretas del contrato; no es una distancia semántica medida"
+
+msgid "Minimal"
+msgstr "Mínimo"
+
+msgid "Moderate"
+msgstr "Moderado"
+
+msgid "Radical"
+msgstr "Radical"
+
+msgid "Paragraph order preserved"
+msgstr "Orden de párrafos preservado"
+
+msgid "Sentence structure preserved"
+msgstr "Estructura de la oración preservada"
+
+msgid "Minimal stylistic changes"
+msgstr "Cambios estilísticos mínimos"
+
+msgid "Limited sentence restructuring"
+msgstr "Reestructuración de oraciones limitada"
+
+msgid "Moderate stylistic changes"
+msgstr "Cambios estilísticos moderados"
+
+msgid "Paragraph reordering allowed"
+msgstr "Reordenamiento de párrafos permitido"
+
+msgid "Sentence restructuring allowed"
+msgstr "Reestructuración de oraciones permitida"
+
+msgid "Broad stylistic changes"
+msgstr "Cambios estilísticos amplios"
+
+msgid "Budget rule review required — this is an intention, not a verified check."
+msgstr "Revisión de la regla de presupuesto requerida — es una intención, no una comprobación verificada."
+

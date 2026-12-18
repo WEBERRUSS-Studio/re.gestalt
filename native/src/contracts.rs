@@ -21,10 +21,15 @@ pub enum RuleKind {
     NumbersVerbatim,
     ProperNamesVerbatim,
     QuotesVerbatim,
-    LengthTarget { target_ratio: f64, tolerance: f64 },
+    LengthTarget {
+        target_ratio: f64,
+        tolerance: f64,
+    },
     CoreStatementsPreserved,
     NoNewClaims,
     TonePreserved,
+    /// A budget permission or restriction that cannot be proved mechanically.
+    BudgetIntent,
 }
 
 /// One rule in a contract. `label` is an English msgid; `id` is stable
@@ -43,6 +48,158 @@ pub struct Contract {
     pub name: String,
     pub prompt: String,
     pub rules: Vec<Rule>,
+    /// The optional UX budget applied to this contract (AW-09).
+    pub budget: Option<ChangeBudget>,
+}
+
+/// The semantic change budget is a label for a concrete rule set, never a
+/// measured semantic-distance value (DEC-0061).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeBudget {
+    Minimal,
+    #[default]
+    Moderate,
+    Radical,
+}
+
+impl ChangeBudget {
+    pub const ALL: [Self; 3] = [Self::Minimal, Self::Moderate, Self::Radical];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Minimal => i18n::msgid("Minimal"),
+            Self::Moderate => i18n::msgid("Moderate"),
+            Self::Radical => i18n::msgid("Radical"),
+        }
+    }
+
+    /// Concrete instructions derived from the same rule set. This is part of
+    /// the contract prompt, not a second prompt architecture.
+    pub fn prompt(self) -> &'static str {
+        match self {
+            Self::Minimal => {
+                "Change budget (Minimal): make only corrections and minimal rephrasing. Preserve paragraph order and sentence structure. Keep stylistic changes minimal."
+            }
+            Self::Moderate => {
+                "Change budget (Moderate): allow limited sentence rephrasing while preserving paragraph order and core meaning. Keep stylistic changes moderate."
+            }
+            Self::Radical => {
+                "Change budget (Radical): allow paragraph reordering, sentence restructuring, and broader stylistic changes while preserving core statements and protected content."
+            }
+        }
+    }
+
+    fn common_rules() -> Vec<Rule> {
+        vec![
+            rule(
+                "core-statements",
+                "Core statements preserved",
+                RuleKind::CoreStatementsPreserved,
+            ),
+            rule("no-new-claims", "No new claims", RuleKind::NoNewClaims),
+            rule("tone-preserved", "Tone preserved", RuleKind::TonePreserved),
+        ]
+    }
+
+    fn specific_rules(self) -> Vec<Rule> {
+        match self {
+            Self::Minimal => vec![
+                rule(
+                    "paragraph-order",
+                    "Paragraph order preserved",
+                    RuleKind::BudgetIntent,
+                ),
+                rule(
+                    "sentence-structure",
+                    "Sentence structure preserved",
+                    RuleKind::BudgetIntent,
+                ),
+                rule(
+                    "style-scope-minimal",
+                    "Minimal stylistic changes",
+                    RuleKind::BudgetIntent,
+                ),
+            ],
+            Self::Moderate => vec![
+                rule(
+                    "paragraph-order",
+                    "Paragraph order preserved",
+                    RuleKind::BudgetIntent,
+                ),
+                rule(
+                    "sentence-restructuring-limited",
+                    "Limited sentence restructuring",
+                    RuleKind::BudgetIntent,
+                ),
+                rule(
+                    "style-scope-moderate",
+                    "Moderate stylistic changes",
+                    RuleKind::BudgetIntent,
+                ),
+            ],
+            Self::Radical => vec![
+                rule(
+                    "paragraph-reordering",
+                    "Paragraph reordering allowed",
+                    RuleKind::BudgetIntent,
+                ),
+                rule(
+                    "sentence-restructuring",
+                    "Sentence restructuring allowed",
+                    RuleKind::BudgetIntent,
+                ),
+                rule(
+                    "style-scope-radical",
+                    "Broad stylistic changes",
+                    RuleKind::BudgetIntent,
+                ),
+            ],
+        }
+    }
+
+    /// The complete rule set represented by the UX label.
+    pub fn rules(self) -> Vec<Rule> {
+        let mut rules = Self::common_rules();
+        rules.extend(self.specific_rules());
+        rules
+    }
+}
+
+impl Contract {
+    /// Apply a budget to the contract's existing prompt and validator rules.
+    /// Existing action rules are retained; switching budgets replaces only
+    /// the previous budget's specific rules and prompt suffix.
+    pub fn with_budget(&self, budget: ChangeBudget) -> Contract {
+        let mut contract = self.clone();
+        if let Some(previous) = self.budget {
+            let previous_rules = previous.specific_rules();
+            contract.rules.retain(|rule| {
+                !previous_rules
+                    .iter()
+                    .any(|previous_rule| previous_rule.id == rule.id)
+            });
+            let previous_prompt = previous.prompt();
+            let suffix = format!("\n\n{previous_prompt}");
+            if let Some(base) = contract.prompt.strip_suffix(&suffix) {
+                contract.prompt = base.to_string();
+            } else if contract.prompt == previous_prompt {
+                contract.prompt.clear();
+            }
+        }
+        contract.budget = Some(budget);
+        for rule in budget.rules() {
+            if !contract.rules.iter().any(|existing| existing.id == rule.id) {
+                contract.rules.push(rule);
+            }
+        }
+        if contract.prompt.trim().is_empty() {
+            contract.prompt = budget.prompt().to_string();
+        } else {
+            contract.prompt = format!("{}\n\n{}", contract.prompt.trim_end(), budget.prompt());
+        }
+        contract
+    }
 }
 
 /// The outcome of one rule. `IntentNotVerified` is deliberately not a
@@ -75,6 +232,10 @@ pub struct ContractReport {
     pub contract_id: String,
     pub contract_name: String,
     pub rules: Vec<RuleResult>,
+    /// The budget label's stable value; absent in reports from AW-08 and
+    /// earlier thread files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<ChangeBudget>,
 }
 
 impl ContractReport {
@@ -170,6 +331,7 @@ pub fn shorten_contract() -> Contract {
                 RuleKind::TonePreserved,
             ),
         ],
+        budget: None,
     }
 }
 
@@ -183,6 +345,15 @@ pub fn contract_at(index: usize) -> Option<Contract> {
 
 pub fn contract_choices() -> Vec<Contract> {
     vec![shorten_contract()]
+}
+
+/// Index into the three budget choices. An invalid index falls back to the
+/// default, matching the other editor preset pickers.
+pub fn change_budget_at(index: usize) -> ChangeBudget {
+    ChangeBudget::ALL
+        .get(index)
+        .copied()
+        .unwrap_or(ChangeBudget::Moderate)
 }
 
 fn number_tokens(text: &str) -> Vec<String> {
@@ -327,6 +498,10 @@ fn evaluate_rule(rule: &Rule, original: &str, replacement: &str) -> RuleResult {
             rule,
             "Tone review required \u{2014} this is an intention, not a verified check.",
         ),
+        RuleKind::BudgetIntent => semantic_result(
+            rule,
+            "Budget rule review required \u{2014} this is an intention, not a verified check.",
+        ),
     }
 }
 
@@ -336,6 +511,7 @@ pub fn validate(contract: &Contract, original: &str, replacement: &str) -> Contr
     ContractReport {
         contract_id: contract.id.clone(),
         contract_name: contract.name.clone(),
+        budget: contract.budget,
         rules: contract
             .rules
             .iter()
@@ -523,6 +699,94 @@ mod tests {
                 .iter()
                 .any(|rule| !rule.detail_args.is_empty())
         );
+    }
+
+    #[test]
+    fn budget_levels_map_to_concrete_rule_sets() {
+        let minimal = shorten_contract().with_budget(ChangeBudget::Minimal);
+        let moderate = shorten_contract().with_budget(ChangeBudget::Moderate);
+        let radical = shorten_contract().with_budget(ChangeBudget::Radical);
+
+        for contract in [&minimal, &moderate, &radical] {
+            assert_eq!(contract.rules.len(), 10);
+            for id in ["core-statements", "no-new-claims", "tone-preserved"] {
+                assert_eq!(
+                    contract.rules.iter().filter(|rule| rule.id == id).count(),
+                    1
+                );
+            }
+            assert!(!contract.prompt.contains("semantic distance"));
+        }
+        for id in [
+            "paragraph-order",
+            "sentence-structure",
+            "style-scope-minimal",
+        ] {
+            assert!(minimal.rules.iter().any(|rule| rule.id == id));
+        }
+        for id in [
+            "paragraph-order",
+            "sentence-restructuring-limited",
+            "style-scope-moderate",
+        ] {
+            assert!(moderate.rules.iter().any(|rule| rule.id == id));
+        }
+        for id in [
+            "paragraph-reordering",
+            "sentence-restructuring",
+            "style-scope-radical",
+        ] {
+            assert!(radical.rules.iter().any(|rule| rule.id == id));
+        }
+        assert!(minimal.prompt.contains("Change budget (Minimal)"));
+        assert!(moderate.prompt.contains("Change budget (Moderate)"));
+        assert!(radical.prompt.contains("Change budget (Radical)"));
+        assert!(!ChangeBudget::Minimal.prompt().contains('%'));
+        assert!(!ChangeBudget::Moderate.prompt().contains('%'));
+        assert!(!ChangeBudget::Radical.prompt().contains('%'));
+        assert_eq!(change_budget_at(0), ChangeBudget::Minimal);
+        assert_eq!(change_budget_at(1), ChangeBudget::Moderate);
+        assert_eq!(change_budget_at(2), ChangeBudget::Radical);
+        assert_eq!(change_budget_at(99), ChangeBudget::Moderate);
+    }
+
+    #[test]
+    fn switching_budget_replaces_only_the_budget_rules() {
+        let minimal = shorten_contract().with_budget(ChangeBudget::Minimal);
+        let radical = minimal.with_budget(ChangeBudget::Radical);
+        assert!(
+            !radical
+                .rules
+                .iter()
+                .any(|rule| rule.id == "sentence-structure")
+        );
+        assert!(
+            radical
+                .rules
+                .iter()
+                .any(|rule| rule.id == "paragraph-reordering")
+        );
+        assert!(!radical.prompt.contains("Change budget (Minimal)"));
+        assert!(radical.prompt.contains("Change budget (Radical)"));
+        assert_eq!(radical.rules.len(), 10);
+    }
+
+    #[test]
+    fn budget_report_round_trips_and_old_reports_default_to_none() {
+        let contract = shorten_contract().with_budget(ChangeBudget::Minimal);
+        let report = validate(&contract, "Value 1", "Value");
+        assert_eq!(report.budget, Some(ChangeBudget::Minimal));
+        assert!(report.rules.iter().any(|rule| {
+            rule.rule_id == "sentence-structure" && rule.status == RuleStatus::IntentNotVerified
+        }));
+        let encoded = serde_json::to_string(&report).unwrap();
+        let decoded: ContractReport = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, report);
+
+        let mut old_value = serde_json::to_value(&report).unwrap();
+        old_value.as_object_mut().unwrap().remove("budget");
+        let old: ContractReport = serde_json::from_value(old_value).unwrap();
+        assert_eq!(old.budget, None);
     }
 
     #[test]
