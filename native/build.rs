@@ -127,6 +127,7 @@ fn main() {
         "src/editor_win.rs",
         "src/settings_win.rs",
         "src/logger.rs",
+        "src/profiles.rs",
     ] {
         // Re-run the extraction when a UI source changes (the pot feeds
         // the coverage test).
