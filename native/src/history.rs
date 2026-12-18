@@ -454,6 +454,7 @@ mod tests {
         EditProposal {
             replacement: replacement.to_string(),
             diff: Vec::new(),
+            contract_report: None,
         }
     }
 
@@ -701,7 +702,13 @@ mod tests {
     fn threads_round_trip_with_payloads() {
         let dir = scratch("roundtrip");
         let mut turn = pending_turn(Scope::Selection, "shorten", "model-x");
-        set_proposal(&mut turn, proposal("brief"), (10, 42));
+        let mut proposal = proposal("brief");
+        proposal.contract_report = Some(crate::contracts::validate(
+            &crate::contracts::shorten_contract(),
+            "Value 1 and more text.",
+            "brief",
+        ));
+        set_proposal(&mut turn, proposal, (10, 42));
         resolve(&mut turn, Outcome::Accepted);
         let mut plan_turn = pending_turn(Scope::Document, "restructure", "model-x");
         set_plan(&mut plan_turn, resolved_plan("old", "new"));
@@ -717,8 +724,29 @@ mod tests {
             "brief"
         );
         assert_eq!(read.turns[0].selection_range, Some((10, 42)));
+        assert!(
+            read.turns[0]
+                .proposal
+                .as_ref()
+                .unwrap()
+                .contract_report
+                .as_ref()
+                .unwrap()
+                .has_violations()
+        );
         assert_eq!(read.turns[1].plan.as_ref().unwrap()[0].edit.new, "new");
         assert_eq!(read.turns[2].answer.as_deref(), Some("It is a note."));
+    }
+
+    #[test]
+    fn old_proposals_without_a_contract_report_still_deserialize() {
+        let proposal: EditProposal = serde_json::from_value(serde_json::json!({
+            "replacement": "brief",
+            "diff": []
+        }))
+        .unwrap();
+        assert_eq!(proposal.replacement, "brief");
+        assert_eq!(proposal.contract_report, None);
     }
 
     #[test]

@@ -60,6 +60,9 @@ pub struct PromptSelections {
     pub thinking_preset: Option<String>,
     /// Slot 3 — the active PRESENTATION_PRESET prompt.
     pub presentation_preset: Option<String>,
+    /// Slot 4 — the active transformation contract's prompt and, later,
+    /// its validator rule set (AW-08, DEC-0060).
+    pub contract: Option<crate::contracts::Contract>,
     /// Slot 4a — the textart (document type) instruction.
     pub textart: Option<String>,
     /// Slot 4b — the tone instruction.
@@ -109,7 +112,7 @@ pub fn instructions(sel: &PromptSelections) -> Vec<String> {
         out.push(format!("Presentation: {preset}"));
     }
 
-    // 4: textart / tone / taboo / freeze.
+    // 4: textart / tone / taboo / contract / freeze.
     if let Some(textart) = sel
         .textart
         .as_deref()
@@ -144,6 +147,12 @@ pub fn instructions(sel: &PromptSelections) -> Vec<String> {
             line.push_str(&format!("; use \"{rep}\" instead"));
         }
         out.push(line);
+    }
+    if let Some(contract) = &sel.contract {
+        let prompt = contract.prompt.trim();
+        if !prompt.is_empty() {
+            out.push(format!("Contract: {prompt}"));
+        }
     }
     for passage in &sel.freeze {
         let p = passage.trim();
@@ -200,6 +209,7 @@ mod tests {
             thinking_depth: ThinkingDepth::Normal,
             thinking_preset: Some("Step by step.".to_string()),
             presentation_preset: Some("Bullet points.".to_string()),
+            contract: Some(crate::contracts::shorten_contract()),
             textart: Some("GitHub documentation".to_string()),
             tone: Some("Diplomatic".to_string()),
             taboo: vec![TabooWord {
@@ -238,7 +248,7 @@ mod tests {
         // §3.1: depth hint → thinking preset → presentation → textart /
         // tone / taboo / freeze.
         let ins = instructions(&full_sel());
-        assert_eq!(ins.len(), 7);
+        assert_eq!(ins.len(), 8);
         assert!(ins[0].starts_with("Reasoning depth: "));
         assert!(ins[1].starts_with("Thinking style: "));
         assert!(ins[2].starts_with("Presentation: "));
@@ -247,7 +257,8 @@ mod tests {
         assert!(ins[5].contains("Avoid the word or phrase \"mission\""));
         assert!(ins[5].contains("reads top-down"));
         assert!(ins[5].contains("use \"approach\" instead"));
-        assert!(ins[6].starts_with("Keep this passage verbatim: "));
+        assert!(ins[6].starts_with("Contract: Shorten the selected text"));
+        assert!(ins[7].starts_with("Keep this passage verbatim: "));
     }
 
     #[test]
@@ -260,7 +271,7 @@ mod tests {
             ..full_sel()
         };
         let ins = instructions(&sel);
-        assert_eq!(ins.len(), 5);
+        assert_eq!(ins.len(), 6);
         assert!(!ins.iter().any(|l| l.starts_with("Reasoning depth:")));
         assert!(!ins.iter().any(|l| l.starts_with("Thinking style:")));
         assert!(ins[0].starts_with("Presentation: "));

@@ -708,3 +708,81 @@ msgstr "Prägnant"
 msgid "Diplomatic"
 msgstr "Diplomatisch"
 
+msgid "Contract validation"
+msgstr "Vertragsvalidierung"
+
+msgid "Passed"
+msgstr "Bestanden"
+
+msgid "Violated"
+msgstr "Verletzt"
+
+msgid "Intent — not verified"
+msgstr "Absicht — nicht überprüft"
+
+msgid "Edit contract"
+msgstr "Bearbeitungsvertrag"
+
+msgid "Transformation contract and validator rules for a targeted edit"
+msgstr "Transformationsvertrag und Validierungsregeln für eine gezielte Bearbeitung"
+
+msgid "Shorten (~25%)"
+msgstr "Kürzen (~25 %)"
+
+msgid "Numbers preserved"
+msgstr "Zahlen beibehalten"
+
+msgid "Proper names preserved"
+msgstr "Eigennamen beibehalten"
+
+msgid "Quoted passages preserved"
+msgstr "Zitate beibehalten"
+
+msgid "Length target met"
+msgstr "Längenziel erreicht"
+
+msgid "Core statements preserved"
+msgstr "Kernaussagen beibehalten"
+
+msgid "No new claims"
+msgstr "Keine neuen Behauptungen"
+
+msgid "Tone preserved"
+msgstr "Tonalität beibehalten"
+
+msgid "Number tokens are unchanged."
+msgstr "Zahlen sind unverändert."
+
+msgid "Number tokens changed — before: [{before}]; after: [{after}]."
+msgstr "Zahlen geändert — vorher: [{before}]; nachher: [{after}]."
+
+msgid "Quoted passages are unchanged."
+msgstr "Zitate sind unverändert."
+
+msgid "Quoted passages changed — before: [{before}]; after: [{after}]."
+msgstr "Zitate geändert — vorher: [{before}]; nachher: [{after}]."
+
+msgid "Length target met (empty text)."
+msgstr "Längenziel bei leerem Text erreicht."
+
+msgid "Length target cannot be met from empty text."
+msgstr "Längenziel kann aus leerem Text nicht erreicht werden."
+
+msgid "Length ratio {ratio}% is within the target {target}% ± {tolerance} percentage points."
+msgstr "Längenverhältnis {ratio}% liegt innerhalb des Ziels {target}% ± {tolerance} Prozentpunkte."
+
+msgid "Length ratio {ratio}% is outside the target {target}% ± {tolerance} percentage points."
+msgstr "Längenverhältnis {ratio}% liegt außerhalb des Ziels {target}% ± {tolerance} Prozentpunkte."
+
+msgid "Proper-name review required — this is an intention, not a verified check."
+msgstr "Prüfung der Eigennamen erforderlich — dies ist eine Absicht, keine überprüfte Regel."
+
+msgid "Core-statement review required — this is an intention, not a verified check."
+msgstr "Prüfung der Kernaussagen erforderlich — dies ist eine Absicht, keine überprüfte Regel."
+
+msgid "New-claim review required — this is an intention, not a verified check."
+msgstr "Prüfung neuer Behauptungen erforderlich — dies ist eine Absicht, keine überprüfte Regel."
+
+msgid "Tone review required — this is an intention, not a verified check."
+msgstr "Prüfung der Tonalität erforderlich — dies ist eine Absicht, keine überprüfte Regel."
+
