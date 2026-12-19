@@ -131,6 +131,15 @@ cooperativeness. Weak, moderate and strong values become concrete generation
 rules in the shared assembler; neutral values add nothing, and the assistant
 transport is unchanged.
 
+The **Critique** panel offers explicit Language and Power, Skeptical Reader
+and Structural Editor roles. **Scan for findings** marks deterministic,
+heuristic signals for unsupported claims, clichés, configured taboo phrases
+and passive evasion directly in the source buffer and lists them in a
+read-only report. **Ask critic** sends the selected source through the same
+inspected request boundary and shows the model's critique separately. Findings
+are review signals, not verified violations; neither scan nor critique writes
+the document or creates an edit proposal.
+
 The persistent document graph stores directed revision, variant and synthesis
 nodes in the application's XDG configuration directory. Explicit variant
 actions and accepted proposal/plan changes add nodes with stable parent

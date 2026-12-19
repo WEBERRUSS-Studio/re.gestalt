@@ -38,6 +38,7 @@ use gtk4::glib::Propagation;
 
 use crate::ai;
 use crate::contracts::{self, RuleStatus};
+use crate::critique::{self, CritiqueRole, FindingKind};
 use crate::editor;
 use crate::history::{self, Outcome};
 use crate::i18n;
@@ -52,6 +53,21 @@ use crate::variants::{self, VariantMode};
 
 const CONTEXT_EXCLUDED_TAG: &str = "aw-context-excluded";
 const CONTEXT_FROZEN_TAG: &str = "aw-context-frozen";
+const CRITIQUE_TAGS: [FindingKind; 4] = [
+    FindingKind::UnsupportedClaim,
+    FindingKind::Cliche,
+    FindingKind::Taboo,
+    FindingKind::PassiveEvasion,
+];
+
+fn critique_tag_name(kind: FindingKind) -> &'static str {
+    match kind {
+        FindingKind::UnsupportedClaim => "aw-critique-unsupported-claim",
+        FindingKind::Cliche => "aw-critique-cliche",
+        FindingKind::Taboo => "aw-critique-taboo",
+        FindingKind::PassiveEvasion => "aw-critique-passive-evasion",
+    }
+}
 
 /// The shared editor instance (None until the first tray "Editor" opens
 /// it; then the SAME window is re-presented — hidden on close, never
@@ -88,6 +104,34 @@ impl ContextUi {
             freeze: gtk::Button::new(),
             clear: gtk::Button::new(),
             status: gtk::Label::new(None),
+        }
+    }
+}
+
+/// AW-B03 owns a read-only critique surface. The source buffer remains the
+/// only editable document; this struct never exposes an accept/insert action.
+struct CritiqueUi {
+    toggle: gtk::ToggleButton,
+    section: gtk::Box,
+    scan: gtk::Button,
+    ask: gtk::Button,
+    clear: gtk::Button,
+    status: gtk::Label,
+    report: gtk::TextView,
+    report_scroll: gtk::ScrolledWindow,
+}
+
+impl CritiqueUi {
+    fn new() -> Self {
+        Self {
+            toggle: gtk::ToggleButton::new(),
+            section: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            scan: gtk::Button::new(),
+            ask: gtk::Button::new(),
+            clear: gtk::Button::new(),
+            status: gtk::Label::new(None),
+            report: gtk::TextView::new(),
+            report_scroll: gtk::ScrolledWindow::new(),
         }
     }
 }
@@ -255,6 +299,16 @@ struct ChatMsg {
     /// `/btw` answers stay transient unless the user explicitly opts in to
     /// adding this answer to the persistent conversation.
     ephemeral: bool,
+}
+
+/// A read-only critique round. The answer is report data, never a proposal
+/// or a buffer write; the stable target keeps late answers on their source tab.
+struct CritiqueMsg {
+    outcome: Result<String, String>,
+    generation: u64,
+    target: TabTarget,
+    instruction: String,
+    model: String,
 }
 
 /// A variant round keeps its source snapshot and parent identity with the
@@ -930,6 +984,10 @@ pub struct EditorDoc {
     /// AW-B02 context marks. The tags live on each tab's TextBuffer; this
     /// shared panel only operates on the CURRENT tab.
     context_ui: ContextUi,
+    /// AW-B03 read-only critique. Role and report state belong to the current
+    /// tab; the round itself uses the shared single-round `inflight` guard.
+    critique_ui: CritiqueUi,
+    critique_role: Rc<Cell<usize>>,
     /// The thread section: the title row (+ Clear history), the turn
     /// list, and the re-show area.
     thread_section: gtk::Box,
@@ -968,6 +1026,16 @@ pub struct EditorDoc {
     tab_seq: Cell<u64>,
     autosave_scheduled: Rc<Cell<bool>>,
     recovery_offered: Rc<Cell<bool>>,
+}
+
+/// The exact source identity of one critique request. A result is report data
+/// for this snapshot only; editing the document or changing its selection
+/// invalidates the result instead of painting a report for different text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CritiqueRequestSnapshot {
+    document: String,
+    start: usize,
+    end: usize,
 }
 
 /// One open document: the per-tab surface and save state. The
@@ -1016,6 +1084,12 @@ struct Tab {
     /// Unsaved text in the shared variant editor, keyed by its variant. It is
     /// restored when returning to this tab instead of being lost on a switch.
     variant_draft: RefCell<Option<(u64, String)>>,
+    /// AW-B03 report state is per document. Findings use absolute character
+    /// offsets in this tab's buffer and are invalidated by any buffer edit.
+    critique_findings: RefCell<Vec<critique::Finding>>,
+    critique_answer: RefCell<String>,
+    critique_scan_done: Cell<bool>,
+    critique_request: RefCell<Option<CritiqueRequestSnapshot>>,
 }
 
 /// The UI half of one inspector round. The AI task owns the matching
@@ -2242,6 +2316,437 @@ fn build_context_ui(doc: &Rc<EditorDoc>) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// AW-B03 — read-only multi-role critique and deterministic findings
+// ---------------------------------------------------------------------------
+
+fn critique_kind_msgid(kind: FindingKind) -> &'static str {
+    match kind {
+        FindingKind::UnsupportedClaim => i18n::msgid("Unsupported claim (heuristic)"),
+        FindingKind::Cliche => i18n::msgid("Cliché (heuristic)"),
+        FindingKind::Taboo => i18n::msgid("Configured taboo phrase (heuristic)"),
+        FindingKind::PassiveEvasion => i18n::msgid("Passive evasion (heuristic)"),
+    }
+}
+
+fn critique_reason_msgid(kind: FindingKind) -> &'static str {
+    match kind {
+        FindingKind::UnsupportedClaim => i18n::msgid(
+            "Heuristic: an unspecified authority or asserted proof without identified evidence.",
+        ),
+        FindingKind::Cliche => {
+            i18n::msgid("Heuristic: a fixed cliché phrase; consider more concrete wording.")
+        }
+        FindingKind::Taboo => i18n::msgid("Heuristic: configured taboo phrase."),
+        FindingKind::PassiveEvasion => i18n::msgid(
+            "Heuristic: an agentless or passive construction may obscure responsibility.",
+        ),
+    }
+}
+
+fn critique_suggestion_msgid(kind: FindingKind) -> Option<&'static str> {
+    match kind {
+        FindingKind::UnsupportedClaim => {
+            Some(i18n::msgid("Identify the evidence or qualify the claim."))
+        }
+        FindingKind::Cliche => Some(i18n::msgid(
+            "Replace the phrase with a specific observation.",
+        )),
+        FindingKind::PassiveEvasion => Some(i18n::msgid(
+            "Name the agent and prefer an active construction when accurate.",
+        )),
+        FindingKind::Taboo => None,
+    }
+}
+
+fn set_critique_status(doc: &EditorDoc, msgid: &str, error: bool) {
+    let status = &doc.critique_ui.status;
+    i18n::label(status, msgid);
+    status.set_visible(!msgid.is_empty());
+    status.remove_css_class("error");
+    if error {
+        status.add_css_class("error");
+    }
+}
+
+fn clear_critique_tags(tab: &Tab) {
+    let start = tab.buffer.start_iter();
+    let end = tab.buffer.end_iter();
+    for kind in CRITIQUE_TAGS {
+        tab.buffer
+            .remove_tag_by_name(critique_tag_name(kind), &start, &end);
+    }
+}
+
+fn ensure_critique_tags(doc: &EditorDoc, tab: &Tab) {
+    let table = tab.buffer.tag_table();
+    let accent = search_accent(doc);
+    for kind in CRITIQUE_TAGS {
+        let name = critique_tag_name(kind);
+        if table.lookup(name).is_none() {
+            let tag = gtk::TextTag::builder()
+                .name(name)
+                .background_rgba(&accent.with_alpha(0.2))
+                .build();
+            tag.set_priority(7);
+            table.add(&tag);
+        }
+    }
+}
+
+fn apply_critique_tags(doc: &EditorDoc, tab: &Tab, findings: &[critique::Finding]) {
+    ensure_critique_tags(doc, tab);
+    clear_critique_tags(tab);
+    let char_len = tab.buffer.end_iter().offset() as usize;
+    for finding in findings {
+        if finding.start >= finding.end || finding.end > char_len {
+            continue;
+        }
+        let start = tab.buffer.iter_at_offset(finding.start as i32);
+        let end = tab.buffer.iter_at_offset(finding.end as i32);
+        tab.buffer
+            .apply_tag_by_name(critique_tag_name(finding.kind), &start, &end);
+    }
+}
+
+fn critique_report_text(tab: &Tab) -> String {
+    let findings = tab.critique_findings.borrow();
+    let answer = tab.critique_answer.borrow();
+    let mut parts = Vec::new();
+    if !findings.is_empty() {
+        parts.push(i18n::msg("Heuristic findings"));
+        for finding in findings.iter() {
+            parts.push(format!(
+                "[{}] {}",
+                i18n::tr(critique_kind_msgid(finding.kind)),
+                finding.excerpt
+            ));
+            parts.push(i18n::tr(critique_reason_msgid(finding.kind)));
+            if let Some(reason) = &finding.configured_reason {
+                parts.push(i18n::t_fmt(
+                    "Configured reason: {reason}",
+                    &[("reason", reason.as_str())],
+                ));
+            }
+            if let Some(msgid) = critique_suggestion_msgid(finding.kind) {
+                parts.push(i18n::tr(msgid));
+            } else if let Some(replacement) = &finding.suggestion {
+                parts.push(i18n::t_fmt(
+                    "Suggested replacement: {replacement}",
+                    &[("replacement", replacement.as_str())],
+                ));
+            }
+        }
+    }
+    if !answer.trim().is_empty() {
+        parts.push(i18n::msg("Model critique"));
+        parts.push(answer.clone());
+    }
+    if parts.is_empty() {
+        if tab.critique_scan_done.get() {
+            i18n::msg("No heuristic findings")
+        } else {
+            i18n::msg("No critique report yet.")
+        }
+    } else {
+        parts.join("\n")
+    }
+}
+
+fn render_critique_for_tab(doc: &EditorDoc, tab: Option<&Tab>) {
+    let Some(tab) = tab else {
+        doc.critique_ui.report.buffer().set_text("");
+        return;
+    };
+    doc.critique_ui
+        .report
+        .buffer()
+        .set_text(&critique_report_text(tab));
+}
+
+fn clear_critique_state(doc: &Rc<EditorDoc>, tab: &Tab) {
+    clear_critique_tags(tab);
+    tab.critique_findings.borrow_mut().clear();
+    tab.critique_answer.borrow_mut().clear();
+    tab.critique_scan_done.set(false);
+    tab.critique_request.borrow_mut().take();
+    if current_tab(doc).is_some_and(|current| current.id == tab.id) {
+        render_critique_for_tab(doc, Some(tab));
+    }
+}
+
+fn refresh_critique_controls(doc: &EditorDoc) {
+    let busy = doc.inflight.get() || doc.plan_busy.get() || doc.tournament_busy.get();
+    doc.critique_ui.scan.set_sensitive(!busy);
+    doc.critique_ui.ask.set_sensitive(!busy);
+}
+
+/// The source is a spanning selection when one exists, otherwise the whole
+/// document. Offsets remain in GTK's character domain until the report is
+/// painted; the deterministic scan uses the raw source so excluded passages
+/// cannot hide a local finding.
+fn critique_source_range(tab: &Tab) -> Option<(usize, usize, String)> {
+    let content = buffer_text(&tab.buffer);
+    let chars: Vec<char> = content.chars().collect();
+    let (start, end) = tab
+        .buffer
+        .selection_bounds()
+        .map(|(start, end)| (start.offset() as usize, end.offset() as usize))
+        .filter(|(start, end)| end > start)
+        .unwrap_or((0, chars.len()));
+    if end > chars.len() || start > end {
+        return None;
+    }
+    Some((start, end, chars[start..end].iter().collect()))
+}
+
+fn run_critique_scan(doc: &Rc<EditorDoc>) {
+    if doc.inflight.get() || doc.plan_busy.get() || doc.tournament_busy.get() {
+        return;
+    }
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let Some((base, _, source)) = critique_source_range(&tab) else {
+        set_critique_status(doc, "The source changed — scan again", true);
+        return;
+    };
+    let taboo = profiles::list_taboo().unwrap_or_default();
+    let mut findings = critique::finding_report(&source, &taboo);
+    for finding in &mut findings {
+        finding.start += base;
+        finding.end += base;
+    }
+    tab.critique_answer.borrow_mut().clear();
+    tab.critique_scan_done.set(true);
+    *tab.critique_findings.borrow_mut() = findings.clone();
+    apply_critique_tags(doc, &tab, &findings);
+    render_critique_for_tab(doc, Some(&tab));
+    if findings.is_empty() {
+        set_critique_status(doc, "No heuristic findings", false);
+    } else {
+        set_critique_status(doc, "Findings marked in the editor", false);
+    }
+}
+
+fn run_critique_request(doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<CritiqueMsg>) {
+    if doc.inflight.get() || doc.plan_busy.get() || doc.tournament_busy.get() {
+        return;
+    }
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let Some((start, end, _)) = critique_source_range(&tab) else {
+        set_critique_status(doc, "The source changed — try again", true);
+        return;
+    };
+    let content = buffer_text(&tab.buffer);
+    let tags = context_tags_from_buffer(&tab.buffer);
+    let (source, freeze) = if start == 0 && end == content.chars().count() {
+        match tags.project(&content) {
+            Ok(projected) => (projected.text, projected.freeze),
+            Err(error) => {
+                set_critique_status(doc, &error, true);
+                return;
+            }
+        }
+    } else {
+        match tags.project_selection(&content, crate::context::TextSpan::new(start, end)) {
+            Ok(projected) => (projected.selection, projected.freeze),
+            Err(error) => {
+                set_critique_status(doc, &error, true);
+                return;
+            }
+        }
+    };
+    let role = CritiqueRole::ALL
+        .get(doc.critique_role.get())
+        .copied()
+        .unwrap_or(CritiqueRole::SkepticalReader);
+    let mut selections = round_selections(doc, tab.id);
+    selections.freeze = freeze;
+    let textart_instruction = selections.textart.clone().unwrap_or_default();
+    let instruction = format!("Critique — {}", role.name());
+    let config = crate::settings::Store::open().ai_config();
+    let model = config.model.clone();
+    let target = TabTarget::new(&tab);
+    clear_critique_state(doc, &tab);
+    *tab.critique_request.borrow_mut() = Some(CritiqueRequestSnapshot {
+        document: content.clone(),
+        start,
+        end,
+    });
+    doc.inflight.set(true);
+    refresh_critique_controls(doc);
+    refresh_variant_busy_state(doc);
+    set_critique_status(doc, "Asking the critic…", false);
+    let inspector = begin_request_round(doc, &tab);
+    let generation = tab.request_generation.get();
+    doc.instruct_round.set(Some(RequestRound {
+        tab_id: tab.id,
+        generation,
+    }));
+    let tx = tx.clone();
+    relm4::spawn(async move {
+        let outcome = ai::send_critique_with_inspector(
+            &config,
+            &selections,
+            role,
+            &textart_instruction,
+            &source,
+            inspector,
+        )
+        .await;
+        let _ = tx.send(CritiqueMsg {
+            outcome,
+            generation,
+            target,
+            instruction,
+            model,
+        });
+    });
+}
+
+fn handle_critique_result(doc: &Rc<EditorDoc>, msg: CritiqueMsg) {
+    let CritiqueMsg {
+        outcome,
+        generation,
+        target,
+        instruction,
+        model,
+    } = msg;
+    let route = route_request_result(
+        &doc.instruct_round,
+        &target,
+        generation,
+        current_tab(doc).map(|tab| tab.id),
+    );
+    let current_round = route.complete_round;
+    let current_target = route.land_on_current_tab;
+    finish_request_round(doc, &target, generation);
+    if current_round {
+        doc.inflight.set(false);
+        doc.propose_button.set_sensitive(true);
+        refresh_current_instruct_bar_state(doc);
+        refresh_critique_controls(doc);
+    }
+    if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
+        if current_round && current_target {
+            set_critique_status(doc, "Request cancelled before sending.", false);
+        }
+        return;
+    }
+    if !current_round {
+        eprintln!("[re-gestalt] editor: stale critique result for {instruction} ({model})");
+        return;
+    }
+    let Some(tab) = tab_by_id(doc, target.id) else {
+        eprintln!("[re-gestalt] editor: critique result for a closed tab");
+        return;
+    };
+    let snapshot_matches = {
+        let snapshot = tab.critique_request.borrow_mut().take();
+        snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.document == buffer_text(&tab.buffer)
+                && critique_source_range(&tab)
+                    .is_some_and(|(start, end, _)| start == snapshot.start && end == snapshot.end)
+        })
+    };
+    if !snapshot_matches {
+        if current_target {
+            set_critique_status(doc, "The source changed — try again", true);
+        }
+        return;
+    }
+    match outcome {
+        Ok(answer) => {
+            *tab.critique_answer.borrow_mut() = answer;
+            if current_target {
+                render_critique_for_tab(doc, Some(&tab));
+                set_critique_status(doc, "Critique report ready", false);
+            }
+        }
+        Err(error) => {
+            eprintln!("[re-gestalt] editor: critique failed: {error}");
+            if current_target {
+                set_critique_status(doc, &error, true);
+            }
+        }
+    }
+}
+
+fn build_critique_ui(doc: &Rc<EditorDoc>) {
+    let ui = &doc.critique_ui;
+    i18n::toggle(&ui.toggle, "Critique");
+    i18n::tooltip(&ui.toggle, "Read-only role critique and heuristic findings");
+    ui.section.set_margin_start(12);
+    ui.section.set_margin_end(12);
+    ui.section.set_margin_bottom(8);
+    let heading = gtk::Label::new(None);
+    i18n::label(&heading, "Critique role");
+    heading.set_xalign(0.0);
+    heading.add_css_class("heading");
+    ui.section.append(&heading);
+    let role_msgs: Vec<&'static str> = CritiqueRole::ALL.iter().map(|role| role.name()).collect();
+    let role_state = doc.critique_role.clone();
+    let pick = Rc::new(move |index: usize| role_state.set(index)) as Rc<dyn Fn(usize)>;
+    add_toggle_group(&ui.section, &role_msgs, doc.critique_role.get(), pick);
+    i18n::button(&ui.scan, "Scan for findings");
+    i18n::button(&ui.ask, "Ask critic");
+    i18n::button(&ui.clear, "Clear critique report");
+    ui.section.append(&ui.scan);
+    ui.section.append(&ui.ask);
+    ui.section.append(&ui.clear);
+    ui.status.set_wrap(true);
+    ui.status.set_xalign(0.0);
+    ui.status.add_css_class("dim-label");
+    ui.status.set_visible(false);
+    ui.section.append(&ui.status);
+    ui.report.set_editable(false);
+    ui.report.set_cursor_visible(false);
+    ui.report.set_wrap_mode(gtk::WrapMode::WordChar);
+    ui.report.set_left_margin(8);
+    ui.report.set_right_margin(8);
+    ui.report.set_top_margin(8);
+    ui.report.set_bottom_margin(8);
+    ui.report_scroll
+        .set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    ui.report_scroll.set_min_content_height(80);
+    ui.report_scroll.set_max_content_height(240);
+    ui.report_scroll.set_child(Some(&ui.report));
+    ui.section.append(&ui.report_scroll);
+    ui.section.set_visible(false);
+
+    {
+        let doc_for_scan = doc.clone();
+        ui.scan
+            .connect_clicked(move |_| run_critique_scan(&doc_for_scan));
+    }
+    {
+        let doc_for_clear = doc.clone();
+        ui.clear.connect_clicked(move |_| {
+            if let Some(tab) = current_tab(&doc_for_clear) {
+                clear_critique_state(&doc_for_clear, &tab);
+                set_critique_status(&doc_for_clear, "", false);
+            }
+        });
+    }
+    {
+        let doc_for_toggle = doc.clone();
+        ui.toggle.connect_toggled(move |toggle| {
+            doc_for_toggle
+                .critique_ui
+                .section
+                .set_visible(toggle.is_active());
+            if toggle.is_active() {
+                reveal_panel(&doc_for_toggle);
+                render_critique_for_tab(&doc_for_toggle, current_tab(&doc_for_toggle).as_deref());
+            }
+        });
+    }
+    refresh_critique_controls(doc);
+}
+
 /// The window title: the file name (never the directory) + the dirty
 /// marker, "Untitled" without a target. Pure + unit-tested — the title is
 /// the dirty marker's visible surface.
@@ -2371,6 +2876,11 @@ fn set_document(doc: &EditorDoc, tab: &Tab, path: Option<String>, content: &str)
     doc.applying.set(true);
     tab.buffer.set_text(content);
     clear_context_tags(tab);
+    clear_critique_tags(tab);
+    tab.critique_findings.borrow_mut().clear();
+    tab.critique_answer.borrow_mut().clear();
+    tab.critique_scan_done.set(false);
+    tab.critique_request.borrow_mut().take();
     set_context_status(doc, "", false);
     doc.applying.set(false);
     *tab.path.borrow_mut() = path;
@@ -2547,6 +3057,10 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         variant_book: RefCell::new(variants::VariantBook::default()),
         selected_variant: Cell::new(None),
         variant_draft: RefCell::new(None),
+        critique_findings: RefCell::new(Vec::new()),
+        critique_answer: RefCell::new(String::new()),
+        critique_scan_done: Cell::new(false),
+        critique_request: RefCell::new(None),
         // One burst-length in the PAST: the first typed burst after the
         // load is always a boundary, so the loaded state stays reachable
         // (an immediate start of typing would otherwise fold into a
@@ -2590,6 +3104,9 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
             .placeholder
             .set_visible(buffer_text(&tab_for_changed.buffer).is_empty());
         let doc = &doc_for_changed;
+        // Findings and the model report describe a source snapshot. Any edit
+        // invalidates both; tags alone never emit `changed` or dirty the tab.
+        clear_critique_state(doc, &tab_for_changed);
         if doc.tournament_state.borrow().is_some()
             && current_tab(doc).is_some_and(|current| current.id == tab_for_changed.id)
         {
@@ -2823,6 +3340,7 @@ fn refresh_variant_busy_state(doc: &EditorDoc) {
     doc.variant_ui
         .branch
         .set_sensitive(!busy && selected_variant_id(doc).is_some());
+    refresh_critique_controls(doc);
 }
 
 /// The selection is in GTK character offsets, just like the existing edit
@@ -6001,6 +6519,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             threads: RefCell::new(HashMap::new()),
             question_toggle: question_toggle.clone(),
             context_ui: ContextUi::new(),
+            critique_ui: CritiqueUi::new(),
+            critique_role: Rc::new(Cell::new(0)),
             thread_section: gtk::Box::new(gtk::Orientation::Vertical, 6),
             thread_list: gtk::Box::new(gtk::Orientation::Vertical, 2),
             thread_empty: gtk::Label::new(None),
@@ -6032,6 +6552,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
 
         build_inspector_ui(&doc);
         build_context_ui(&doc);
+        build_critique_ui(&doc);
         build_variant_ui(&doc);
 
         // The struct-built action buttons carry their translated,
@@ -6718,10 +7239,12 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         panel_header.append(&doc.variant_ui.toggle);
         panel_header.append(&doc.question_toggle);
         panel_header.append(&doc.context_ui.toggle);
+        panel_header.append(&doc.critique_ui.toggle);
         panel_header.append(&doc.inspector_toggle);
         panel.append(&panel_header);
         panel.append(&doc.inspector_panel);
         panel.append(&doc.context_ui.section);
+        panel.append(&doc.critique_ui.section);
         panel.append(&doc.variant_ui.section);
         let intent_menu = build_instruct_bar(&doc);
         panel.append(&doc.instruct_bar);
@@ -7173,6 +7696,27 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     record_turn(&doc, &key, turn);
                 }
                 gtk::glib::ControlFlow::Continue
+            });
+        }
+
+        // AW-B03 critique uses the same inspector and single-round guard, but
+        // its answer stays in the read-only critique surface rather than the
+        // ordinary chat history (which has an explicit insertion action).
+        let (critique_tx, critique_rx) = std::sync::mpsc::channel::<CritiqueMsg>();
+        {
+            let doc = doc.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                while let Ok(msg) = critique_rx.try_recv() {
+                    handle_critique_result(&doc, msg);
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        }
+        {
+            let doc_for_ask = doc.clone();
+            let tx_for_ask = critique_tx.clone();
+            doc.critique_ui.ask.connect_clicked(move |_| {
+                run_critique_request(&doc_for_ask, &tx_for_ask);
             });
         }
 
@@ -8070,6 +8614,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             set_instruct_status(doc, "", false);
             let incoming_tab = tab_for_page(doc, page);
             set_context_status(doc, "", false);
+            set_critique_status(doc, "", false);
+            render_critique_for_tab(doc, incoming_tab.as_deref());
             let incoming_has_selection = incoming_tab.as_ref().is_some_and(|tab| {
                 tab.buffer
                     .selection_bounds()
