@@ -167,11 +167,12 @@ pub fn instructions(sel: &PromptSelections) -> Vec<String> {
         }
     }
     for passage in &sel.freeze {
-        let p = passage.trim();
-        if p.is_empty() {
+        if passage.is_empty() {
             continue;
         }
-        out.push(format!("Keep this passage verbatim: \"{p}\""));
+        // Freeze spans are source text, not a display label. Do not trim
+        // leading/trailing whitespace: every marked character is contractual.
+        out.push(format!("Keep this passage verbatim: \"{passage}\""));
     }
 
     out
@@ -320,11 +321,24 @@ mod tests {
             presentation_preset: Some(String::new()),
             tone: Some("Concise".to_string()),
             taboo: vec![TabooWord::default()],
-            freeze: vec!["  ".to_string()],
+            freeze: vec![String::new()],
             ..Default::default()
         };
         let ins = instructions(&sel);
         assert_eq!(ins, vec!["Tone: Concise".to_string()]);
+    }
+
+    #[test]
+    fn freeze_passages_keep_whitespace_and_unicode_verbatim() {
+        let passage = "  \u{df}\n";
+        let sel = PromptSelections {
+            freeze: vec![passage.to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            instructions(&sel),
+            vec![format!("Keep this passage verbatim: \"{passage}\"")]
+        );
     }
 
     #[test]

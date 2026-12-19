@@ -918,3 +918,42 @@ msgstr "Richiesta inviata. In attesa del provider…"
 msgid "Request cancelled before sending."
 msgstr "Richiesta annullata prima dell’invio."
 
+msgid "Add answer to context"
+msgstr "Aggiungi risposta al contesto"
+
+msgid "Added answer to context"
+msgstr "Risposta aggiunta al contesto"
+
+msgid "Clear context marks"
+msgstr "Cancella segni del contesto"
+
+msgid "Context"
+msgstr "Contesto"
+
+msgid "Context marks cleared"
+msgstr "Segni del contesto cancellati"
+
+msgid "Ephemeral /btw answer — not saved"
+msgstr "Risposta effimera /btw — non salvata"
+
+msgid "Exclude from context"
+msgstr "Escludi dal contesto"
+
+msgid "Freeze passage"
+msgstr "Blocca passaggio"
+
+msgid "Mark passages to exclude or freeze in AI requests"
+msgstr "Segna i passaggi da escludere o bloccare nelle richieste AI"
+
+msgid "Persist this answer in the conversation only after your explicit click"
+msgstr "Salva questa risposta nella conversazione solo dopo il tuo clic esplicito"
+
+msgid "Select text first"
+msgstr "Seleziona prima il testo"
+
+msgid "Marked as frozen in AI requests"
+msgstr "Marcato come bloccato nelle richieste AI"
+
+msgid "Marked as excluded from AI context"
+msgstr "Marcato come escluso dal contesto AI"
+

@@ -918,3 +918,42 @@ msgstr "Solicitud enviada. Esperando al proveedor…"
 msgid "Request cancelled before sending."
 msgstr "Solicitud cancelada antes de enviarla."
 
+msgid "Add answer to context"
+msgstr "Añadir respuesta al contexto"
+
+msgid "Added answer to context"
+msgstr "Respuesta añadida al contexto"
+
+msgid "Clear context marks"
+msgstr "Borrar marcas de contexto"
+
+msgid "Context"
+msgstr "Contexto"
+
+msgid "Context marks cleared"
+msgstr "Marcas de contexto borradas"
+
+msgid "Ephemeral /btw answer — not saved"
+msgstr "Respuesta efímera /btw — no guardada"
+
+msgid "Exclude from context"
+msgstr "Excluir del contexto"
+
+msgid "Freeze passage"
+msgstr "Congelar pasaje"
+
+msgid "Mark passages to exclude or freeze in AI requests"
+msgstr "Marcar pasajes para excluir o congelar en solicitudes de IA"
+
+msgid "Persist this answer in the conversation only after your explicit click"
+msgstr "Guardar esta respuesta en la conversación solo después de tu clic explícito"
+
+msgid "Select text first"
+msgstr "Selecciona texto primero"
+
+msgid "Marked as frozen in AI requests"
+msgstr "Marcado como congelado en solicitudes de IA"
+
+msgid "Marked as excluded from AI context"
+msgstr "Marcado como excluido del contexto de IA"
+

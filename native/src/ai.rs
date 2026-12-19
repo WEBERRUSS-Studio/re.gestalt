@@ -26,6 +26,7 @@ use futures_util::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::context::RequestProjection;
 use crate::contracts::{self, ContractReport};
 use crate::prompt_build::{self, PromptSelections};
 use crate::sampling::{self, SamplingParams};
@@ -1890,6 +1891,86 @@ pub fn resolve_plan(document: &str, edits: &[PlannedEdit]) -> Vec<ResolvedEdit> 
         .collect()
 }
 
+fn byte_offset_at_char(text: &str, char_index: usize) -> Option<usize> {
+    if char_index == text.chars().count() {
+        return Some(text.len());
+    }
+    text.char_indices()
+        .nth(char_index)
+        .map(|(byte_index, _)| byte_index)
+}
+
+fn unclear_projected_edit(edit: &PlannedEdit, status: &str) -> ResolvedEdit {
+    ResolvedEdit {
+        edit: edit.clone(),
+        status: status.to_string(),
+        range: None,
+        occurrences: None,
+        diff: diff_selection(&edit.old, &edit.new),
+    }
+}
+
+/// Resolve a model edit against a filtered request and the original source
+/// together. Filtering can join text across an excluded gap, so resolving only
+/// against the source is not sufficient. A unique edit must have one `old`
+/// occurrence in each snapshot and those occurrences must map to the same
+/// source range. The old-only anchor is intentional: later applies re-resolve
+/// against the current source document, not against a stale filtered snapshot.
+fn resolve_projected_plan(
+    projection: &RequestProjection,
+    source: &str,
+    edits: &[PlannedEdit],
+) -> Vec<ResolvedEdit> {
+    if projection.text == source {
+        return resolve_plan(source, edits);
+    }
+    edits
+        .iter()
+        .map(|edit| {
+            let request_hits = find_occurrences(&projection.text, &edit.old);
+            let source_hits = find_occurrences(source, &edit.old);
+            if request_hits.len() != 1 || source_hits.len() != 1 {
+                let status = if request_hits.len() > 1 || source_hits.len() > 1 {
+                    "ambiguous"
+                } else {
+                    "missing"
+                };
+                return unclear_projected_edit(edit, status);
+            }
+            let request_start = request_hits[0];
+            let request_end = request_start + edit.old.len();
+            let Some((source_start_char, source_end_char)) =
+                projection.source_char_range(&projection.text, request_start, request_end)
+            else {
+                return unclear_projected_edit(edit, "missing");
+            };
+            let (Some(source_start), Some(source_end)) = (
+                byte_offset_at_char(source, source_start_char),
+                byte_offset_at_char(source, source_end_char),
+            ) else {
+                return unclear_projected_edit(edit, "missing");
+            };
+            if source_start != source_hits[0]
+                || source_end != source_hits[0] + edit.old.len()
+                || source.get(source_start..source_end) != Some(edit.old.as_str())
+            {
+                return unclear_projected_edit(edit, "missing");
+            }
+            let normalized = PlannedEdit {
+                context_before: String::new(),
+                context_after: String::new(),
+                ..edit.clone()
+            };
+            let resolved = resolve_anchor(source, &normalized);
+            if resolved.status == "unique" && resolved.range == Some([source_start, source_end]) {
+                resolved
+            } else {
+                unclear_projected_edit(edit, "ambiguous")
+            }
+        })
+        .collect()
+}
+
 /// Splices a unique edit into the document. `Err` codes for the two
 /// unclear states — the caller (UI) must ask, never guess.
 pub fn apply_resolved(document: &str, resolved: &ResolvedEdit) -> Result<String, String> {
@@ -1960,14 +2041,62 @@ pub async fn propose_plan_stream_with_inspector(
     delta_tx: Option<std::sync::mpsc::Sender<String>>,
     inspector: Option<RequestInspector>,
 ) -> Result<Vec<ResolvedEdit>, String> {
+    let projection = crate::context::ContextTags::default().project(document)?;
+    propose_plan_stream_impl(
+        config,
+        sel,
+        &projection,
+        document,
+        instruction,
+        delta_tx,
+        inspector,
+    )
+    .await
+}
+
+/// Plan transport with separate request and apply snapshots. AW-B02 sends a
+/// filtered request document but only accepts an anchor when its occurrence
+/// maps to the same unique occurrence in the original document. The returned
+/// edit uses an old-only anchor so the editor's later apply-time re-resolution
+/// cannot silently target a different occurrence.
+pub async fn propose_plan_stream_with_inspector_and_projection(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    projection: &RequestProjection,
+    source_document: &str,
+    instruction: &str,
+    delta_tx: Option<std::sync::mpsc::Sender<String>>,
+    inspector: Option<RequestInspector>,
+) -> Result<Vec<ResolvedEdit>, String> {
+    propose_plan_stream_impl(
+        config,
+        sel,
+        projection,
+        source_document,
+        instruction,
+        delta_tx,
+        inspector,
+    )
+    .await
+}
+
+async fn propose_plan_stream_impl(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    projection: &RequestProjection,
+    source_document: &str,
+    instruction: &str,
+    delta_tx: Option<std::sync::mpsc::Sender<String>>,
+    inspector: Option<RequestInspector>,
+) -> Result<Vec<ResolvedEdit>, String> {
     let started = std::time::Instant::now();
 
-    let messages = plan_messages(sel, document, instruction);
+    let messages = plan_messages(sel, &projection.text, instruction);
 
     let raw = chat_raw_with_inspector(config, sel, messages, delta_tx.as_ref(), inspector).await?;
 
     let edits = extract_edits(&raw)?;
-    let resolved = resolve_plan(document, &edits);
+    let resolved = resolve_projected_plan(projection, source_document, &edits);
     eprintln!(
         "[re-gestalt] ai: plan proposal ok: {} edits, {:?} in {:?}",
         resolved.len(),
@@ -3512,6 +3641,73 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plan_http_400_fallback_sends_exact_bytes_after_each_confirmation() {
         assert_editor_fallback(EditorRound::Plan).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn projected_plan_uses_filtered_request_but_original_apply_snapshot() {
+        let (endpoint, bodies, server) = serve_http(vec![editor_success(EditorRound::Plan)]);
+        let source = "old SECRET document";
+        let projection = crate::context::ContextTags {
+            excluded: vec![crate::context::TextSpan::new(4, 11)],
+            frozen: Vec::new(),
+        }
+        .project(source)
+        .unwrap();
+        let result = super::propose_plan_stream_with_inspector_and_projection(
+            &test_config(endpoint),
+            &PromptSelections::default(),
+            &projection,
+            source,
+            "instruction",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let wire = bodies.recv_timeout(Duration::from_secs(3)).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+        let user = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "user")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(user.contains("old document"));
+        assert!(!user.contains("SECRET"));
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].status, "unique");
+        assert_eq!(result[0].edit.old, "old");
+        assert_eq!(result[0].range, Some([0, 3]));
+        let reapplied = super::resolve_anchor(source, &result[0].edit);
+        assert_eq!(reapplied.status, "unique");
+        assert_eq!(
+            super::apply_resolved(source, &reapplied).unwrap(),
+            "new SECRET document"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn projected_plan_rejects_an_anchor_created_by_joining_excluded_text() {
+        let source = "aXb";
+        let projection = crate::context::ContextTags {
+            excluded: vec![crate::context::TextSpan::new(1, 2)],
+            frozen: Vec::new(),
+        }
+        .project(source)
+        .unwrap();
+        let edits = vec![PlannedEdit {
+            context_before: String::new(),
+            old: "ab".to_string(),
+            new: "changed".to_string(),
+            context_after: String::new(),
+        }];
+        let resolved = super::resolve_projected_plan(&projection, source, &edits);
+        assert_eq!(resolved[0].status, "missing");
+        assert_eq!(resolved[0].range, None);
     }
 
     /// f32 values serialize through f64 (0.7f32 → 0.699999988…): the

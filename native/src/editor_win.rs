@@ -47,6 +47,9 @@ use crate::recovery;
 use crate::render;
 use crate::thinking::{self, ThinkingDepth};
 
+const CONTEXT_EXCLUDED_TAG: &str = "aw-context-excluded";
+const CONTEXT_FROZEN_TAG: &str = "aw-context-frozen";
+
 /// The shared editor instance (None until the first tray "Editor" opens
 /// it; then the SAME window is re-presented — hidden on close, never
 /// destroyed).
@@ -62,6 +65,28 @@ struct ThinkingUiState {
     depth: ThinkingDepth,
     /// The index into `thinking::THINKING_PRESETS` (0 = "None").
     preset: usize,
+}
+
+struct ContextUi {
+    toggle: gtk::ToggleButton,
+    section: gtk::Box,
+    exclude: gtk::Button,
+    freeze: gtk::Button,
+    clear: gtk::Button,
+    status: gtk::Label,
+}
+
+impl ContextUi {
+    fn new() -> Self {
+        Self {
+            toggle: gtk::ToggleButton::new(),
+            section: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            exclude: gtk::Button::new(),
+            freeze: gtk::Button::new(),
+            clear: gtk::Button::new(),
+            status: gtk::Label::new(None),
+        }
+    }
 }
 
 impl ThinkingUiState {
@@ -221,6 +246,9 @@ struct ChatMsg {
     target: TabTarget,
     instruction: String,
     model: String,
+    /// `/btw` answers stay transient unless the user explicitly opts in to
+    /// adding this answer to the persistent conversation.
+    ephemeral: bool,
 }
 
 /// The typing burst boundary for the snapshot stack: an edit
@@ -826,6 +854,9 @@ pub struct EditorDoc {
     /// Question turn (read-only chat) whatever the selection says —
     /// the scope router's override leg (DEC-0057 §4.2).
     question_toggle: gtk::ToggleButton,
+    /// AW-B02 context marks. The tags live on each tab's TextBuffer; this
+    /// shared panel only operates on the CURRENT tab.
+    context_ui: ContextUi,
     /// The thread section: the title row (+ Clear history), the turn
     /// list, and the re-show area.
     thread_section: gtk::Box,
@@ -1715,6 +1746,184 @@ fn context_around(content: &str, start: usize, end: usize) -> (String, String) {
     (before, after)
 }
 
+/// Compress a character mask into non-empty character spans. The mask is
+/// built from GTK's own tag state, so offsets follow subsequent buffer edits.
+fn spans_from_mask(marked: &[bool]) -> Vec<crate::context::TextSpan> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (index, marked) in marked.iter().copied().enumerate() {
+        match (start, marked) {
+            (None, true) => start = Some(index),
+            (Some(begin), false) => {
+                spans.push(crate::context::TextSpan::new(begin, index));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(begin) = start {
+        spans.push(crate::context::TextSpan::new(begin, marked.len()));
+    }
+    spans
+}
+
+/// Read only the two AW-B02 tags from the buffer. Other tag layers (search,
+/// Markdown) are deliberately ignored. `TextIter::tags` uses character
+/// offsets, matching `ContextTags` and the request projection.
+fn context_tags_from_buffer(buffer: &gtk::TextBuffer) -> crate::context::ContextTags {
+    let char_len = buffer_text(buffer).chars().count();
+    let mut excluded = vec![false; char_len];
+    let mut frozen = vec![false; char_len];
+    for index in 0..char_len {
+        let iter = buffer.iter_at_offset(index as i32);
+        for tag in iter.tags() {
+            match tag.name().as_deref() {
+                Some(CONTEXT_EXCLUDED_TAG) => excluded[index] = true,
+                Some(CONTEXT_FROZEN_TAG) => frozen[index] = true,
+                _ => {}
+            }
+        }
+    }
+    crate::context::ContextTags {
+        excluded: spans_from_mask(&excluded),
+        frozen: spans_from_mask(&frozen),
+    }
+}
+
+/// Create the two visual mark tags once per buffer. Their colors come from
+/// the current theme accent, like the existing search/markdown tag layers.
+fn ensure_context_tags(doc: &EditorDoc, tab: &Tab) {
+    let table = tab.buffer.tag_table();
+    let accent = search_accent(doc);
+    for (name, alpha, priority) in [
+        (CONTEXT_EXCLUDED_TAG, 0.18, 5),
+        (CONTEXT_FROZEN_TAG, 0.28, 6),
+    ] {
+        if table.lookup(name).is_none() {
+            let tag = gtk::TextTag::builder()
+                .name(name)
+                .background_rgba(&accent.with_alpha(alpha))
+                .build();
+            tag.set_priority(priority);
+            table.add(&tag);
+        }
+    }
+}
+
+fn clear_context_tags(tab: &Tab) {
+    let start = tab.buffer.start_iter();
+    let end = tab.buffer.end_iter();
+    tab.buffer
+        .remove_tag_by_name(CONTEXT_EXCLUDED_TAG, &start, &end);
+    tab.buffer
+        .remove_tag_by_name(CONTEXT_FROZEN_TAG, &start, &end);
+}
+
+fn set_context_status(doc: &EditorDoc, text: &str, error: bool) {
+    let status = &doc.context_ui.status;
+    status.set_text(text);
+    status.set_visible(!text.is_empty());
+    if error {
+        status.add_css_class("error");
+    } else {
+        status.remove_css_class("error");
+    }
+}
+
+/// Mark the current selection without touching the document text. Applying a
+/// mark replaces the other mark on that selection, so the two request modes
+/// cannot silently conflict.
+fn mark_context_selection(doc: &Rc<EditorDoc>, tab: &Tab, frozen: bool) {
+    let Some((start, end)) = tab.buffer.selection_bounds() else {
+        set_context_status(doc, &i18n::msg("Select text first"), true);
+        return;
+    };
+    if end.offset() <= start.offset() {
+        set_context_status(doc, &i18n::msg("Select text first"), true);
+        return;
+    }
+    ensure_context_tags(doc, tab);
+    tab.buffer
+        .remove_tag_by_name(CONTEXT_EXCLUDED_TAG, &start, &end);
+    tab.buffer
+        .remove_tag_by_name(CONTEXT_FROZEN_TAG, &start, &end);
+    let tag = if frozen {
+        CONTEXT_FROZEN_TAG
+    } else {
+        CONTEXT_EXCLUDED_TAG
+    };
+    tab.buffer.apply_tag_by_name(tag, &start, &end);
+    let message = if frozen {
+        i18n::msg("Marked as frozen in AI requests")
+    } else {
+        i18n::msg("Marked as excluded from AI context")
+    };
+    set_context_status(doc, &message, false);
+}
+
+/// Build the AW-B02 mark controls. All document writes remain in the existing
+/// explicit proposal/plan/insert paths; these tags only affect request text.
+fn build_context_ui(doc: &Rc<EditorDoc>) {
+    let ui = &doc.context_ui;
+    i18n::toggle(&ui.toggle, "Context");
+    i18n::tooltip(
+        &ui.toggle,
+        "Mark passages to exclude or freeze in AI requests",
+    );
+    i18n::button(&ui.exclude, "Exclude from context");
+    i18n::button(&ui.freeze, "Freeze passage");
+    i18n::button(&ui.clear, "Clear context marks");
+    ui.status.set_wrap(true);
+    ui.status.set_xalign(0.0);
+    ui.status.add_css_class("dim-label");
+    ui.section.set_margin_start(12);
+    ui.section.set_margin_end(12);
+    ui.section.set_margin_bottom(8);
+    ui.section.append(&ui.exclude);
+    ui.section.append(&ui.freeze);
+    ui.section.append(&ui.clear);
+    ui.section.append(&ui.status);
+    ui.section.set_visible(false);
+
+    {
+        let doc_for_exclude = doc.clone();
+        ui.exclude.connect_clicked(move |_| {
+            if let Some(tab) = current_tab(&doc_for_exclude) {
+                mark_context_selection(&doc_for_exclude, &tab, false);
+            }
+        });
+    }
+    {
+        let doc_for_freeze = doc.clone();
+        ui.freeze.connect_clicked(move |_| {
+            if let Some(tab) = current_tab(&doc_for_freeze) {
+                mark_context_selection(&doc_for_freeze, &tab, true);
+            }
+        });
+    }
+    {
+        let doc_for_clear = doc.clone();
+        ui.clear.connect_clicked(move |_| {
+            if let Some(tab) = current_tab(&doc_for_clear) {
+                clear_context_tags(&tab);
+                set_context_status(&doc_for_clear, &i18n::msg("Context marks cleared"), false);
+            }
+        });
+    }
+    {
+        let doc_for_toggle = doc.clone();
+        ui.toggle.connect_toggled(move |toggle| {
+            doc_for_toggle
+                .context_ui
+                .section
+                .set_visible(toggle.is_active());
+            if toggle.is_active() {
+                reveal_panel(&doc_for_toggle);
+            }
+        });
+    }
+}
+
 /// The window title: the file name (never the directory) + the dirty
 /// marker, "Untitled" without a target. Pure + unit-tested — the title is
 /// the dirty marker's visible surface.
@@ -1843,6 +2052,8 @@ fn set_document(doc: &EditorDoc, tab: &Tab, path: Option<String>, content: &str)
     }
     doc.applying.set(true);
     tab.buffer.set_text(content);
+    clear_context_tags(tab);
+    set_context_status(doc, "", false);
     doc.applying.set(false);
     *tab.path.borrow_mut() = path;
     tab.dirty.set(false);
@@ -4078,6 +4289,34 @@ fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn, tab_id: u64) {
     doc.thread_detail.set_visible(true);
 }
 
+/// Show a /btw answer without recording it. The only persistence action is
+/// the explicitly labelled button; until that click, neither the thread cache
+/// nor its disk file receives the question or answer.
+fn show_transient_answer(doc: &Rc<EditorDoc>, turn: &history::Turn, target: &TabTarget) {
+    show_turn_detail(doc, turn, target.id);
+    let add = gtk::Button::new();
+    i18n::button(&add, "Add answer to context");
+    i18n::tooltip(
+        &add,
+        "Persist this answer in the conversation only after your explicit click",
+    );
+    let doc_for_add = doc.clone();
+    let turn_for_add = turn.clone();
+    let key = target.thread_key.clone();
+    add.connect_clicked(move |button| {
+        let Some(answer) = turn_for_add.answer.as_deref() else {
+            return;
+        };
+        if crate::side_channel::persist_answer(answer, true).is_none() {
+            return;
+        }
+        record_turn(&doc_for_add, &key, turn_for_add.clone());
+        button.set_sensitive(false);
+        set_instruct_status(&doc_for_add, &i18n::msg("Added answer to context"), false);
+    });
+    doc.thread_detail.append(&add);
+}
+
 /// Programmatic document rewrite (plan applies): the applying guard keeps
 /// the changed handler from dropping the plan/proposal this very apply
 /// owns; dirty + title + placeholder still sync.
@@ -4479,6 +4718,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             plan_round: Rc::new(Cell::new(None)),
             threads: RefCell::new(HashMap::new()),
             question_toggle: question_toggle.clone(),
+            context_ui: ContextUi::new(),
             thread_section: gtk::Box::new(gtk::Orientation::Vertical, 6),
             thread_list: gtk::Box::new(gtk::Orientation::Vertical, 2),
             thread_empty: gtk::Label::new(None),
@@ -4507,6 +4747,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         });
 
         build_inspector_ui(&doc);
+        build_context_ui(&doc);
 
         // The struct-built action buttons carry their translated,
         // registered labels right after construction.
@@ -5183,9 +5424,11 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         header_spacer.set_hexpand(true);
         panel_header.append(&header_spacer);
         panel_header.append(&doc.question_toggle);
+        panel_header.append(&doc.context_ui.toggle);
         panel_header.append(&doc.inspector_toggle);
         panel.append(&panel_header);
         panel.append(&doc.inspector_panel);
+        panel.append(&doc.context_ui.section);
         let intent_menu = build_instruct_bar(&doc);
         panel.append(&doc.instruct_bar);
         let (accept_button, reject_button) = build_diff_panel(&doc);
@@ -5523,6 +5766,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         target,
                         instruction,
                         model,
+                        ephemeral,
                     } = msg;
                     let route = route_request_result(
                         &doc.instruct_round,
@@ -5552,7 +5796,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         continue;
                     }
                     if !current_round || !current_target {
-                        record_unlanded_chat(&doc, &target, &instruction, &model, outcome);
+                        if !ephemeral {
+                            record_unlanded_chat(&doc, &target, &instruction, &model, outcome);
+                        }
                         continue;
                     }
                     let Some(tab) = current_target_tab(&doc, &target) else {
@@ -5564,7 +5810,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         // still happened against ITS document — the
                         // answer arrived but was never seen
                         // (Unanswered); an error records as errored.
-                        record_unlanded_chat(&doc, &target, &instruction, &model, outcome);
+                        if !ephemeral {
+                            record_unlanded_chat(&doc, &target, &instruction, &model, outcome);
+                        }
                         continue;
                     };
                     let mut turn =
@@ -5575,12 +5823,24 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                             // Copy is the user's act; applying never
                             // happens, DEC-0057 §7).
                             history::set_answer(&mut turn, answer);
+                            if ephemeral {
+                                set_instruct_status(
+                                    &doc,
+                                    &i18n::msg("Ephemeral /btw answer \u{2014} not saved"),
+                                    false,
+                                );
+                                show_transient_answer(&doc, &turn, &target);
+                                continue;
+                            }
                             set_instruct_status(&doc, "", false);
                         }
                         Err(e) => {
                             let text = e.clone();
                             eprintln!("[re-gestalt] editor: chat failed: {text}");
                             set_instruct_status(&doc, &text, true);
+                            if ephemeral {
+                                continue;
+                            }
                             history::set_error(&mut turn, &e);
                         }
                     }
@@ -5657,25 +5917,50 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 .selection_bounds()
                 .map(|(s, e)| (s.offset(), e.offset()));
             let chars: Vec<char> = buffer_text(&tab.buffer).chars().collect();
+            let content: String = chars.iter().collect();
+            let tags = context_tags_from_buffer(&tab.buffer);
+            let ephemeral_question = crate::side_channel::parse_btw(&instruction, &content);
+            let ephemeral = ephemeral_question.is_some();
 
-            if doc.question_toggle.is_active() {
+            if doc.question_toggle.is_active() || ephemeral {
                 // --- The Question round (UX-08): the chat call — free
                 // text, never JSON, never applied to the document
                 // (DEC-0057 §7). The context: the selection (the
                 // question is ABOUT it) or the whole document; the
                 // thread history rides along (the multi-turn value).
-                let context = match instruct_gate(sel_offsets) {
+                let (context, freeze) = match instruct_gate(sel_offsets) {
                     Some((s, e)) if e <= chars.len() => {
-                        let selection: String = chars[s..e].iter().collect();
-                        let content: String = chars.iter().collect();
-                        let (before, after) = context_around(&content, s, e);
-                        chat_context(Some((&selection, &before, &after)), "")
+                        match tags.project_selection(&content, crate::context::TextSpan::new(s, e))
+                        {
+                            Ok(projected) => {
+                                let (before, after) = context_around(
+                                    &projected.document,
+                                    projected.start,
+                                    projected.end,
+                                );
+                                (
+                                    chat_context(Some((&projected.selection, &before, &after)), ""),
+                                    projected.freeze,
+                                )
+                            }
+                            Err(error) => {
+                                set_instruct_status(doc, &error, true);
+                                return;
+                            }
+                        }
                     }
-                    _ => {
-                        let content: String = chars.iter().collect();
-                        chat_context(None, &content)
-                    }
+                    _ => match tags.project(&content) {
+                        Ok(projected) => (chat_context(None, &projected.text), projected.freeze),
+                        Err(error) => {
+                            set_instruct_status(doc, &error, true);
+                            return;
+                        }
+                    },
                 };
+                let ephemeral_question = ephemeral_question.map(|mut question| {
+                    question.context = context.clone();
+                    question
+                });
                 doc.inflight.set(true);
                 doc.propose_button.set_sensitive(false);
                 refresh_instruct_bar_state(doc, current_has_selection(doc));
@@ -5687,18 +5972,25 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 // key the round still fails honestly in the status line.
                 let config = crate::settings::Store::open().ai_config();
                 let model = config.model.clone();
-                // The thread history for the chat round (the lazy disk
-                // load — the restart re-offers the conversation).
-                let key = tab_history_key(&tab);
-                let history_lines = {
-                    let dir = history::history_dir();
-                    let mut threads = doc.threads.borrow_mut();
-                    let thread = threads.entry(key.clone()).or_insert_with(|| {
-                        dir.as_ref()
-                            .and_then(|d| history::read_history(d, &key))
-                            .unwrap_or_default()
-                    });
-                    history::history_context(&thread.turns)
+                // Ordinary questions use the persistent thread. A /btw
+                // question deliberately uses an empty history and never
+                // reads or writes that thread unless the user later opts in.
+                let (round_instruction, history_lines) = if let Some(question) = ephemeral_question
+                {
+                    (question.question, Vec::new())
+                } else {
+                    let key = tab_history_key(&tab);
+                    let history_lines = {
+                        let dir = history::history_dir();
+                        let mut threads = doc.threads.borrow_mut();
+                        let thread = threads.entry(key.clone()).or_insert_with(|| {
+                            dir.as_ref()
+                                .and_then(|d| history::read_history(d, &key))
+                                .unwrap_or_default()
+                        });
+                        history::history_context(&thread.turns)
+                    };
+                    (instruction.clone(), history_lines)
                 };
                 let chat_tx = chat_tx.clone();
                 // Stream the answer live into the preview (the UX-04
@@ -5706,7 +5998,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 let delta_tx = idelta_for_propose.clone();
                 // The thinking controls (AW-04): the round reads the
                 // state at send time (owned — no borrow across await).
-                let selections = round_selections(doc, tab.id);
+                let mut selections = round_selections(doc, tab.id);
+                selections.freeze = freeze;
                 let inspector = begin_request_round(doc, &tab);
                 let generation = tab.request_generation.get();
                 doc.instruct_round.set(Some(RequestRound {
@@ -5719,7 +6012,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         &selections,
                         &history_lines,
                         &context,
-                        &instruction,
+                        &round_instruction,
                         Some(delta_tx),
                         inspector,
                     )
@@ -5728,8 +6021,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         outcome,
                         generation,
                         target,
-                        instruction,
+                        instruction: round_instruction,
                         model,
+                        ephemeral,
                     });
                 });
                 return;
@@ -5749,9 +6043,18 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             if sel_end > chars.len() {
                 return; // the buffer moved under us — drop, never guess
             }
-            let selection: String = chars[sel_start..sel_end].iter().collect();
-            let content: String = chars.iter().collect();
-            let (before, after) = context_around(&content, sel_start, sel_end);
+            let projected = match tags
+                .project_selection(&content, crate::context::TextSpan::new(sel_start, sel_end))
+            {
+                Ok(projected) => projected,
+                Err(error) => {
+                    set_instruct_status(doc, &error, true);
+                    return;
+                }
+            };
+            let selection = projected.selection.clone();
+            let (before, after) =
+                context_around(&projected.document, projected.start, projected.end);
             doc.inflight.set(true);
             doc.propose_button.set_sensitive(false);
             refresh_instruct_bar_state(doc, current_has_selection(doc));
@@ -5768,6 +6071,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // contract belongs to this targeted edit round only; plan and
             // question rounds do not silently inherit an unvalidated one.
             let mut selections = round_selections(doc, tab.id);
+            selections.freeze = projected.freeze;
             let budget = contracts::change_budget_at(doc.budget.get());
             let contract_index = contract_override.unwrap_or(doc.contract.get());
             selections.contract =
@@ -6036,6 +6340,13 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             };
             let target = TabTarget::new(&tab);
             let document = buffer_text(&tab.buffer);
+            let projected = match context_tags_from_buffer(&tab.buffer).project(&document) {
+                Ok(projected) => projected,
+                Err(error) => {
+                    set_plan_status(doc, &error, true);
+                    return;
+                }
+            };
             doc.plan_busy.set(true);
             doc.plan_run.set_sensitive(false);
             set_plan_status(doc, "Asking the AI\u{2026}", false);
@@ -6050,7 +6361,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             let delta_tx = pdelta_for_run.clone();
             // The thinking controls (AW-04): the round reads the state
             // at send time (owned — no borrow across await).
-            let selections = round_selections(doc, tab.id);
+            let mut selections = round_selections(doc, tab.id);
+            selections.freeze = projected.freeze.clone();
             let inspector = begin_request_round(doc, &tab);
             let generation = tab.request_generation.get();
             doc.plan_round.set(Some(RequestRound {
@@ -6058,9 +6370,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 generation,
             }));
             relm4::spawn(async move {
-                let outcome = ai::propose_plan_stream_with_inspector(
+                let outcome = ai::propose_plan_stream_with_inspector_and_projection(
                     &config,
                     &selections,
+                    &projected,
                     &document,
                     &instruction,
                     Some(delta_tx),
@@ -6148,6 +6461,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             }
             set_instruct_status(doc, "", false);
             let incoming_tab = tab_for_page(doc, page);
+            set_context_status(doc, "", false);
             let incoming_has_selection = incoming_tab.as_ref().is_some_and(|tab| {
                 tab.buffer
                     .selection_bounds()
@@ -6633,6 +6947,19 @@ mod tests {
         // end < start is not a valid span (defensive — the buffer never
         // yields one, but the gate pins the contract).
         assert_eq!(instruct_gate(Some((7, 2))), None);
+    }
+
+    #[test]
+    fn context_masks_compress_into_character_spans() {
+        let spans = spans_from_mask(&[false, true, true, false, true]);
+        assert_eq!(
+            spans,
+            vec![
+                crate::context::TextSpan::new(1, 3),
+                crate::context::TextSpan::new(4, 5),
+            ]
+        );
+        assert!(spans_from_mask(&[false, false]).is_empty());
     }
 
     #[test]

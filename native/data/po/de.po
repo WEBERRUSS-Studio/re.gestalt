@@ -918,3 +918,42 @@ msgstr "Request gesendet. Warte auf den Anbieter…"
 msgid "Request cancelled before sending."
 msgstr "Request vor dem Senden abgebrochen."
 
+msgid "Add answer to context"
+msgstr "Antwort zum Kontext hinzufügen"
+
+msgid "Added answer to context"
+msgstr "Antwort zum Kontext hinzugefügt"
+
+msgid "Clear context marks"
+msgstr "Kontextmarkierungen löschen"
+
+msgid "Context"
+msgstr "Kontext"
+
+msgid "Context marks cleared"
+msgstr "Kontextmarkierungen gelöscht"
+
+msgid "Ephemeral /btw answer — not saved"
+msgstr "Flüchtige /btw-Antwort — nicht gespeichert"
+
+msgid "Exclude from context"
+msgstr "Aus Kontext ausschließen"
+
+msgid "Freeze passage"
+msgstr "Passage einfrieren"
+
+msgid "Mark passages to exclude or freeze in AI requests"
+msgstr "Passagen zum Ausschließen oder Einfrieren in KI-Anfragen markieren"
+
+msgid "Persist this answer in the conversation only after your explicit click"
+msgstr "Diese Antwort nur nach deinem ausdrücklichen Klick im Gespräch speichern"
+
+msgid "Select text first"
+msgstr "Zuerst Text auswählen"
+
+msgid "Marked as frozen in AI requests"
+msgstr "Als in KI-Anfragen eingefroren markiert"
+
+msgid "Marked as excluded from AI context"
+msgstr "Als aus dem KI-Kontext ausgeschlossen markiert"
+

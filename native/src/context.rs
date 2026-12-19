@@ -39,6 +39,39 @@ pub struct ContextTags {
 pub struct RequestProjection {
     pub text: String,
     pub freeze: Vec<String>,
+    /// For each character in `text`, the index of that character in the
+    /// original document. This lets plan anchors be checked against both
+    /// snapshots without guessing across an excluded range.
+    pub(crate) source_char_indexes: Vec<usize>,
+}
+
+impl RequestProjection {
+    /// Map a byte range in the projected snapshot to the corresponding
+    /// character range in the source snapshot. A range spanning an excluded
+    /// gap does not map to the same text and is rejected by the caller.
+    pub(crate) fn source_char_range(
+        &self,
+        projected: &str,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Option<(usize, usize)> {
+        if projected != self.text
+            || start_byte > end_byte
+            || end_byte > projected.len()
+            || !projected.is_char_boundary(start_byte)
+            || !projected.is_char_boundary(end_byte)
+        {
+            return None;
+        }
+        let start_char = projected[..start_byte].chars().count();
+        let end_char = projected[..end_byte].chars().count();
+        if start_char >= end_char || end_char > self.source_char_indexes.len() {
+            return None;
+        }
+        let source_start = *self.source_char_indexes.get(start_char)?;
+        let source_end = self.source_char_indexes.get(end_char - 1)? + 1;
+        Some((source_start, source_end))
+    }
 }
 
 /// A targeted edit projection. `start`/`end` are character offsets in
@@ -78,10 +111,22 @@ impl ContextTags {
 
     /// Project a whole-document context without changing the source snapshot.
     pub fn project(&self, text: &str) -> Result<RequestProjection, String> {
-        self.validate(text.chars().count())?;
+        let char_len = text.chars().count();
+        self.validate(char_len)?;
+        let excluded = normalize(&self.excluded)?;
+        let exclusion_mask = exclusion_mask(text, &excluded)?;
+        let mut source_char_indexes = Vec::new();
+        let mut projected = String::with_capacity(text.len());
+        for (index, ch) in text.chars().enumerate() {
+            if !exclusion_mask[index] {
+                source_char_indexes.push(index);
+                projected.push(ch);
+            }
+        }
         Ok(RequestProjection {
-            text: filter_excluded(text, &self.excluded)?,
+            text: projected,
             freeze: frozen_passages(text, &self.frozen)?,
+            source_char_indexes,
         })
     }
 

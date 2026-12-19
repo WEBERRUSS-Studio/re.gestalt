@@ -918,3 +918,42 @@ msgstr "İstek gönderildi. Sağlayıcı bekleniyor…"
 msgid "Request cancelled before sending."
 msgstr "Gönderilmeden önce istek iptal edildi."
 
+msgid "Add answer to context"
+msgstr "Yanıtı bağlama ekle"
+
+msgid "Added answer to context"
+msgstr "Yanıt bağlama eklendi"
+
+msgid "Clear context marks"
+msgstr "Bağlam işaretlerini temizle"
+
+msgid "Context"
+msgstr "Bağlam"
+
+msgid "Context marks cleared"
+msgstr "Bağlam işaretleri temizlendi"
+
+msgid "Ephemeral /btw answer — not saved"
+msgstr "Geçici /btw yanıtı — kaydedilmedi"
+
+msgid "Exclude from context"
+msgstr "Bağlamdan çıkar"
+
+msgid "Freeze passage"
+msgstr "Paragrafı dondur"
+
+msgid "Mark passages to exclude or freeze in AI requests"
+msgstr "Yapay zeka isteklerinde çıkarılacak veya dondurulacak paragrafları işaretle"
+
+msgid "Persist this answer in the conversation only after your explicit click"
+msgstr "Bu yanıtı yalnızca açık tıklamanızdan sonra konuşmaya kaydet"
+
+msgid "Select text first"
+msgstr "Önce metin seç"
+
+msgid "Marked as frozen in AI requests"
+msgstr "Yapay zeka isteklerinde dondurulmuş olarak işaretlendi"
+
+msgid "Marked as excluded from AI context"
+msgstr "Yapay zeka bağlamından çıkarılmış olarak işaretlendi"
+
