@@ -29,7 +29,7 @@ libadwaita = { version = "0.9", features = ["v1_4", "v1_5", "gtk_v4_10"] }
 ksni = "0.3"
 # relm4 already depends on tokio (its component runtime); the tray's retry
 # scheduler reuses it — no new weight in the tree.
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "macros", "rt", "rt-multi-thread", "sync"] }
 # The interim JSON store for first-run/onboarding until settings migrate
 # to GSettings. serde 1.0 is already in the tree (via relm4/zbus);
 # serde_json (MIT) adds itself + iters/memchr — no new weight class.

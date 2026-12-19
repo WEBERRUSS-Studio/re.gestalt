@@ -90,6 +90,19 @@ verified**, while the shared protected-content rules stay in force. **Shorten
 without losing information** also checks mechanically that the replacement is
 shorter.
 
+The AI panel header also has **</> Raw Prompt**. Enable it and start a round:
+the exact serialized request is prepared as a read-only, selectable dry-run,
+and no HTTP request is sent until **Send**. **Cancel** aborts the pending
+attempt, including after **Send** while it is still in flight. Streaming and
+each HTTP-400 non-streaming fallback attempt require their own confirmation. The view displays the exact reqwest body bytes, not a
+re-serialized or pretty-printed copy, including the assembled system prompt,
+context/history and active thinking and sampling fields. Each round has a
+generation-scoped, per-tab snapshot route; delayed fallback snapshots cannot
+overwrite a newer round. The body can contain document context, so it is kept
+in memory only and is not logged or persisted. The inspector does not build a
+second prompt; the same serialization boundary covers assistant and editor
+transport identity tests.
+
 Nothing the AI produces touches the document by itself: every edit arrives as
 a **proposal → diff → accept/reject**, each tab keeps its own pending
 proposal when you switch away, and a question answer enters the text only

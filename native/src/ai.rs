@@ -36,6 +36,9 @@ use crate::thinking;
 /// forever. 120 s covers slow local models (Ollama) with long outputs.
 const AI_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The user cancelled a prepared request before its bytes were sent (AW-11).
+pub const REQUEST_CANCELLED: &str = "Request cancelled before sending";
+
 /// Request body for the OpenAI Chat Completions API.
 #[derive(Debug, Serialize)]
 struct ChatRequest {
@@ -72,6 +75,242 @@ struct ChatRequest {
     repetition_penalty: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<serde_json::Value>,
+}
+
+/// The two transport shapes an inspector can prepare (AW-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestAttempt {
+    Streaming,
+    NonStreaming,
+}
+
+/// An owned, read-only snapshot of one prepared request attempt (AW-11).
+/// `body` is the exact byte vector passed to reqwest after confirmation;
+/// `tab_id` is transport correlation only and is never serialized. The body
+/// can contain document context, so it is neither logged nor persisted.
+#[derive(Debug, Clone)]
+pub struct RequestSnapshot {
+    pub body: Vec<u8>,
+    pub tab_id: Option<u64>,
+    pub sequence: u64,
+    pub generation: u64,
+    pub attempt: RequestAttempt,
+}
+
+impl RequestSnapshot {
+    /// The exact serialized request as UTF-8 text. In particular, this does
+    /// not parse and pretty-print a second JSON representation.
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.body).expect("serialized JSON is UTF-8")
+    }
+}
+
+/// The explicit choice for one prepared attempt. Nothing is sent on Cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestDecision {
+    Confirm,
+    Cancel,
+}
+
+/// Shared cancellation state for one inspector round. The decision channel
+/// alone is not sufficient: Confirm may already be queued when Cancel or a
+/// newer round arrives. This flag is checked again at the transport boundary.
+#[derive(Clone)]
+pub struct RequestCancellation {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+    /// Linearizes Cancel with the first poll of reqwest's send future. A
+    /// cancellation that wins this lock prevents the POST from starting;
+    /// one that arrives later is after the send-start boundary.
+    send_lock: std::sync::Arc<std::sync::Mutex<()>>,
+}
+
+impl RequestCancellation {
+    fn new() -> Self {
+        Self {
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            send_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        }
+    }
+
+    pub fn cancel(&self) {
+        let guard = self.send_guard();
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(guard);
+        self.notify.notify_one();
+    }
+
+    fn send_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.send_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn ensure_active(&self) -> Result<(), String> {
+        if self.is_cancelled() {
+            Err(REQUEST_CANCELLED.to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn cancelled(&self) {
+        if !self.is_cancelled() {
+            self.notify.notified().await;
+        }
+    }
+}
+
+/// Per-round transport inspection state. The editor owns the snapshot
+/// receiver and decision sender; the AI task owns this receiver and waits
+/// before every streaming, blocking, or fallback attempt.
+pub struct RequestInspector {
+    generation: u64,
+    sequence: u64,
+    snapshot_tx: std::sync::mpsc::Sender<RequestSnapshot>,
+    decision_rx: tokio::sync::mpsc::Receiver<RequestDecision>,
+    cancellation: RequestCancellation,
+}
+
+impl RequestInspector {
+    pub fn new(
+        generation: u64,
+        snapshot_tx: std::sync::mpsc::Sender<RequestSnapshot>,
+        decision_rx: tokio::sync::mpsc::Receiver<RequestDecision>,
+    ) -> Self {
+        Self {
+            generation,
+            sequence: 0,
+            snapshot_tx,
+            decision_rx,
+            cancellation: RequestCancellation::new(),
+        }
+    }
+
+    /// The editor retains this handle so Cancel and a newer round can win
+    /// even when a Confirm decision is already queued.
+    pub fn cancellation(&self) -> RequestCancellation {
+        self.cancellation.clone()
+    }
+}
+
+/// Serialize the exact request value once and create its inspector snapshot.
+/// The returned bytes are the body used by the transport; the snapshot keeps
+/// those same bytes rather than reconstructing a JSON value.
+fn serialize_request(
+    request: &ChatRequest,
+    tab_id: Option<u64>,
+    attempt: RequestAttempt,
+    generation: u64,
+    sequence: u64,
+) -> Result<(Vec<u8>, RequestSnapshot), String> {
+    let bytes = serde_json::to_vec(request)
+        .map_err(|error| format!("Failed to serialize AI request: {error}"))?;
+    let snapshot = RequestSnapshot {
+        body: bytes.clone(),
+        tab_id,
+        sequence,
+        generation,
+        attempt,
+    };
+    Ok((bytes, snapshot))
+}
+
+/// Prepare one attempt and, when an inspector is installed, wait for its
+/// explicit decision. The caller sends the returned bytes unchanged.
+async fn request_body(
+    request: &ChatRequest,
+    tab_id: Option<u64>,
+    attempt: RequestAttempt,
+    mut inspector: Option<&mut RequestInspector>,
+) -> Result<Vec<u8>, String> {
+    let (generation, sequence) = if let Some(inspector) = inspector.as_mut() {
+        inspector.sequence += 1;
+        (inspector.generation, inspector.sequence)
+    } else {
+        (0, 0)
+    };
+    let (bytes, snapshot) = serialize_request(request, tab_id, attempt, generation, sequence)?;
+    if let Some(inspector) = inspector {
+        inspector
+            .snapshot_tx
+            .send(snapshot)
+            .map_err(|_| REQUEST_CANCELLED.to_string())?;
+        let cancellation = inspector.cancellation.clone();
+        let decision = tokio::select! {
+            decision = inspector.decision_rx.recv() => decision,
+            _ = cancellation.cancelled() => None,
+        };
+        return match decision {
+            Some(RequestDecision::Confirm) => {
+                // A Cancel or a newer round may have won while Confirm was
+                // queued. Cancellation is terminal for this attempt.
+                cancellation.ensure_active()?;
+                Ok(bytes)
+            }
+            Some(RequestDecision::Cancel) | None => Err(REQUEST_CANCELLED.to_string()),
+        };
+    }
+    Ok(bytes)
+}
+
+/// POST an already-serialized request body. Keeping this boundary shared
+/// ensures the inspector and the wire request cannot drift apart.
+async fn post_request_body(
+    client: &reqwest::Client,
+    endpoint: &str,
+    api_key: &str,
+    body: Vec<u8>,
+    cancellation: Option<&RequestCancellation>,
+) -> Result<reqwest::Response, String> {
+    // This is deliberately the last check before reqwest starts the POST.
+    // In particular, a late Confirm must not resurrect a cancelled round.
+    if let Some(cancellation) = cancellation {
+        cancellation.ensure_active()?;
+    }
+    let send = client
+        .post(endpoint)
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {api_key}"))
+        .body(body)
+        .send();
+    tokio::pin!(send);
+    if let Some(cancellation) = cancellation {
+        let mut send_started = false;
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(REQUEST_CANCELLED.to_string()),
+            result = std::future::poll_fn(|cx| {
+                if !send_started {
+                    // Cancel takes the same lock. It therefore cannot slip
+                    // between this check and the first send-future poll.
+                    let _guard = cancellation.send_guard();
+                    if cancellation.is_cancelled() {
+                        return std::task::Poll::Ready(Err(REQUEST_CANCELLED.to_string()));
+                    }
+                    send_started = true;
+                }
+                match std::future::Future::poll(send.as_mut(), cx) {
+                    std::task::Poll::Ready(Ok(response)) => {
+                        std::task::Poll::Ready(Ok(response))
+                    }
+                    std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(Err(
+                        format!("Network error: {error}"),
+                    )),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            }) => result,
+        }
+    } else {
+        send.await
+            .map_err(|error| format!("Network error: {error}"))
+    }
 }
 
 /// `stream_options` of the chat-completions request: ask the provider to
@@ -357,7 +596,21 @@ pub async fn send_prompt(
     opts: PromptOptions,
     delta_tx: std::sync::mpsc::Sender<String>,
 ) -> Result<PromptResult, String> {
+    send_prompt_with_inspector(config, opts, delta_tx, None).await
+}
+
+/// The assistant transport with an optional pre-send inspector. The ordinary
+/// `send_prompt` wrapper above keeps the assistant's existing behavior; the
+/// inspector variant is shared by the transport identity tests and any future
+/// assistant preview surface.
+pub async fn send_prompt_with_inspector(
+    config: &AIConfig,
+    opts: PromptOptions,
+    delta_tx: std::sync::mpsc::Sender<String>,
+    mut inspector: Option<RequestInspector>,
+) -> Result<PromptResult, String> {
     let used_model = opts.model.unwrap_or_else(|| config.model.clone());
+    let request_tab_id = opts.selections.request_tab_id;
     // Sanitize the numeric parameters (clamps max_tokens=0 and out-of-range /
     // non-finite temperature) — a single choke point covering both the
     // caller-provided overrides and the config defaults.
@@ -444,21 +697,28 @@ pub async fn send_prompt(
         options: sb.options.clone(),
     };
 
-    let resp = client
-        .post(&endpoint)
-        .header("Content-Type", "application/json")
-        .header("Authorization", format!("Bearer {}", config.api_key))
-        .json(&request)
-        .send()
-        .await
-        .map_err(|e| {
-            let msg = format!("Network error: {}", e);
-            eprintln!(
-                "[re-gestalt] ai: request failed after {:?}: {msg}",
-                started.elapsed()
-            );
-            msg
-        })?;
+    let body = request_body(
+        &request,
+        request_tab_id,
+        RequestAttempt::Streaming,
+        inspector.as_mut(),
+    )
+    .await?;
+    let resp = post_request_body(
+        &client,
+        &endpoint,
+        &config.api_key,
+        body,
+        inspector.as_ref().map(|inspector| &inspector.cancellation),
+    )
+    .await
+    .map_err(|msg| {
+        eprintln!(
+            "[re-gestalt] ai: request failed after {:?}: {msg}",
+            started.elapsed()
+        );
+        msg
+    })?;
 
     let status = resp.status();
 
@@ -515,7 +775,21 @@ pub async fn send_prompt(
             repetition_penalty: sb.repetition_penalty,
             options: sb.options.clone(),
         };
-        return send_blocking(&endpoint, &config.api_key, &fallback, started).await;
+        let body = request_body(
+            &fallback,
+            request_tab_id,
+            RequestAttempt::NonStreaming,
+            inspector.as_mut(),
+        )
+        .await?;
+        return send_blocking(
+            &endpoint,
+            &config.api_key,
+            body,
+            inspector.as_ref().map(|inspector| &inspector.cancellation),
+            started,
+        )
+        .await;
     }
 
     // The provider answered the streaming request with a PLAIN JSON body
@@ -572,22 +846,17 @@ pub async fn send_prompt(
 async fn send_blocking(
     endpoint: &str,
     api_key: &str,
-    request: &ChatRequest,
+    body: Vec<u8>,
+    cancellation: Option<&RequestCancellation>,
     started: std::time::Instant,
 ) -> Result<PromptResult, String> {
     let client = reqwest::Client::builder()
         .timeout(AI_REQUEST_TIMEOUT)
         .build()
         .expect("reqwest client builder");
-    let resp = client
-        .post(endpoint)
-        .header("Content-Type", "application/json")
-        .header("Authorization", format!("Bearer {api_key}"))
-        .json(request)
-        .send()
+    let resp = post_request_body(&client, endpoint, api_key, body, cancellation)
         .await
-        .map_err(|e| {
-            let msg = format!("Network error: {e}");
+        .map_err(|msg| {
             eprintln!(
                 "[re-gestalt] ai: request failed after {:?}: {msg}",
                 started.elapsed()
@@ -749,6 +1018,28 @@ pub struct DiffHunk {
 pub struct WordSpan {
     pub kind: String,
     pub text: String,
+}
+
+/// The owned-by-borrow inputs of one targeted edit round. Grouping them
+/// keeps the inspector-aware transport signature small without changing the
+/// existing public `propose_edit_stream` API.
+#[derive(Debug, Clone, Copy)]
+pub struct EditRound<'a> {
+    selection: &'a str,
+    before: &'a str,
+    after: &'a str,
+    instruction: &'a str,
+}
+
+impl<'a> EditRound<'a> {
+    pub fn new(selection: &'a str, before: &'a str, after: &'a str, instruction: &'a str) -> Self {
+        Self {
+            selection,
+            before,
+            after,
+            instruction,
+        }
+    }
 }
 
 /// The edit proposal: the extracted replacement plus the
@@ -996,11 +1287,12 @@ pub fn word_spans(old: &str, new: &str) -> (Vec<WordSpan>, Vec<WordSpan>) {
 /// a multi-byte character), the shared `StreamAccumulator`,
 /// `data: [DONE]` ends the stream, a plain-JSON answer to a stream
 /// request is parsed the blocking way.
-async fn chat_raw(
+async fn chat_raw_with_inspector(
     config: &AIConfig,
     sel: &PromptSelections,
     messages: Vec<ChatMessage>,
     delta_tx: Option<&std::sync::mpsc::Sender<String>>,
+    mut inspector: Option<RequestInspector>,
 ) -> Result<String, String> {
     // The sampling body (AW-05): the preset's parameters or the config
     // defaults (sanitized); the temperature rides the body with them.
@@ -1037,21 +1329,28 @@ async fn chat_raw(
             repetition_penalty: sb.repetition_penalty,
             options: sb.options.clone(),
         };
-        let resp = client
-            .post(&endpoint)
-            .header("Content-Type", "application/json")
-            .header("Authorization", format!("Bearer {}", config.api_key))
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| format!("Network error: {e}"))?;
+        let body = request_body(
+            &request,
+            sel.request_tab_id,
+            RequestAttempt::Streaming,
+            inspector.as_mut(),
+        )
+        .await?;
+        let resp = post_request_body(
+            &client,
+            &endpoint,
+            &config.api_key,
+            body,
+            inspector.as_ref().map(|inspector| &inspector.cancellation),
+        )
+        .await?;
 
         if resp.status() == reqwest::StatusCode::BAD_REQUEST {
             // Streaming rejected before the first chunk — the legacy
             // non-streaming round, unchanged behavior.
             eprintln!("[re-gestalt] ai: streaming rejected (400) — falling back to non-streaming");
-            return chat_raw_blocking(
-                &client, &endpoint, config, sel, messages, used_temp, used_max,
+            return chat_raw_blocking_with_inspector(
+                &client, &endpoint, config, sel, messages, inspector,
             )
             .await;
         }
@@ -1098,27 +1397,28 @@ async fn chat_raw(
         return Ok(acc.content);
     }
 
-    chat_raw_blocking(
-        &client, &endpoint, config, sel, messages, used_temp, used_max,
-    )
-    .await
+    chat_raw_blocking_with_inspector(&client, &endpoint, config, sel, messages, inspector).await
 }
 
-async fn chat_raw_blocking(
+async fn chat_raw_blocking_with_inspector(
     client: &reqwest::Client,
     endpoint: &str,
     config: &AIConfig,
     sel: &PromptSelections,
     messages: Vec<ChatMessage>,
-    used_temp: f32,
-    used_max: u32,
+    mut inspector: Option<RequestInspector>,
 ) -> Result<String, String> {
+    // Recompute the same deterministic values as the streaming caller;
+    // keeping them out of this helper's signature avoids a parallel parameter
+    // source while the retry still carries the identical payload.
+    let sb = sampling_body(sel, config);
+    let used_temp = sb.temperature;
+    let (_, used_max) = sanitize_ai_params(config.temperature, config.max_tokens);
     // The thinking payload (DEC-0059): absent unless thinking is on.
     let (chat_template_kwargs, reasoning_budget) =
         thinking::payload(sel.thinking_enabled, sel.thinking_depth);
-    // The sampling body (AW-05): the same fields as the streaming round
-    // — the retry carries the identical request.
-    let sb = sampling_body(sel, config);
+    // The sampling body (AW-05) is the same deterministic value as the
+    // streaming round — the retry carries the identical request.
     let request = ChatRequest {
         model: config.model.clone(),
         messages,
@@ -1136,14 +1436,21 @@ async fn chat_raw_blocking(
         repetition_penalty: sb.repetition_penalty,
         options: sb.options.clone(),
     };
-    let resp = client
-        .post(endpoint)
-        .header("Content-Type", "application/json")
-        .header("Authorization", format!("Bearer {}", config.api_key))
-        .json(&request)
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {e}"))?;
+    let body = request_body(
+        &request,
+        sel.request_tab_id,
+        RequestAttempt::NonStreaming,
+        inspector.as_mut(),
+    )
+    .await?;
+    let resp = post_request_body(
+        client,
+        endpoint,
+        &config.api_key,
+        body,
+        inspector.as_ref().map(|inspector| &inspector.cancellation),
+    )
+    .await?;
     if !resp.status().is_success() {
         return Err(api_error_message(resp).await);
     }
@@ -1239,11 +1546,24 @@ pub async fn send_chat(
     instruction: &str,
     delta_tx: Option<std::sync::mpsc::Sender<String>>,
 ) -> Result<String, String> {
+    send_chat_with_inspector(config, sel, history, context, instruction, delta_tx, None).await
+}
+
+/// The chat transport with an optional pre-send inspector (AW-11).
+pub async fn send_chat_with_inspector(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    history: &[(String, String)],
+    context: &str,
+    instruction: &str,
+    delta_tx: Option<std::sync::mpsc::Sender<String>>,
+    inspector: Option<RequestInspector>,
+) -> Result<String, String> {
     let messages: Vec<ChatMessage> = chat_messages(sel, history, context, instruction)
         .into_iter()
         .map(|(role, content)| ChatMessage { role, content })
         .collect();
-    let raw = chat_raw(config, sel, messages, delta_tx.as_ref()).await?;
+    let raw = chat_raw_with_inspector(config, sel, messages, delta_tx.as_ref(), inspector).await?;
     Ok(strip_thinking_tags(&raw))
 }
 
@@ -1320,21 +1640,45 @@ pub async fn propose_edit_stream(
     instruction: &str,
     delta_tx: Option<std::sync::mpsc::Sender<String>>,
 ) -> Result<EditProposal, String> {
+    propose_edit_stream_with_inspector(
+        config,
+        sel,
+        EditRound::new(selection, before, after, instruction),
+        delta_tx,
+        None,
+    )
+    .await
+}
+
+/// The edit transport with an optional pre-send inspector (AW-11).
+pub async fn propose_edit_stream_with_inspector(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    round: EditRound<'_>,
+    delta_tx: Option<std::sync::mpsc::Sender<String>>,
+    inspector: Option<RequestInspector>,
+) -> Result<EditProposal, String> {
     let started = std::time::Instant::now();
 
-    let messages = edit_messages(sel, selection, before, after, instruction);
+    let messages = edit_messages(
+        sel,
+        round.selection,
+        round.before,
+        round.after,
+        round.instruction,
+    );
 
     // The round streams when a delta channel is given (the editor's
     // live suggestion view); extraction still runs on COMPLETION only —
     // a half-streamed JSON object is exactly the failure mode this
     // contract exists to survive, and the extractor is unchanged.
-    let raw = chat_raw(config, sel, messages, delta_tx.as_ref()).await?;
+    let raw = chat_raw_with_inspector(config, sel, messages, delta_tx.as_ref(), inspector).await?;
 
     let replacement = extract_replacement(&raw)?;
-    let proposal = edit_proposal(sel, selection, replacement);
+    let proposal = edit_proposal(sel, round.selection, replacement);
     eprintln!(
         "[re-gestalt] ai: edit proposal ok: {} -> {} chars, {} hunks in {:?}",
-        selection.len(),
+        round.selection.len(),
         proposal.replacement.len(),
         proposal.diff.len(),
         started.elapsed()
@@ -1604,11 +1948,23 @@ pub async fn propose_plan_stream(
     instruction: &str,
     delta_tx: Option<std::sync::mpsc::Sender<String>>,
 ) -> Result<Vec<ResolvedEdit>, String> {
+    propose_plan_stream_with_inspector(config, sel, document, instruction, delta_tx, None).await
+}
+
+/// The plan transport with an optional pre-send inspector (AW-11).
+pub async fn propose_plan_stream_with_inspector(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    document: &str,
+    instruction: &str,
+    delta_tx: Option<std::sync::mpsc::Sender<String>>,
+    inspector: Option<RequestInspector>,
+) -> Result<Vec<ResolvedEdit>, String> {
     let started = std::time::Instant::now();
 
     let messages = plan_messages(sel, document, instruction);
 
-    let raw = chat_raw(config, sel, messages, delta_tx.as_ref()).await?;
+    let raw = chat_raw_with_inspector(config, sel, messages, delta_tx.as_ref(), inspector).await?;
 
     let edits = extract_edits(&raw)?;
     let resolved = resolve_plan(document, &edits);
@@ -1664,12 +2020,16 @@ pub async fn fetch_models(config: &AIConfig) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AIConfig, CHAT_SYSTEM_PROMPT, ChatRequest, ChatResponse, EDIT_SYSTEM_PROMPT,
-        INVALID_EDIT_RESPONSE, PLAN_SYSTEM_PROMPT, PromptSelections, StreamAccumulator,
-        build_api_url, chat_messages, diff_selection, edit_messages, edit_proposal,
-        extract_replacement, plan_messages, raw_content_of, sampling, sampling_body,
-        sanitize_ai_params, strip_thinking_tags, thinking, word_spans,
+        AIConfig, CHAT_SYSTEM_PROMPT, ChatRequest, ChatResponse, EDIT_SYSTEM_PROMPT, EditRound,
+        INVALID_EDIT_RESPONSE, PLAN_SYSTEM_PROMPT, PromptOptions, PromptSelections,
+        REQUEST_CANCELLED, RequestAttempt, RequestCancellation, RequestDecision, RequestInspector,
+        RequestSnapshot, StreamAccumulator, StreamOptions, build_api_url, chat_messages,
+        diff_selection, edit_messages, edit_proposal, extract_replacement, plan_messages,
+        post_request_body, propose_edit_stream_with_inspector, propose_plan_stream_with_inspector,
+        raw_content_of, sampling, sampling_body, sanitize_ai_params, send_chat_with_inspector,
+        send_prompt_with_inspector, serialize_request, strip_thinking_tags, thinking, word_spans,
     };
+    use crate::prompt_build;
     use crate::thinking::ThinkingDepth;
 
     #[test]
@@ -2481,6 +2841,677 @@ mod tests {
             repetition_penalty: sb.repetition_penalty,
             options: sb.options,
         }
+    }
+
+    #[test]
+    fn inspector_snapshot_is_identical_to_the_serialized_request_bytes() {
+        let request = request_for(&PromptSelections::default());
+        let expected = serde_json::to_vec(&request).unwrap();
+        let (wire, snapshot) =
+            serialize_request(&request, Some(41), RequestAttempt::NonStreaming, 3, 1).unwrap();
+
+        assert_eq!(wire, expected);
+        assert_eq!(snapshot.body, wire);
+        assert_eq!(snapshot.as_str().as_bytes(), wire);
+        assert_eq!(snapshot.tab_id, Some(41));
+        assert_eq!(snapshot.generation, 3);
+        assert_eq!(snapshot.attempt, RequestAttempt::NonStreaming);
+    }
+
+    #[test]
+    fn inspector_correlation_never_changes_the_prompt_or_request_body() {
+        let plain = PromptSelections::default();
+        let tagged = PromptSelections {
+            request_tab_id: Some(99),
+            ..plain.clone()
+        };
+        assert_eq!(
+            prompt_build::instructions(&plain),
+            prompt_build::instructions(&tagged)
+        );
+        assert_eq!(
+            prompt_build::compose_system("base", &plain),
+            prompt_build::compose_system("base", &tagged)
+        );
+
+        let (plain_wire, _) = serialize_request(
+            &request_for(&plain),
+            None,
+            RequestAttempt::NonStreaming,
+            0,
+            0,
+        )
+        .unwrap();
+        let (tagged_wire, snapshot) = serialize_request(
+            &request_for(&tagged),
+            tagged.request_tab_id,
+            RequestAttempt::NonStreaming,
+            4,
+            1,
+        )
+        .unwrap();
+        assert_eq!(plain_wire, tagged_wire);
+        assert!(!snapshot.as_str().contains("request_tab_id"));
+        assert_eq!(snapshot.tab_id, Some(99));
+    }
+
+    #[test]
+    fn inspector_captures_streaming_and_fallback_shapes_separately() {
+        let mut streaming = request_for(&PromptSelections::default());
+        streaming.stream = true;
+        streaming.stream_options = Some(StreamOptions {
+            include_usage: true,
+        });
+        let fallback = request_for(&PromptSelections::default());
+
+        let (_, stream_snapshot) =
+            serialize_request(&streaming, Some(7), RequestAttempt::Streaming, 9, 1).unwrap();
+        let (_, fallback_snapshot) =
+            serialize_request(&fallback, Some(7), RequestAttempt::NonStreaming, 9, 2).unwrap();
+        let stream_body: serde_json::Value = serde_json::from_slice(&stream_snapshot.body).unwrap();
+        let fallback_body: serde_json::Value =
+            serde_json::from_slice(&fallback_snapshot.body).unwrap();
+        assert_eq!(stream_body["stream"], true);
+        assert!(stream_body.get("stream_options").is_some());
+        assert_eq!(fallback_body["stream"], false);
+        assert!(fallback_body.get("stream_options").is_none());
+        assert_eq!(stream_snapshot.attempt, RequestAttempt::Streaming);
+        assert_eq!(fallback_snapshot.attempt, RequestAttempt::NonStreaming);
+        assert_ne!(stream_snapshot.sequence, fallback_snapshot.sequence);
+    }
+
+    // -----------------------------------------------------------------
+    // AW-11 transport identity: a local HTTP server records the actual
+    // request bytes. These tests drive the production functions, including
+    // their real HTTP-400 fallback branches, rather than constructing a
+    // second request for the assertion.
+    // -----------------------------------------------------------------
+
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    fn http_response(status: u16, content_type: &str, body: &str) -> String {
+        let reason = if status == 400 { "Bad Request" } else { "OK" };
+        format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn read_http_body(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).expect("read request headers");
+            assert!(read > 0, "connection closed before request headers");
+            data.extend_from_slice(&chunk[..read]);
+            if let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&data[..header_end]);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .expect("request content length");
+        while data.len() < header_end + content_length {
+            let read = stream.read(&mut chunk).expect("read request body");
+            assert!(read > 0, "connection closed before request body");
+            data.extend_from_slice(&chunk[..read]);
+        }
+        data[header_end..header_end + content_length].to_vec()
+    }
+
+    fn serve_http_inner(
+        responses: Vec<String>,
+        gate: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (body_tx, body_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            for response in responses {
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Ok(connection) => break connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= deadline {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("local HTTP accept failed: {error}"),
+                    }
+                };
+                let body = read_http_body(&mut stream);
+                body_tx.send(body).unwrap();
+                if let Some(gate) = &gate {
+                    gate.recv().unwrap();
+                }
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        (endpoint, body_rx, handle)
+    }
+
+    fn serve_http(
+        responses: Vec<String>,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        serve_http_inner(responses, None)
+    }
+
+    fn serve_http_gated(
+        responses: Vec<String>,
+        gate: std::sync::mpsc::Receiver<()>,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        serve_http_inner(responses, Some(gate))
+    }
+
+    fn inspector_channels(
+        generation: u64,
+    ) -> (
+        RequestInspector,
+        std::sync::mpsc::Receiver<RequestSnapshot>,
+        tokio::sync::mpsc::Sender<RequestDecision>,
+    ) {
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+        let (decision_tx, decision_rx) = tokio::sync::mpsc::channel(1);
+        (
+            RequestInspector::new(generation, snapshot_tx, decision_rx),
+            snapshot_rx,
+            decision_tx,
+        )
+    }
+
+    async fn next_snapshot(
+        snapshots: &std::sync::mpsc::Receiver<RequestSnapshot>,
+    ) -> RequestSnapshot {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match snapshots.try_recv() {
+                    Ok(snapshot) => return snapshot,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("inspector snapshot channel disconnected")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for prepared request")
+    }
+
+    fn assert_no_http(body_rx: &std::sync::mpsc::Receiver<Vec<u8>>) {
+        assert!(
+            matches!(
+                body_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "HTTP request arrived before explicit confirmation"
+        );
+    }
+
+    fn test_config(endpoint: String) -> AIConfig {
+        AIConfig {
+            api_endpoint: endpoint,
+            api_key: "test-key".to_string(),
+            model: "test-model".to_string(),
+            temperature: 0.7,
+            max_tokens: 2048,
+        }
+    }
+
+    fn assistant_options() -> PromptOptions {
+        PromptOptions {
+            text: "old text".to_string(),
+            prompt: "Rewrite this".to_string(),
+            system_prompt: Some("System prompt".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn streaming_response() -> String {
+        http_response(
+            200,
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n",
+        )
+    }
+
+    fn json_response(content: &str) -> String {
+        http_response(
+            200,
+            "application/json",
+            &format!("{{\"choices\":[{{\"message\":{{\"content\":{content:?}}}}}]}}"),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn assistant_inspector_sends_exact_stream_bytes_after_confirmation() {
+        let (endpoint, bodies, server) = serve_http(vec![streaming_response()]);
+        let (inspector, snapshots, decisions) = inspector_channels(5);
+        let (delta_tx, _delta_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            send_prompt_with_inspector(
+                &test_config(endpoint),
+                assistant_options(),
+                delta_tx,
+                Some(inspector),
+            )
+            .await
+        });
+
+        let snapshot = next_snapshot(&snapshots).await;
+        assert_eq!(snapshot.tab_id, None);
+        assert_eq!(snapshot.generation, 5);
+        assert_eq!(snapshot.attempt, RequestAttempt::Streaming);
+        assert_no_http(&bodies);
+
+        decisions.send(RequestDecision::Confirm).await.unwrap();
+        let wire = bodies.recv_timeout(Duration::from_secs(3)).unwrap();
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(result.content, "done");
+        assert_eq!(snapshot.body, wire);
+        assert_eq!(snapshot.as_str().as_bytes(), wire);
+        assert!(!snapshot.as_str().contains("test-key"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn assistant_http_400_fallback_requires_a_second_confirmation() {
+        let (endpoint, bodies, server) = serve_http(vec![
+            http_response(
+                400,
+                "application/json",
+                "{\"error\":{\"message\":\"no stream\"}}",
+            ),
+            json_response("done"),
+        ]);
+        let (inspector, snapshots, decisions) = inspector_channels(6);
+        let (delta_tx, _delta_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            send_prompt_with_inspector(
+                &test_config(endpoint),
+                assistant_options(),
+                delta_tx,
+                Some(inspector),
+            )
+            .await
+        });
+
+        let first = next_snapshot(&snapshots).await;
+        assert_no_http(&bodies);
+        decisions.send(RequestDecision::Confirm).await.unwrap();
+        let first_wire = bodies.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let second = next_snapshot(&snapshots).await;
+        assert_eq!(second.attempt, RequestAttempt::NonStreaming);
+        assert_eq!(second.sequence, first.sequence + 1);
+        assert_no_http(&bodies);
+        decisions.send(RequestDecision::Confirm).await.unwrap();
+        let second_wire = bodies.recv_timeout(Duration::from_secs(3)).unwrap();
+        task.await.unwrap().unwrap();
+
+        assert_eq!(first.body, first_wire);
+        assert_eq!(second.body, second_wire);
+        let first_json: serde_json::Value = serde_json::from_slice(&first_wire).unwrap();
+        let second_json: serde_json::Value = serde_json::from_slice(&second_wire).unwrap();
+        assert_eq!(first_json["stream"], true);
+        assert_eq!(second_json["stream"], false);
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inspector_cancel_sends_no_http_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (inspector, snapshots, decisions) = inspector_channels(7);
+        let (delta_tx, _delta_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            send_prompt_with_inspector(
+                &test_config(endpoint),
+                assistant_options(),
+                delta_tx,
+                Some(inspector),
+            )
+            .await
+        });
+
+        let _snapshot = next_snapshot(&snapshots).await;
+        decisions.send(RequestDecision::Cancel).await.unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        assert_eq!(error, REQUEST_CANCELLED);
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                listener.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "Cancel allowed an HTTP connection"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inspector_cancel_stops_the_http_400_fallback() {
+        let (endpoint, bodies, server) = serve_http(vec![http_response(
+            400,
+            "application/json",
+            "{\"error\":{\"message\":\"no stream\"}}",
+        )]);
+        let (inspector, snapshots, decisions) = inspector_channels(9);
+        let (delta_tx, _delta_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            send_prompt_with_inspector(
+                &test_config(endpoint),
+                assistant_options(),
+                delta_tx,
+                Some(inspector),
+            )
+            .await
+        });
+
+        let _first = next_snapshot(&snapshots).await;
+        decisions.send(RequestDecision::Confirm).await.unwrap();
+        let _first_wire = bodies.recv_timeout(Duration::from_secs(3)).unwrap();
+        let fallback = next_snapshot(&snapshots).await;
+        assert_eq!(fallback.attempt, RequestAttempt::NonStreaming);
+        assert!(
+            matches!(
+                bodies.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty
+                    | std::sync::mpsc::TryRecvError::Disconnected)
+            ),
+            "the fallback was sent before its confirmation"
+        );
+
+        decisions.send(RequestDecision::Cancel).await.unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        assert_eq!(error, REQUEST_CANCELLED);
+        assert!(
+            matches!(
+                bodies.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty
+                    | std::sync::mpsc::TryRecvError::Disconnected)
+            ),
+            "Cancel allowed the fallback HTTP request"
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inspector_off_after_send_cancels_the_hidden_fallback() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (endpoint, bodies, server) = serve_http_gated(
+            vec![http_response(
+                400,
+                "application/json",
+                "{\"error\":{\"message\":\"no stream\"}}",
+            )],
+            release_rx,
+        );
+        let (inspector, snapshots, decisions) = inspector_channels(10);
+        let cancellation = inspector.cancellation();
+        let (delta_tx, _delta_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            send_prompt_with_inspector(
+                &test_config(endpoint),
+                assistant_options(),
+                delta_tx,
+                Some(inspector),
+            )
+            .await
+        });
+
+        let _first = next_snapshot(&snapshots).await;
+        decisions.send(RequestDecision::Confirm).await.unwrap();
+        let _first_wire = bodies.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        // Turning the inspector off after Send must cancel the round even
+        // though the first attempt was already confirmed. Release the 400
+        // only afterwards, so the fallback is prepared with cancellation set.
+        cancellation.cancel();
+        release_tx.send(()).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("hidden fallback remained pending")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error, REQUEST_CANCELLED);
+        assert!(
+            matches!(
+                bodies.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty
+                    | std::sync::mpsc::TryRecvError::Disconnected)
+            ),
+            "the hidden fallback sent HTTP after cancellation"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_waits_for_the_send_start_guard() {
+        let cancellation = RequestCancellation::new();
+        let guard = cancellation.send_guard();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let cancel_cancellation = cancellation.clone();
+        let cancel_thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            cancel_cancellation.cancel();
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            done_rx.try_recv().is_err(),
+            "Cancel completed while the send-start guard was held"
+        );
+        drop(guard);
+        done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        cancel_thread.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_post_request_body_sends_no_http() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let cancellation = RequestCancellation::new();
+        cancellation.cancel();
+
+        let error = post_request_body(
+            &reqwest::Client::new(),
+            &endpoint,
+            "test-key",
+            b"{}".to_vec(),
+            Some(&cancellation),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, REQUEST_CANCELLED);
+        assert!(
+            matches!(
+                listener.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "a cancelled request allowed an HTTP connection"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_round_ignores_a_late_confirm() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (inspector, snapshots, decisions) = inspector_channels(8);
+        let cancellation = inspector.cancellation();
+        let (delta_tx, _delta_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            send_prompt_with_inspector(
+                &test_config(endpoint),
+                assistant_options(),
+                delta_tx,
+                Some(inspector),
+            )
+            .await
+        });
+
+        let _snapshot = next_snapshot(&snapshots).await;
+        cancellation.cancel();
+        // A queued or late Confirm must not resurrect the cancelled round.
+        let _ = decisions.send(RequestDecision::Confirm).await;
+        let error = task.await.unwrap().unwrap_err();
+        assert_eq!(error, REQUEST_CANCELLED);
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                listener.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "a late Confirm allowed an HTTP connection after Cancel"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum EditorRound {
+        Chat,
+        Edit,
+        Plan,
+    }
+
+    async fn run_editor_round(
+        round: EditorRound,
+        config: AIConfig,
+        selections: PromptSelections,
+        delta_tx: std::sync::mpsc::Sender<String>,
+        inspector: RequestInspector,
+    ) -> Result<(), String> {
+        match round {
+            EditorRound::Chat => send_chat_with_inspector(
+                &config,
+                &selections,
+                &[],
+                "context",
+                "question",
+                Some(delta_tx),
+                Some(inspector),
+            )
+            .await
+            .map(|_| ()),
+            EditorRound::Edit => propose_edit_stream_with_inspector(
+                &config,
+                &selections,
+                EditRound::new("old", "before", "after", "instruction"),
+                Some(delta_tx),
+                Some(inspector),
+            )
+            .await
+            .map(|_| ()),
+            EditorRound::Plan => propose_plan_stream_with_inspector(
+                &config,
+                &selections,
+                "old document",
+                "instruction",
+                Some(delta_tx),
+                Some(inspector),
+            )
+            .await
+            .map(|_| ()),
+        }
+    }
+
+    fn editor_success(round: EditorRound) -> String {
+        match round {
+            EditorRound::Chat => json_response("answer"),
+            EditorRound::Edit => json_response("{\"replacement\":\"new\"}"),
+            EditorRound::Plan => json_response(
+                "{\"edits\":[{\"context_before\":\"\",\"old\":\"old\",\"new\":\"new\",\"context_after\":\"\"}]}",
+            ),
+        }
+    }
+
+    async fn assert_editor_fallback(round: EditorRound) {
+        let (endpoint, bodies, server) = serve_http(vec![
+            http_response(
+                400,
+                "application/json",
+                "{\"error\":{\"message\":\"no stream\"}}",
+            ),
+            editor_success(round),
+        ]);
+        let (inspector, snapshots, decisions) = inspector_channels(11);
+        let selections = PromptSelections {
+            request_tab_id: Some(100 + round as u64),
+            ..Default::default()
+        };
+        let (delta_tx, _delta_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            run_editor_round(
+                round,
+                test_config(endpoint),
+                selections,
+                delta_tx,
+                inspector,
+            )
+            .await
+        });
+
+        let first = next_snapshot(&snapshots).await;
+        assert_eq!(first.attempt, RequestAttempt::Streaming);
+        assert_no_http(&bodies);
+        decisions.send(RequestDecision::Confirm).await.unwrap();
+        let first_wire = bodies.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let second = next_snapshot(&snapshots).await;
+        assert_eq!(second.attempt, RequestAttempt::NonStreaming);
+        assert_eq!(second.sequence, first.sequence + 1);
+        assert_no_http(&bodies);
+        decisions.send(RequestDecision::Confirm).await.unwrap();
+        let second_wire = bodies.recv_timeout(Duration::from_secs(3)).unwrap();
+        task.await.unwrap().unwrap();
+
+        assert_eq!(first.body, first_wire);
+        assert_eq!(second.body, second_wire);
+        let first_json: serde_json::Value = serde_json::from_slice(&first_wire).unwrap();
+        let second_json: serde_json::Value = serde_json::from_slice(&second_wire).unwrap();
+        assert_eq!(first_json["stream"], true);
+        assert_eq!(second_json["stream"], false);
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_http_400_fallback_sends_exact_bytes_after_each_confirmation() {
+        assert_editor_fallback(EditorRound::Chat).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn edit_http_400_fallback_sends_exact_bytes_after_each_confirmation() {
+        assert_editor_fallback(EditorRound::Edit).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plan_http_400_fallback_sends_exact_bytes_after_each_confirmation() {
+        assert_editor_fallback(EditorRound::Plan).await;
     }
 
     /// f32 values serialize through f64 (0.7f32 → 0.699999988…): the

@@ -897,3 +897,24 @@ msgstr "Uzunluk {before} karakterden {after} karaktere indi."
 msgid "Length did not decrease (before: {before}; after: {after})."
 msgstr "Uzunluk azalmadı (önce: {before}; sonra: {after})."
 
+msgid "</> Raw Prompt"
+msgstr "</> Ham Prompt"
+
+msgid "No request prepared for this document yet."
+msgstr "Bu belge için henüz istek hazırlanmadı."
+
+msgid "Read-only | contains document context | not saved"
+msgstr "Yalnız okunur | belge bağlamı içerir | kaydedilmez"
+
+msgid "Prepare an exact request for review before sending"
+msgstr "Göndermeden önce incelemek için tam isteği hazırla"
+
+msgid "Review the exact request before sending."
+msgstr "Göndermeden önce tam isteği inceleyin."
+
+msgid "Request sent. Waiting for the provider…"
+msgstr "İstek gönderildi. Sağlayıcı bekleniyor…"
+
+msgid "Request cancelled before sending."
+msgstr "Gönderilmeden önce istek iptal edildi."
+
