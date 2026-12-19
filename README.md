@@ -92,9 +92,9 @@ shorter.
 
 The AI panel header also has **</> Raw Prompt**. Enable it and start a round:
 the exact serialized request is prepared as a read-only, selectable dry-run,
-and no HTTP request is sent until **Send**. **Cancel** aborts before transport.
-Streaming and each HTTP-400 non-streaming fallback attempt require their own
-confirmation. The view displays the exact reqwest body bytes, not a
+and no HTTP request is sent until **Send**. **Cancel** aborts the pending
+attempt, including after **Send** while it is still in flight. Streaming and
+each HTTP-400 non-streaming fallback attempt require their own confirmation. The view displays the exact reqwest body bytes, not a
 re-serialized or pretty-printed copy, including the assembled system prompt,
 context/history and active thinking and sampling fields. Each round has a
 generation-scoped, per-tab snapshot route; delayed fallback snapshots cannot

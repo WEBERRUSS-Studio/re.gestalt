@@ -160,6 +160,23 @@ struct TabTarget {
     thread_key: String,
 }
 
+/// The active round for one window-level busy flag. Keeping the tab id in
+/// the token prevents a delayed result from completing a newer round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestRound {
+    tab_id: u64,
+    generation: u64,
+}
+
+impl RequestRound {
+    fn new(target: &TabTarget, generation: u64) -> Self {
+        Self {
+            tab_id: target.id,
+            generation,
+        }
+    }
+}
+
 impl TabTarget {
     fn new(tab: &Tab) -> Self {
         Self {
@@ -755,6 +772,8 @@ pub struct EditorDoc {
     /// One request in flight (the `proposing` guard: no re-entry
     /// while the AI round-trip runs).
     inflight: Rc<Cell<bool>>,
+    /// Identity of the round owning `inflight`; stale results cannot clear it.
+    instruct_round: Rc<Cell<Option<RequestRound>>>,
     /// The thinking controls' state (AW-04): the rounds read it when
     /// they build their `PromptSelections`.
     thinking: Rc<RefCell<ThinkingUiState>>,
@@ -796,6 +815,8 @@ pub struct EditorDoc {
     plan_apply_all: gtk::Button,
     plan_edits: Rc<RefCell<Vec<ai::ResolvedEdit>>>,
     plan_busy: Rc<Cell<bool>>,
+    /// Identity of the round owning `plan_busy`.
+    plan_round: Rc<Cell<Option<RequestRound>>>,
     // --- The AI thread (UX-07, DEC-0057): one thread per document,
     // keyed by its history key. The cache is the in-session copy (no
     // re-read per round); the disk file is the durable record. ---
@@ -968,6 +989,11 @@ fn render_inspector_for_tab(doc: &EditorDoc, tab: Option<&Tab>) {
             .map(|pending| (pending.generation, pending.sequence, pending.confirmed))
     });
     let cancelled = tab.is_some_and(|tab| tab.request_cancelled.get());
+    let pending_attempt = snapshot.as_ref().is_some_and(|snapshot| {
+        pending.is_some_and(|(generation, sequence, _)| {
+            generation == snapshot.generation && sequence == snapshot.sequence
+        })
+    });
     let awaiting = snapshot.as_ref().is_some_and(|snapshot| {
         pending.is_some_and(|(generation, sequence, confirmed)| {
             !confirmed && generation == snapshot.generation && sequence == snapshot.sequence
@@ -979,7 +1005,11 @@ fn render_inspector_for_tab(doc: &EditorDoc, tab: Option<&Tab>) {
             doc.inspector_scroller.set_visible(true);
             doc.inspector_text.set_visible(true);
             doc.inspector_text.buffer().set_text(snapshot.as_str());
-            doc.inspector_actions.set_visible(awaiting);
+            // Send is a one-shot choice; Cancel stays available while the
+            // confirmed attempt or its fallback is still in flight.
+            doc.inspector_actions.set_visible(pending_attempt);
+            doc.inspector_send.set_visible(awaiting);
+            doc.inspector_cancel.set_visible(pending_attempt);
             set_inspector_status(
                 doc,
                 if awaiting {
@@ -1096,6 +1126,10 @@ fn begin_request_round(doc: &EditorDoc, tab: &Tab) -> Option<ai::RequestInspecto
     Some(inspector)
 }
 
+fn request_decision_is_duplicate(confirmed: bool, decision: ai::RequestDecision) -> bool {
+    confirmed && decision == ai::RequestDecision::Confirm
+}
+
 /// Apply the explicit Send/Cancel choice to the current prepared attempt.
 fn decide_request(doc: &EditorDoc, tab: &Tab, decision: ai::RequestDecision) {
     let (sender, cancellation) = {
@@ -1103,10 +1137,15 @@ fn decide_request(doc: &EditorDoc, tab: &Tab, decision: ai::RequestDecision) {
         let Some(current) = pending.as_mut() else {
             return;
         };
-        if current.confirmed {
+        // A duplicate Confirm is harmless, but Cancel must remain terminal
+        // even after Confirm was queued or the attempt has started. The
+        // shared cancellation handle closes the pre-transport race.
+        if request_decision_is_duplicate(current.confirmed, decision) {
             return;
         }
-        current.confirmed = decision == ai::RequestDecision::Confirm;
+        if decision == ai::RequestDecision::Confirm {
+            current.confirmed = true;
+        }
         (current.decision.clone(), current.cancellation.clone())
     };
     if decision == ai::RequestDecision::Cancel {
@@ -1117,6 +1156,54 @@ fn decide_request(doc: &EditorDoc, tab: &Tab, decision: ai::RequestDecision) {
     }
     let _ = sender.try_send(decision);
     render_inspector_for_tab(doc, Some(tab));
+}
+
+/// Whether a result owns the busy flag's active round. Both the stable tab
+/// identity and the generation must match; a closed tab can still finish its
+/// own busy flag, but its result cannot land on another document.
+fn request_round_matches(
+    current: Option<RequestRound>,
+    target: &TabTarget,
+    generation: u64,
+) -> bool {
+    current == Some(RequestRound::new(target, generation))
+}
+
+/// Consume an active round exactly once. A stale result leaves the newer
+/// round (and therefore its busy flag) untouched.
+fn take_active_request_round(
+    current: &Cell<Option<RequestRound>>,
+    target: &TabTarget,
+    generation: u64,
+) -> bool {
+    if !request_round_matches(current.get(), target, generation) {
+        return false;
+    }
+    current.set(None);
+    true
+}
+
+/// The result routing shared by the instruct, chat and plan handlers.
+/// Finishing the active round is independent of painting the current tab:
+/// a background tab's result finishes its own busy flag but cannot land in
+/// the incoming tab's UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestResultRoute {
+    complete_round: bool,
+    land_on_current_tab: bool,
+}
+
+fn route_request_result(
+    active_round: &Cell<Option<RequestRound>>,
+    target: &TabTarget,
+    generation: u64,
+    current_tab_id: Option<u64>,
+) -> RequestResultRoute {
+    let complete_round = take_active_request_round(active_round, target, generation);
+    RequestResultRoute {
+        complete_round,
+        land_on_current_tab: complete_round && target_matches_current_id(target.id, current_tab_id),
+    }
 }
 
 /// Complete only the pending round named by the result message. A late
@@ -3400,6 +3487,19 @@ fn occurrence_snippet(document: &str, offset: usize) -> String {
     document[line_start..line_end].trim().to_string()
 }
 
+/// Update only the controls whose sensitivity depends on the active round.
+fn refresh_plan_busy_controls(doc: &EditorDoc) {
+    let busy = doc.plan_busy.get();
+    let unique = doc
+        .plan_edits
+        .borrow()
+        .iter()
+        .any(|edit| edit.status == "unique");
+    doc.plan_apply_all.set_sensitive(unique && !busy);
+    doc.plan_run.set_sensitive(!busy);
+    doc.plan_input.set_sensitive(!busy);
+}
+
 /// Paint the checklist (every list change re-renders — the captured row
 /// indices stay valid until the next repaint, which every change
 /// triggers). Visibility follows the rule: the instruction bar
@@ -3507,11 +3607,7 @@ fn render_plan(doc: &Rc<EditorDoc>) {
         doc.plan_items.append(&item);
     }
 
-    let busy = doc.plan_busy.get();
-    let unique = edits.iter().any(|e| e.status == "unique");
-    doc.plan_apply_all.set_sensitive(unique && !busy);
-    doc.plan_run.set_sensitive(!busy);
-    doc.plan_input.set_sensitive(!busy);
+    refresh_plan_busy_controls(doc);
 
     let mode = doc.plan_mode.get();
     let has_edits = !doc.plan_edits.borrow().is_empty();
@@ -4368,6 +4464,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             diff_rows: gtk::Box::new(gtk::Orientation::Vertical, 0),
             applying: Rc::new(Cell::new(false)),
             inflight: Rc::new(Cell::new(false)),
+            instruct_round: Rc::new(Cell::new(None)),
             plan_mode: Rc::new(Cell::new(false)),
             plan_toggle: plan_toggle.clone(),
             plan_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
@@ -4379,6 +4476,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             plan_apply_all: gtk::Button::new(),
             plan_edits: Rc::new(RefCell::new(Vec::new())),
             plan_busy: Rc::new(Cell::new(false)),
+            plan_round: Rc::new(Cell::new(None)),
             threads: RefCell::new(HashMap::new()),
             question_toggle: question_toggle.clone(),
             thread_section: gtk::Box::new(gtk::Orientation::Vertical, 6),
@@ -5160,19 +5258,16 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         }
 
         // AW-11: the toggle only controls preview/confirmation. Turning it
-        // off cancels any awaiting decision; it never sends a request.
+        // off cancels every pending round, including a confirmed request
+        // whose HTTP-400 fallback has not been prepared yet. Hiding the
+        // panel must never leave that fallback waiting for a hidden Send.
         {
             let doc_t = doc.clone();
             doc.inspector_toggle.connect_toggled(move |button| {
                 if !button.is_active() {
                     let tabs = doc_t.tabs.borrow().clone();
                     for tab in tabs {
-                        let awaiting = tab
-                            .pending_request
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|pending| !pending.confirmed);
-                        if awaiting {
+                        if tab.pending_request.borrow().is_some() {
                             cancel_pending_request(&doc_t, &tab);
                         }
                     }
@@ -5306,20 +5401,37 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         instruction,
                         model,
                     } = msg;
+                    let route = route_request_result(
+                        &doc.instruct_round,
+                        &target,
+                        generation,
+                        current_tab(&doc).map(|tab| tab.id),
+                    );
+                    let current_round = route.complete_round;
+                    let current_target = route.land_on_current_tab;
                     finish_request_round(&doc, &target, generation);
-                    doc.inflight.set(false);
-                    doc.propose_button.set_sensitive(true);
-                    refresh_current_instruct_bar_state(&doc);
-                    doc.instruct_preview.set_visible(false);
+                    if current_round {
+                        doc.inflight.set(false);
+                        doc.propose_button.set_sensitive(true);
+                        refresh_current_instruct_bar_state(&doc);
+                        if current_target {
+                            doc.instruct_preview.set_visible(false);
+                        }
+                    }
                     if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
-                        if target_matches_current_id(target.id, current_tab(&doc).map(|tab| tab.id))
-                        {
+                        if current_round && current_target {
                             set_instruct_status(
                                 &doc,
                                 &i18n::msg("Request cancelled before sending."),
                                 false,
                             );
                         }
+                        continue;
+                    }
+                    if !current_round || !current_target {
+                        // A newer round or another visible tab owns the UI.
+                        // Preserve the old result only on its source thread.
+                        record_unlanded(&doc, &target, &instruction, &model, outcome, (start, end));
                         continue;
                     }
                     let Some(tab) = current_target_tab(&doc, &target) else {
@@ -5412,20 +5524,35 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         instruction,
                         model,
                     } = msg;
+                    let route = route_request_result(
+                        &doc.instruct_round,
+                        &target,
+                        generation,
+                        current_tab(&doc).map(|tab| tab.id),
+                    );
+                    let current_round = route.complete_round;
+                    let current_target = route.land_on_current_tab;
                     finish_request_round(&doc, &target, generation);
-                    doc.inflight.set(false);
-                    doc.propose_button.set_sensitive(true);
-                    refresh_current_instruct_bar_state(&doc);
-                    doc.instruct_preview.set_visible(false);
+                    if current_round {
+                        doc.inflight.set(false);
+                        doc.propose_button.set_sensitive(true);
+                        refresh_current_instruct_bar_state(&doc);
+                        if current_target {
+                            doc.instruct_preview.set_visible(false);
+                        }
+                    }
                     if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
-                        if target_matches_current_id(target.id, current_tab(&doc).map(|tab| tab.id))
-                        {
+                        if current_round && current_target {
                             set_instruct_status(
                                 &doc,
                                 &i18n::msg("Request cancelled before sending."),
                                 false,
                             );
                         }
+                        continue;
+                    }
+                    if !current_round || !current_target {
+                        record_unlanded_chat(&doc, &target, &instruction, &model, outcome);
                         continue;
                     }
                     let Some(tab) = current_target_tab(&doc, &target) else {
@@ -5582,6 +5709,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 let selections = round_selections(doc, tab.id);
                 let inspector = begin_request_round(doc, &tab);
                 let generation = tab.request_generation.get();
+                doc.instruct_round.set(Some(RequestRound {
+                    tab_id: tab.id,
+                    generation,
+                }));
                 relm4::spawn(async move {
                     let outcome = ai::send_chat_with_inspector(
                         &config,
@@ -5643,6 +5774,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 contracts::contract_at(contract_index).map(|contract| contract.with_budget(budget));
             let inspector = begin_request_round(doc, &tab);
             let generation = tab.request_generation.get();
+            doc.instruct_round.set(Some(RequestRound {
+                tab_id: tab.id,
+                generation,
+            }));
             relm4::spawn(async move {
                 let outcome = ai::propose_edit_stream_with_inspector(
                     &config,
@@ -5780,18 +5915,34 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         instruction,
                         model,
                     } = msg;
+                    let route = route_request_result(
+                        &doc.plan_round,
+                        &target,
+                        generation,
+                        current_tab(&doc).map(|tab| tab.id),
+                    );
+                    let current_round = route.complete_round;
+                    let current_target = route.land_on_current_tab;
                     finish_request_round(&doc, &target, generation);
-                    doc.plan_busy.set(false);
-                    doc.plan_preview.set_visible(false);
+                    if current_round {
+                        doc.plan_busy.set(false);
+                        refresh_plan_busy_controls(&doc);
+                        if current_target {
+                            doc.plan_preview.set_visible(false);
+                        }
+                    }
                     if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
-                        if target_matches_current_id(target.id, current_tab(&doc).map(|tab| tab.id))
-                        {
+                        if current_round && current_target {
                             set_plan_status(
                                 &doc,
                                 &i18n::msg("Request cancelled before sending."),
                                 false,
                             );
                         }
+                        continue;
+                    }
+                    if !current_round || !current_target {
+                        record_unlanded_plan(&doc, &target, &instruction, &model, outcome);
                         continue;
                     }
                     let Some(tab) = current_target_tab(&doc, &target) else {
@@ -5902,6 +6053,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             let selections = round_selections(doc, tab.id);
             let inspector = begin_request_round(doc, &tab);
             let generation = tab.request_generation.get();
+            doc.plan_round.set(Some(RequestRound {
+                tab_id: tab.id,
+                generation,
+            }));
             relm4::spawn(async move {
                 let outcome = ai::propose_plan_stream_with_inspector(
                     &config,
@@ -7094,5 +7249,87 @@ mod tests {
         assert!(!snapshot_is_current(&fallback, 7, 2, 0));
         assert!(!snapshot_is_current(&fallback, 7, 1, 2));
         assert!(!snapshot_is_current(&fallback, 8, 1, 0));
+    }
+
+    #[test]
+    fn cancel_remains_allowed_after_confirm() {
+        assert!(!request_decision_is_duplicate(
+            false,
+            ai::RequestDecision::Confirm
+        ));
+        assert!(request_decision_is_duplicate(
+            true,
+            ai::RequestDecision::Confirm
+        ));
+        assert!(!request_decision_is_duplicate(
+            true,
+            ai::RequestDecision::Cancel
+        ));
+    }
+
+    #[test]
+    fn stale_result_leaves_the_newer_round_untouched() {
+        let target = TabTarget {
+            id: 7,
+            thread_key: "thread-7".to_string(),
+        };
+        let newer = RequestRound {
+            tab_id: 7,
+            generation: 5,
+        };
+        let active = Cell::new(Some(newer));
+
+        let route = route_request_result(&active, &target, 4, Some(7));
+
+        assert_eq!(
+            route,
+            RequestResultRoute {
+                complete_round: false,
+                land_on_current_tab: false,
+            }
+        );
+        assert_eq!(active.get(), Some(newer));
+    }
+
+    #[test]
+    fn background_or_closed_result_finishes_its_round_without_landing() {
+        let target = TabTarget {
+            id: 7,
+            thread_key: "thread-7".to_string(),
+        };
+
+        for current_tab_id in [Some(8), None] {
+            let active = Cell::new(Some(RequestRound::new(&target, 4)));
+            let route = route_request_result(&active, &target, 4, current_tab_id);
+
+            assert_eq!(
+                route,
+                RequestResultRoute {
+                    complete_round: true,
+                    land_on_current_tab: false,
+                }
+            );
+            assert_eq!(active.get(), None);
+        }
+    }
+
+    #[test]
+    fn current_result_lands_only_on_its_own_tab() {
+        let target = TabTarget {
+            id: 7,
+            thread_key: "thread-7".to_string(),
+        };
+        let active = Cell::new(Some(RequestRound::new(&target, 4)));
+
+        let route = route_request_result(&active, &target, 4, Some(7));
+
+        assert_eq!(
+            route,
+            RequestResultRoute {
+                complete_round: true,
+                land_on_current_tab: true,
+            }
+        );
+        assert_eq!(active.get(), None);
     }
 }

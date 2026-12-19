@@ -119,6 +119,10 @@ pub enum RequestDecision {
 pub struct RequestCancellation {
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     notify: std::sync::Arc<tokio::sync::Notify>,
+    /// Linearizes Cancel with the first poll of reqwest's send future. A
+    /// cancellation that wins this lock prevents the POST from starting;
+    /// one that arrives later is after the send-start boundary.
+    send_lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl RequestCancellation {
@@ -126,13 +130,22 @@ impl RequestCancellation {
         Self {
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            send_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
     }
 
     pub fn cancel(&self) {
+        let guard = self.send_guard();
         self.cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(guard);
         self.notify.notify_one();
+    }
+
+    fn send_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.send_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn is_cancelled(&self) -> bool {
@@ -261,14 +274,43 @@ async fn post_request_body(
     if let Some(cancellation) = cancellation {
         cancellation.ensure_active()?;
     }
-    client
+    let send = client
         .post(endpoint)
         .header("Content-Type", "application/json")
         .header("Authorization", format!("Bearer {api_key}"))
         .body(body)
-        .send()
-        .await
-        .map_err(|error| format!("Network error: {error}"))
+        .send();
+    tokio::pin!(send);
+    if let Some(cancellation) = cancellation {
+        let mut send_started = false;
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(REQUEST_CANCELLED.to_string()),
+            result = std::future::poll_fn(|cx| {
+                if !send_started {
+                    // Cancel takes the same lock. It therefore cannot slip
+                    // between this check and the first send-future poll.
+                    let _guard = cancellation.send_guard();
+                    if cancellation.is_cancelled() {
+                        return std::task::Poll::Ready(Err(REQUEST_CANCELLED.to_string()));
+                    }
+                    send_started = true;
+                }
+                match std::future::Future::poll(send.as_mut(), cx) {
+                    std::task::Poll::Ready(Ok(response)) => {
+                        std::task::Poll::Ready(Ok(response))
+                    }
+                    std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(Err(
+                        format!("Network error: {error}"),
+                    )),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            }) => result,
+        }
+    } else {
+        send.await
+            .map_err(|error| format!("Network error: {error}"))
+    }
 }
 
 /// `stream_options` of the chat-completions request: ask the provider to
@@ -1980,11 +2022,11 @@ mod tests {
     use super::{
         AIConfig, CHAT_SYSTEM_PROMPT, ChatRequest, ChatResponse, EDIT_SYSTEM_PROMPT, EditRound,
         INVALID_EDIT_RESPONSE, PLAN_SYSTEM_PROMPT, PromptOptions, PromptSelections,
-        REQUEST_CANCELLED, RequestAttempt, RequestDecision, RequestInspector, RequestSnapshot,
-        StreamAccumulator, StreamOptions, build_api_url, chat_messages, diff_selection,
-        edit_messages, edit_proposal, extract_replacement, plan_messages,
-        propose_edit_stream_with_inspector, propose_plan_stream_with_inspector, raw_content_of,
-        sampling, sampling_body, sanitize_ai_params, send_chat_with_inspector,
+        REQUEST_CANCELLED, RequestAttempt, RequestCancellation, RequestDecision, RequestInspector,
+        RequestSnapshot, StreamAccumulator, StreamOptions, build_api_url, chat_messages,
+        diff_selection, edit_messages, edit_proposal, extract_replacement, plan_messages,
+        post_request_body, propose_edit_stream_with_inspector, propose_plan_stream_with_inspector,
+        raw_content_of, sampling, sampling_body, sanitize_ai_params, send_chat_with_inspector,
         send_prompt_with_inspector, serialize_request, strip_thinking_tags, thinking, word_spans,
     };
     use crate::prompt_build;
@@ -2924,8 +2966,9 @@ mod tests {
         data[header_end..header_end + content_length].to_vec()
     }
 
-    fn serve_http(
+    fn serve_http_inner(
         responses: Vec<String>,
+        gate: Option<std::sync::mpsc::Receiver<()>>,
     ) -> (
         String,
         std::sync::mpsc::Receiver<Vec<u8>>,
@@ -2952,10 +2995,34 @@ mod tests {
                 };
                 let body = read_http_body(&mut stream);
                 body_tx.send(body).unwrap();
+                if let Some(gate) = &gate {
+                    gate.recv().unwrap();
+                }
                 stream.write_all(response.as_bytes()).unwrap();
             }
         });
         (endpoint, body_rx, handle)
+    }
+
+    fn serve_http(
+        responses: Vec<String>,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        serve_http_inner(responses, None)
+    }
+
+    fn serve_http_gated(
+        responses: Vec<String>,
+        gate: std::sync::mpsc::Receiver<()>,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        serve_http_inner(responses, Some(gate))
     }
 
     fn inspector_channels(
@@ -3190,6 +3257,105 @@ mod tests {
             "Cancel allowed the fallback HTTP request"
         );
         server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inspector_off_after_send_cancels_the_hidden_fallback() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (endpoint, bodies, server) = serve_http_gated(
+            vec![http_response(
+                400,
+                "application/json",
+                "{\"error\":{\"message\":\"no stream\"}}",
+            )],
+            release_rx,
+        );
+        let (inspector, snapshots, decisions) = inspector_channels(10);
+        let cancellation = inspector.cancellation();
+        let (delta_tx, _delta_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            send_prompt_with_inspector(
+                &test_config(endpoint),
+                assistant_options(),
+                delta_tx,
+                Some(inspector),
+            )
+            .await
+        });
+
+        let _first = next_snapshot(&snapshots).await;
+        decisions.send(RequestDecision::Confirm).await.unwrap();
+        let _first_wire = bodies.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        // Turning the inspector off after Send must cancel the round even
+        // though the first attempt was already confirmed. Release the 400
+        // only afterwards, so the fallback is prepared with cancellation set.
+        cancellation.cancel();
+        release_tx.send(()).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("hidden fallback remained pending")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error, REQUEST_CANCELLED);
+        assert!(
+            matches!(
+                bodies.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty
+                    | std::sync::mpsc::TryRecvError::Disconnected)
+            ),
+            "the hidden fallback sent HTTP after cancellation"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_waits_for_the_send_start_guard() {
+        let cancellation = RequestCancellation::new();
+        let guard = cancellation.send_guard();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let cancel_cancellation = cancellation.clone();
+        let cancel_thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            cancel_cancellation.cancel();
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            done_rx.try_recv().is_err(),
+            "Cancel completed while the send-start guard was held"
+        );
+        drop(guard);
+        done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        cancel_thread.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_post_request_body_sends_no_http() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let cancellation = RequestCancellation::new();
+        cancellation.cancel();
+
+        let error = post_request_body(
+            &reqwest::Client::new(),
+            &endpoint,
+            "test-key",
+            b"{}".to_vec(),
+            Some(&cancellation),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, REQUEST_CANCELLED);
+        assert!(
+            matches!(
+                listener.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "a cancelled request allowed an HTTP connection"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
