@@ -828,3 +828,72 @@ msgstr "Umfangreiche stilistische Änderungen"
 msgid "Budget rule review required — this is an intention, not a verified check."
 msgstr "Prüfung der Budgetregel erforderlich — dies ist eine Absicht, keine überprüfte Regel."
 
+msgid "Action rule review required — this is an intention, not a verified check."
+msgstr "Prüfung der Aktionsregel erforderlich — dies ist eine Absicht, keine überprüfte Regel."
+
+msgid "Make precise"
+msgstr "Präzisieren"
+
+msgid "Precision improved"
+msgstr "Präzision verbessert"
+
+msgid "Soften"
+msgstr "Entschärfen"
+
+msgid "Tone softened"
+msgstr "Tonalität entschärft"
+
+msgid "Make concrete"
+msgstr "Konkret machen"
+
+msgid "Concreteness improved"
+msgstr "Konkretisierung verbessert"
+
+msgid "Strengthen reasoning"
+msgstr "Begründung stärken"
+
+msgid "Reasoning strengthened"
+msgstr "Begründung gestärkt"
+
+msgid "Question claim"
+msgstr "Behauptung hinterfragen"
+
+msgid "Claim questioned"
+msgstr "Behauptung hinterfragt"
+
+msgid "Shorten without losing information"
+msgstr "Ohne Informationsverlust kürzen"
+
+msgid "Information preserved"
+msgstr "Information bewahrt"
+
+msgid "Change sentence structure only"
+msgstr "Nur die Satzstruktur ändern"
+
+msgid "Only sentence structure changed"
+msgstr "Nur die Satzstruktur geändert"
+
+msgid "Add counterargument"
+msgstr "Gegenargument hinzufügen"
+
+msgid "Counterargument added"
+msgstr "Gegenargument hinzugefügt"
+
+msgid "Intent menu"
+msgstr "Aktionsmenü"
+
+msgid "Selection actions"
+msgstr "Aktionen für die Auswahl"
+
+msgid "Apply a pre-filled contract to the current selection"
+msgstr "Einen vorausgefüllten Vertrag auf die aktuelle Auswahl anwenden"
+
+msgid "Length reduced"
+msgstr "Länge reduziert"
+
+msgid "Length decreased from {before} to {after} characters."
+msgstr "Länge von {before} auf {after} Zeichen verringert."
+
+msgid "Length did not decrease (before: {before}; after: {after})."
+msgstr "Länge nicht verringert (vorher: {before}; nachher: {after})."
+

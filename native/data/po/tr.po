@@ -828,3 +828,72 @@ msgstr "Kapsamlı üslup değişiklikleri"
 msgid "Budget rule review required — this is an intention, not a verified check."
 msgstr "Bütçe kuralı incelemesi gerekli — bu bir niyettir, doğrulanmış bir kontrol değildir."
 
+msgid "Action rule review required — this is an intention, not a verified check."
+msgstr "Eylem kuralı incelemesi gerekli — bu bir niyettir, doğrulanmış bir kural değildir."
+
+msgid "Make precise"
+msgstr "Belirginleştir"
+
+msgid "Precision improved"
+msgstr "Belirginlik iyileştirildi"
+
+msgid "Soften"
+msgstr "Yumuşat"
+
+msgid "Tone softened"
+msgstr "Ton yumuşatıldı"
+
+msgid "Make concrete"
+msgstr "Somutlaştır"
+
+msgid "Concreteness improved"
+msgstr "Somutluk iyileştirildi"
+
+msgid "Strengthen reasoning"
+msgstr "Gerekçelendirmeyi güçlendir"
+
+msgid "Reasoning strengthened"
+msgstr "Gerekçelendirme güçlendirildi"
+
+msgid "Question claim"
+msgstr "İddianın geçerliliğini sorgula"
+
+msgid "Claim questioned"
+msgstr "İddia sorgulandı"
+
+msgid "Shorten without losing information"
+msgstr "Bilgi kaybetmeden kısalt"
+
+msgid "Information preserved"
+msgstr "Bilgi korundu"
+
+msgid "Change sentence structure only"
+msgstr "Yalnızca cümle yapısını değiştir"
+
+msgid "Only sentence structure changed"
+msgstr "Yalnızca cümle yapısı değiştirildi"
+
+msgid "Add counterargument"
+msgstr "Karşı argüman ekle"
+
+msgid "Counterargument added"
+msgstr "Karşı argüman eklendi"
+
+msgid "Intent menu"
+msgstr "Niyet menüsü"
+
+msgid "Selection actions"
+msgstr "Seçim eylemleri"
+
+msgid "Apply a pre-filled contract to the current selection"
+msgstr "Geçerli seçime önceden doldurulmuş şartnameyi uygula"
+
+msgid "Length reduced"
+msgstr "Uzunluk azaltıldı"
+
+msgid "Length decreased from {before} to {after} characters."
+msgstr "Uzunluk {before} karakterden {after} karaktere indi."
+
+msgid "Length did not decrease (before: {before}; after: {after})."
+msgstr "Uzunluk azalmadı (önce: {before}; sonra: {after})."
+

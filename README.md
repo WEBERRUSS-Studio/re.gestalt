@@ -68,16 +68,34 @@ The contract picker also has a **Change budget** control:
 - **Radical** allows paragraph reordering and sentence restructuring, with broad
   stylistic changes.
 
-All three retain the contract's core-statement, no-new-claims, and tone
-intentions. The budget is a UX label, not a measured semantic-distance value;
-its rules and prompt text travel through the same contract and report path, and
-the level-specific rules remain labeled **Intent — not verified** rather than
-passed. Existing protected-content rules remain in force.
+The budget composes with each contract's own rules; an action that intentionally
+changes claims or tone explicitly overrides the conflicting protection. The
+budget is a UX label, not a measured semantic-distance value; its rules and
+prompt text travel through the same contract and report path, and the
+level-specific rules remain labeled **Intent — not verified** rather than
+passed. Existing protected-content rules remain in force. For an action that
+requires a broader transformation, such as **Add counterargument**, the action
+takes precedence over Minimal's general correction/minimal-rephrasing scope;
+the remaining budget rules still apply.
+
+The selection bar also offers an **Intent menu** with eight pre-filled
+contracts: **Make precise**, **Soften**, **Make concrete**, **Strengthen
+reasoning**, **Question claim**, **Shorten without losing information**,
+**Change sentence structure only**, and **Add counterargument**. Choosing an
+action uses that contract for the request without changing the manual
+picker’s selection and routes it through the same proposal → diff →
+accept/reject path as a typed instruction; there is no second prompt or
+request architecture. Action-specific intentions remain **Intent — not
+verified**, while the shared protected-content rules stay in force. **Shorten
+without losing information** also checks mechanically that the replacement is
+shorter.
 
 Nothing the AI produces touches the document by itself: every edit arrives as
 a **proposal → diff → accept/reject**, each tab keeps its own pending
 proposal when you switch away, and a question answer enters the text only
-through the explicit **Insert at caret** act.
+through the explicit **Insert at caret** act. In-flight results use a stable
+tab identity: closing or reordering tabs cannot retarget them, and an
+unlanded round remains recorded on its source document's thread.
 
 The two surfaces are connected: the editor hands the current selection — or
 the whole document — to the assistant, and the assistant header opens the
