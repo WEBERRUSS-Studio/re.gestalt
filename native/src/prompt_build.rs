@@ -77,6 +77,11 @@ pub struct PromptSelections {
     /// `Default` = no overrides — the request body carries exactly the
     /// keys it carried before the feature.
     pub sampling: Option<crate::sampling::SamplingParams>,
+    /// Transport-only correlation for the AW-11 inspector. The editor
+    /// supplies its stable tab id; the assistant leaves this `None`.
+    /// `instructions` deliberately ignores it, so it cannot alter the
+    /// composed prompt or any other request field.
+    pub request_tab_id: Option<u64>,
 }
 
 /// The ordered instruction lines of the selections (handoff §3.1 order).
@@ -219,6 +224,7 @@ mod tests {
             }],
             freeze: vec!["The exact quote".to_string()],
             sampling: Some(crate::sampling::SAMPLING_PRESETS[1].unwrap()),
+            request_tab_id: None,
         }
     }
 

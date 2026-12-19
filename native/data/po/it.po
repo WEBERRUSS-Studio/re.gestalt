@@ -897,3 +897,24 @@ msgstr "Lunghezza ridotta da {before} a {after} caratteri."
 msgid "Length did not decrease (before: {before}; after: {after})."
 msgstr "La lunghezza non è diminuita (prima: {before}; dopo: {after})."
 
+msgid "</> Raw Prompt"
+msgstr "</> Prompt grezzo"
+
+msgid "No request prepared for this document yet."
+msgstr "Nessuna richiesta preparata per questo documento."
+
+msgid "Read-only | contains document context | not saved"
+msgstr "Sola lettura | contiene il contesto del documento | non salvata"
+
+msgid "Prepare an exact request for review before sending"
+msgstr "Prepara una richiesta esatta da revisionare prima dell’invio"
+
+msgid "Review the exact request before sending."
+msgstr "Revisiona la richiesta esatta prima dell’invio."
+
+msgid "Request sent. Waiting for the provider…"
+msgstr "Richiesta inviata. In attesa del provider…"
+
+msgid "Request cancelled before sending."
+msgstr "Richiesta annullata prima dell’invio."
+

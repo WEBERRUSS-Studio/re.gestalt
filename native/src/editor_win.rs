@@ -138,8 +138,9 @@ fn add_toggle_group<S: AsRef<str>>(
 /// time (owned — no borrow across await). The indices are clamped into
 /// their tables (an out-of-range index reads as the first entry —
 /// `Default`/`None` = no overrides).
-fn round_selections(doc: &EditorDoc) -> PromptSelections {
+fn round_selections(doc: &EditorDoc, tab_id: u64) -> PromptSelections {
     let mut sel = doc.thinking.borrow().selections();
+    sel.request_tab_id = Some(tab_id);
     sel.sampling = crate::sampling::SAMPLING_PRESETS
         .get(doc.sampling.get())
         .copied()
@@ -175,6 +176,7 @@ impl TabTarget {
 /// model (UX-07 — the resolved turn records them on the thread).
 struct ProposeMsg {
     outcome: Result<ai::EditProposal, String>,
+    generation: u64,
     start: usize,
     end: usize,
     target: TabTarget,
@@ -187,6 +189,7 @@ struct ProposeMsg {
 /// instruction + model (UX-07).
 struct PlanMsg {
     outcome: Result<Vec<ai::ResolvedEdit>, String>,
+    generation: u64,
     target: TabTarget,
     instruction: String,
     model: String,
@@ -197,6 +200,7 @@ struct PlanMsg {
 /// round's instruction + model — the thread records the Question turn.
 struct ChatMsg {
     outcome: Result<String, String>,
+    generation: u64,
     target: TabTarget,
     instruction: String,
     model: String,
@@ -717,6 +721,20 @@ pub struct EditorDoc {
     chip: gtk::Label,
     /// The header's panel toggle: flips the split view's sidebar.
     panel_toggle: gtk::ToggleButton,
+    /// AW-11: the exact pre-request JSON view and its read-only surface.
+    inspector_toggle: gtk::ToggleButton,
+    inspector_panel: gtk::Box,
+    inspector_empty: gtk::Label,
+    inspector_scroller: gtk::ScrolledWindow,
+    inspector_text: gtk::TextView,
+    inspector_status: gtk::Label,
+    inspector_actions: gtk::Box,
+    inspector_send: gtk::Button,
+    inspector_cancel: gtk::Button,
+    inspector_note: gtk::Label,
+    /// The editor-owned snapshot sink. Each round receives a clone; no
+    /// process-global request registry is involved.
+    request_tx: std::sync::mpsc::Sender<ai::RequestSnapshot>,
     // --- Instruct → diff → accept/reject ---
     instruct_bar: gtk::Box,
     /// The selection-only intent menu. Its visibility and sensitivity are
@@ -850,6 +868,27 @@ struct Tab {
     /// Session-unique id for in-flight result routing and, for untitled
     /// tabs, the recovery key (a path tab's key comes from its path).
     id: u64,
+    /// The latest prepared request body for this tab (AW-11). Keeping the
+    /// snapshot here makes tab switches render this document's request,
+    /// never the outgoing document's request.
+    request_snapshot: Rc<RefCell<Option<ai::RequestSnapshot>>>,
+    /// Incremented for every new round. Delayed fallback snapshots from an
+    /// older round can never replace this tab's current preview.
+    request_generation: Cell<u64>,
+    /// The decision channel and confirmation state for the current round.
+    pending_request: RefCell<Option<PendingRequest>>,
+    request_cancelled: Cell<bool>,
+}
+
+/// The UI half of one inspector round. The AI task owns the matching
+/// receiver; this sender is retained here so Send/Cancel can decide the
+/// exact prepared attempt, including a later fallback attempt.
+struct PendingRequest {
+    generation: u64,
+    sequence: u64,
+    confirmed: bool,
+    decision: tokio::sync::mpsc::Sender<ai::RequestDecision>,
+    cancellation: ai::RequestCancellation,
 }
 
 /// The CURRENT tab (the notebook's page, the shared bars operate on it).
@@ -901,6 +940,206 @@ fn current_target_tab(doc: &EditorDoc, target: &TabTarget) -> Option<Rc<Tab>> {
         return None;
     }
     tab_by_id(doc, target.id)
+}
+
+fn set_inspector_status(doc: &EditorDoc, msgid: Option<&str>) {
+    if let Some(msgid) = msgid {
+        i18n::label(&doc.inspector_status, msgid);
+        doc.inspector_status.set_visible(true);
+    } else {
+        doc.inspector_status.set_visible(false);
+    }
+}
+
+/// Paint the inspector from an explicitly resolved tab. The text is the
+/// exact serialized body, not a gettext msgid and not a pretty-printed
+/// reconstruction; it therefore survives a live language switch unchanged.
+fn render_inspector_for_tab(doc: &EditorDoc, tab: Option<&Tab>) {
+    let visible = doc.inspector_toggle.is_active();
+    doc.inspector_panel.set_visible(visible);
+    if !visible {
+        return;
+    }
+    let snapshot = tab.and_then(|tab| tab.request_snapshot.borrow().clone());
+    let pending = tab.and_then(|tab| {
+        let pending = tab.pending_request.borrow();
+        pending
+            .as_ref()
+            .map(|pending| (pending.generation, pending.sequence, pending.confirmed))
+    });
+    let cancelled = tab.is_some_and(|tab| tab.request_cancelled.get());
+    let awaiting = snapshot.as_ref().is_some_and(|snapshot| {
+        pending.is_some_and(|(generation, sequence, confirmed)| {
+            !confirmed && generation == snapshot.generation && sequence == snapshot.sequence
+        })
+    });
+    match snapshot {
+        Some(snapshot) => {
+            doc.inspector_empty.set_visible(false);
+            doc.inspector_scroller.set_visible(true);
+            doc.inspector_text.set_visible(true);
+            doc.inspector_text.buffer().set_text(snapshot.as_str());
+            doc.inspector_actions.set_visible(awaiting);
+            set_inspector_status(
+                doc,
+                if awaiting {
+                    Some(i18n::msgid("Review the exact request before sending."))
+                } else if pending.is_some() {
+                    Some(i18n::msgid("Request sent. Waiting for the provider…"))
+                } else {
+                    None
+                },
+            );
+        }
+        None => {
+            doc.inspector_empty.set_visible(!cancelled);
+            doc.inspector_scroller.set_visible(false);
+            doc.inspector_text.set_visible(false);
+            doc.inspector_text.buffer().set_text("");
+            doc.inspector_actions.set_visible(false);
+            set_inspector_status(
+                doc,
+                cancelled.then_some(i18n::msgid("Request cancelled before sending.")),
+            );
+        }
+    }
+}
+
+fn render_current_inspector(doc: &EditorDoc) {
+    let tab = current_tab(doc);
+    render_inspector_for_tab(doc, tab.as_deref());
+}
+
+/// A snapshot is eligible only for the same stable tab and round generation,
+/// and only when its per-round attempt sequence advances. This pure guard is
+/// also the delayed-fallback regression test's contract.
+fn snapshot_is_current(
+    snapshot: &ai::RequestSnapshot,
+    tab_id: u64,
+    generation: u64,
+    previous_sequence: u64,
+) -> bool {
+    snapshot.tab_id == Some(tab_id)
+        && snapshot.generation == generation
+        && snapshot.sequence > previous_sequence
+}
+
+/// Route an asynchronous snapshot to its stable source tab and current
+/// round. Assistant snapshots (`tab_id = None`), closed tabs, cancelled
+/// rounds and delayed fallback snapshots from an older generation are ignored.
+fn record_request_snapshot(doc: &EditorDoc, snapshot: ai::RequestSnapshot) {
+    let Some(tab_id) = snapshot.tab_id else {
+        return;
+    };
+    let Some(tab) = tab_by_id(doc, tab_id) else {
+        return;
+    };
+    if tab.request_generation.get() != snapshot.generation {
+        return;
+    }
+    let mut pending = tab.pending_request.borrow_mut();
+    let Some(current) = pending.as_mut() else {
+        return;
+    };
+    if !snapshot_is_current(&snapshot, tab_id, current.generation, current.sequence) {
+        return;
+    }
+    current.sequence = snapshot.sequence;
+    // A fallback is a new attempt and requires a new explicit decision.
+    current.confirmed = false;
+    drop(pending);
+    *tab.request_snapshot.borrow_mut() = Some(snapshot);
+    if current_tab(doc).is_some_and(|current| current.id == tab_id) {
+        render_inspector_for_tab(doc, Some(&tab));
+    }
+}
+
+/// Cancel the unconfirmed transport attempt belonging to a tab. The decision
+/// is queued even if the AI task is between attempts, so a later fallback
+/// cannot wait forever for a UI that no longer exists.
+fn cancel_pending_request(doc: &EditorDoc, tab: &Tab) {
+    let pending = tab.pending_request.borrow_mut().take();
+    if let Some(pending) = pending {
+        // Cancellation is terminal even if a Confirm is already queued in
+        // the decision channel. The transport checks this handle again just
+        // before reqwest starts the POST.
+        pending.cancellation.cancel();
+        let _ = pending.decision.try_send(ai::RequestDecision::Cancel);
+    }
+    tab.request_snapshot.borrow_mut().take();
+    tab.request_cancelled.set(true);
+    render_inspector_for_tab(doc, Some(tab));
+}
+
+/// Start a new round and return its optional inspector. Starting a round
+/// always invalidates the previous round, even when the inspector is off.
+fn begin_request_round(doc: &EditorDoc, tab: &Tab) -> Option<ai::RequestInspector> {
+    cancel_pending_request(doc, tab);
+    let generation = tab.request_generation.get().wrapping_add(1);
+    tab.request_generation.set(generation);
+    tab.request_snapshot.borrow_mut().take();
+    tab.request_cancelled.set(false);
+    if !doc.inspector_toggle.is_active() {
+        render_inspector_for_tab(doc, Some(tab));
+        return None;
+    }
+    let (decision_tx, decision_rx) = tokio::sync::mpsc::channel(1);
+    let inspector = ai::RequestInspector::new(generation, doc.request_tx.clone(), decision_rx);
+    *tab.pending_request.borrow_mut() = Some(PendingRequest {
+        generation,
+        sequence: 0,
+        confirmed: false,
+        decision: decision_tx,
+        cancellation: inspector.cancellation(),
+    });
+    render_inspector_for_tab(doc, Some(tab));
+    Some(inspector)
+}
+
+/// Apply the explicit Send/Cancel choice to the current prepared attempt.
+fn decide_request(doc: &EditorDoc, tab: &Tab, decision: ai::RequestDecision) {
+    let (sender, cancellation) = {
+        let mut pending = tab.pending_request.borrow_mut();
+        let Some(current) = pending.as_mut() else {
+            return;
+        };
+        if current.confirmed {
+            return;
+        }
+        current.confirmed = decision == ai::RequestDecision::Confirm;
+        (current.decision.clone(), current.cancellation.clone())
+    };
+    if decision == ai::RequestDecision::Cancel {
+        cancellation.cancel();
+        tab.pending_request.borrow_mut().take();
+        tab.request_snapshot.borrow_mut().take();
+        tab.request_cancelled.set(true);
+    }
+    let _ = sender.try_send(decision);
+    render_inspector_for_tab(doc, Some(tab));
+}
+
+/// Complete only the pending round named by the result message. A late
+/// result from an older generation must not clear a newer inspector round.
+fn finish_request_round(doc: &EditorDoc, target: &TabTarget, generation: u64) {
+    let Some(tab) = tab_by_id(doc, target.id) else {
+        return;
+    };
+    let finished = {
+        let mut pending = tab.pending_request.borrow_mut();
+        if pending
+            .as_ref()
+            .is_some_and(|pending| pending.generation == generation)
+        {
+            pending.take();
+            true
+        } else {
+            false
+        }
+    };
+    if finished && current_tab(doc).is_some_and(|current| current.id == tab.id) {
+        render_inspector_for_tab(doc, Some(&tab));
+    }
 }
 
 /// The CURRENT tab's pending proposal (UX-F3): the diff panel, the
@@ -1672,6 +1911,10 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         snapshots: RefCell::new(SnapshotStack::default()),
         id,
         proposal: Rc::new(RefCell::new(None)),
+        request_snapshot: Rc::new(RefCell::new(None)),
+        request_generation: Cell::new(0),
+        pending_request: RefCell::new(None),
+        request_cancelled: Cell::new(false),
         // One burst-length in the PAST: the first typed burst after the
         // load is always a boundary, so the loaded state stays reachable
         // (an immediate start of typing would otherwise fold into a
@@ -1842,6 +2085,7 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         "[re-gestalt] editor: tab opened ({} documents)",
         doc.tabs.borrow().len()
     );
+    render_inspector_for_tab(doc, Some(&tab));
     tab
 }
 
@@ -1853,6 +2097,9 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
     // NR-43: the closed document is gone by user choice (clean, or
     // discarded past the guard) — its recovery snapshot goes with it.
     clear_recovery(tab);
+    // A closed tab must not leave an unconfirmed request waiting for a
+    // decision that can no longer be shown.
+    cancel_pending_request(doc, tab);
     // UX-F3: the closed tab's proposal goes with it — recorded as
     // never answered (the document is gone by user choice; the thread
     // keeps the honest record). The current-page check rides BEFORE
@@ -1900,6 +2147,7 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
     update_panel_chip(doc);
     update_title(doc);
     refresh_undo_ui(doc);
+    render_current_inspector(doc);
 }
 
 // ---------------------------------------------------------------------------
@@ -1912,6 +2160,69 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
 struct IntentMenu {
     popover: gtk::Popover,
     actions: Vec<(usize, String, gtk::Button)>,
+}
+
+/// Build the AW-11 read-only pre-send inspector. The toggle lives in the AI
+/// panel header; starting a round prepares an exact request and waits for
+/// Send or Cancel. The body is selectable but never editable or persisted.
+fn build_inspector_ui(doc: &EditorDoc) {
+    i18n::toggle(&doc.inspector_toggle, "</> Raw Prompt");
+    i18n::tooltip(
+        &doc.inspector_toggle,
+        "Prepare an exact request for review before sending",
+    );
+    doc.inspector_panel.set_spacing(6);
+    doc.inspector_panel.set_margin_start(12);
+    doc.inspector_panel.set_margin_end(12);
+    doc.inspector_panel.set_margin_bottom(8);
+
+    i18n::label(
+        &doc.inspector_empty,
+        "No request prepared for this document yet.",
+    );
+    doc.inspector_empty.add_css_class("dim-label");
+    doc.inspector_empty.set_wrap(true);
+    doc.inspector_empty.set_halign(gtk::Align::Start);
+    doc.inspector_panel.append(&doc.inspector_empty);
+
+    doc.inspector_text.set_editable(false);
+    doc.inspector_text.set_cursor_visible(false);
+    doc.inspector_text.set_wrap_mode(gtk::WrapMode::WordChar);
+    doc.inspector_text.add_css_class("monospace");
+    doc.inspector_text.set_left_margin(8);
+    doc.inspector_text.set_right_margin(8);
+    doc.inspector_text.set_top_margin(8);
+    doc.inspector_text.set_bottom_margin(8);
+    doc.inspector_scroller
+        .set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    doc.inspector_scroller.set_min_content_height(120);
+    doc.inspector_scroller.set_max_content_height(320);
+    doc.inspector_scroller.set_child(Some(&doc.inspector_text));
+    doc.inspector_scroller.set_visible(false);
+    doc.inspector_panel.append(&doc.inspector_scroller);
+
+    doc.inspector_status.set_wrap(true);
+    doc.inspector_status.set_halign(gtk::Align::Start);
+    doc.inspector_status.set_visible(false);
+    doc.inspector_panel.append(&doc.inspector_status);
+
+    i18n::button(&doc.inspector_cancel, "Cancel");
+    i18n::button(&doc.inspector_send, "Send");
+    doc.inspector_send.add_css_class("suggested-action");
+    doc.inspector_actions.set_visible(false);
+    doc.inspector_actions.append(&doc.inspector_cancel);
+    doc.inspector_actions.append(&doc.inspector_send);
+    doc.inspector_panel.append(&doc.inspector_actions);
+
+    i18n::label(
+        &doc.inspector_note,
+        "Read-only | contains document context | not saved",
+    );
+    doc.inspector_note.add_css_class("dim-label");
+    doc.inspector_note.set_wrap(true);
+    doc.inspector_note.set_halign(gtk::Align::Start);
+    doc.inspector_panel.append(&doc.inspector_note);
+    doc.inspector_panel.set_visible(false);
 }
 
 /// The instruct bar (the `instruct` bar): an entry + the Propose
@@ -4019,6 +4330,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             "Question mode — ask about the document instead of editing (read-only)",
         );
 
+        // Snapshots cross from reqwest tasks to the GTK main context over
+        // this editor-owned channel. Each round clones the sender; there is
+        // no process-global request registry.
+        let (request_tx, request_rx) = std::sync::mpsc::channel::<ai::RequestSnapshot>();
         let doc = Rc::new(EditorDoc {
             window: window.clone(),
             toast: adw::ToastOverlay::new(),
@@ -4031,6 +4346,17 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             split: adw::OverlaySplitView::new(),
             chip: gtk::Label::new(None),
             panel_toggle: panel_toggle.clone(),
+            inspector_toggle: gtk::ToggleButton::new(),
+            inspector_panel: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            inspector_empty: gtk::Label::new(None),
+            inspector_scroller: gtk::ScrolledWindow::new(),
+            inspector_text: gtk::TextView::new(),
+            inspector_status: gtk::Label::new(None),
+            inspector_actions: gtk::Box::new(gtk::Orientation::Horizontal, 6),
+            inspector_send: gtk::Button::new(),
+            inspector_cancel: gtk::Button::new(),
+            inspector_note: gtk::Label::new(None),
+            request_tx: request_tx.clone(),
             instruct_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
             intent_button: gtk::MenuButton::new(),
             instruct_entry: gtk::Entry::new(),
@@ -4081,6 +4407,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             contract: Rc::new(Cell::new(0)),
             budget: Rc::new(Cell::new(1)),
         });
+
+        build_inspector_ui(&doc);
 
         // The struct-built action buttons carry their translated,
         // registered labels right after construction.
@@ -4757,7 +5085,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         header_spacer.set_hexpand(true);
         panel_header.append(&header_spacer);
         panel_header.append(&doc.question_toggle);
+        panel_header.append(&doc.inspector_toggle);
         panel.append(&panel_header);
+        panel.append(&doc.inspector_panel);
         let intent_menu = build_instruct_bar(&doc);
         panel.append(&doc.instruct_bar);
         let (accept_button, reject_button) = build_diff_panel(&doc);
@@ -4829,6 +5159,42 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             });
         }
 
+        // AW-11: the toggle only controls preview/confirmation. Turning it
+        // off cancels any awaiting decision; it never sends a request.
+        {
+            let doc_t = doc.clone();
+            doc.inspector_toggle.connect_toggled(move |button| {
+                if !button.is_active() {
+                    let tabs = doc_t.tabs.borrow().clone();
+                    for tab in tabs {
+                        let awaiting = tab
+                            .pending_request
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|pending| !pending.confirmed);
+                        if awaiting {
+                            cancel_pending_request(&doc_t, &tab);
+                        }
+                    }
+                }
+                render_current_inspector(&doc_t);
+            });
+        }
+        {
+            let doc_send = doc.clone();
+            doc.inspector_send.connect_clicked(move |_| {
+                if let Some(tab) = current_tab(&doc_send) {
+                    decide_request(&doc_send, &tab, ai::RequestDecision::Confirm);
+                }
+            });
+            let doc_cancel = doc.clone();
+            doc.inspector_cancel.connect_clicked(move |_| {
+                if let Some(tab) = current_tab(&doc_cancel) {
+                    decide_request(&doc_cancel, &tab, ai::RequestDecision::Cancel);
+                }
+            });
+        }
+
         // The question override (UX-08): the toggle flips the next
         // turn's scope — the chip AND the placeholder say so (the scope
         // is never a guess, DEC-0057 §4.2).
@@ -4853,6 +5219,19 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     reveal_panel(&doc_q);
                 }
                 update_panel_chip(&doc_q);
+            });
+        }
+
+        // Drain request snapshots on the GTK main context. A snapshot for
+        // a background tab is retained there, but never painted over the
+        // incoming tab's inspector.
+        {
+            let doc = doc.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                while let Ok(snapshot) = request_rx.try_recv() {
+                    record_request_snapshot(&doc, snapshot);
+                }
+                gtk::glib::ControlFlow::Continue
             });
         }
 
@@ -4920,16 +5299,29 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 while let Ok(msg) = rx.try_recv() {
                     let ProposeMsg {
                         outcome,
+                        generation,
                         start,
                         end,
                         target,
                         instruction,
                         model,
                     } = msg;
+                    finish_request_round(&doc, &target, generation);
                     doc.inflight.set(false);
                     doc.propose_button.set_sensitive(true);
                     refresh_current_instruct_bar_state(&doc);
                     doc.instruct_preview.set_visible(false);
+                    if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
+                        if target_matches_current_id(target.id, current_tab(&doc).map(|tab| tab.id))
+                        {
+                            set_instruct_status(
+                                &doc,
+                                &i18n::msg("Request cancelled before sending."),
+                                false,
+                            );
+                        }
+                        continue;
+                    }
                     let Some(tab) = current_target_tab(&doc, &target) else {
                         eprintln!("[re-gestalt] editor: proposal for another tab \u{2014} dropped");
                         // UX-07: the round still happened against ITS
@@ -5015,14 +5407,27 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 while let Ok(msg) = chat_rx.try_recv() {
                     let ChatMsg {
                         outcome,
+                        generation,
                         target,
                         instruction,
                         model,
                     } = msg;
+                    finish_request_round(&doc, &target, generation);
                     doc.inflight.set(false);
                     doc.propose_button.set_sensitive(true);
                     refresh_current_instruct_bar_state(&doc);
                     doc.instruct_preview.set_visible(false);
+                    if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
+                        if target_matches_current_id(target.id, current_tab(&doc).map(|tab| tab.id))
+                        {
+                            set_instruct_status(
+                                &doc,
+                                &i18n::msg("Request cancelled before sending."),
+                                false,
+                            );
+                        }
+                        continue;
+                    }
                     let Some(tab) = current_target_tab(&doc, &target) else {
                         eprintln!(
                             "[re-gestalt] editor: answer for another tab \u{2014} the thread \
@@ -5174,19 +5579,23 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 let delta_tx = idelta_for_propose.clone();
                 // The thinking controls (AW-04): the round reads the
                 // state at send time (owned — no borrow across await).
-                let selections = round_selections(doc);
+                let selections = round_selections(doc, tab.id);
+                let inspector = begin_request_round(doc, &tab);
+                let generation = tab.request_generation.get();
                 relm4::spawn(async move {
-                    let outcome = ai::send_chat(
+                    let outcome = ai::send_chat_with_inspector(
                         &config,
                         &selections,
                         &history_lines,
                         &context,
                         &instruction,
                         Some(delta_tx),
+                        inspector,
                     )
                     .await;
                     let _ = chat_tx.send(ChatMsg {
                         outcome,
+                        generation,
                         target,
                         instruction,
                         model,
@@ -5227,24 +5636,25 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // at send time (owned — no borrow across await). The edit
             // contract belongs to this targeted edit round only; plan and
             // question rounds do not silently inherit an unvalidated one.
-            let mut selections = round_selections(doc);
+            let mut selections = round_selections(doc, tab.id);
             let budget = contracts::change_budget_at(doc.budget.get());
             let contract_index = contract_override.unwrap_or(doc.contract.get());
             selections.contract =
                 contracts::contract_at(contract_index).map(|contract| contract.with_budget(budget));
+            let inspector = begin_request_round(doc, &tab);
+            let generation = tab.request_generation.get();
             relm4::spawn(async move {
-                let outcome = ai::propose_edit_stream(
+                let outcome = ai::propose_edit_stream_with_inspector(
                     &config,
                     &selections,
-                    &selection,
-                    &before,
-                    &after,
-                    &instruction,
+                    ai::EditRound::new(&selection, &before, &after, &instruction),
                     Some(delta_tx),
+                    inspector,
                 )
                 .await;
                 let _ = tx.send(ProposeMsg {
                     outcome,
+                    generation,
                     start: sel_start,
                     end: sel_end,
                     target,
@@ -5365,12 +5775,25 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 while let Ok(msg) = plan_rx.try_recv() {
                     let PlanMsg {
                         outcome,
+                        generation,
                         target,
                         instruction,
                         model,
                     } = msg;
+                    finish_request_round(&doc, &target, generation);
                     doc.plan_busy.set(false);
                     doc.plan_preview.set_visible(false);
+                    if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
+                        if target_matches_current_id(target.id, current_tab(&doc).map(|tab| tab.id))
+                        {
+                            set_plan_status(
+                                &doc,
+                                &i18n::msg("Request cancelled before sending."),
+                                false,
+                            );
+                        }
+                        continue;
+                    }
                     let Some(tab) = current_target_tab(&doc, &target) else {
                         eprintln!("[re-gestalt] editor: plan for another tab \u{2014} dropped");
                         // UX-07: the round still happened against ITS
@@ -5476,18 +5899,22 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             let delta_tx = pdelta_for_run.clone();
             // The thinking controls (AW-04): the round reads the state
             // at send time (owned — no borrow across await).
-            let selections = round_selections(doc);
+            let selections = round_selections(doc, tab.id);
+            let inspector = begin_request_round(doc, &tab);
+            let generation = tab.request_generation.get();
             relm4::spawn(async move {
-                let outcome = ai::propose_plan_stream(
+                let outcome = ai::propose_plan_stream_with_inspector(
                     &config,
                     &selections,
                     &document,
                     &instruction,
                     Some(delta_tx),
+                    inspector,
                 )
                 .await;
                 let _ = tx.send(PlanMsg {
                     outcome,
+                    generation,
                     target,
                     instruction,
                     model,
@@ -5615,6 +6042,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // never loses the thread). Use the resolved page, not the
             // outgoing current_page() inside this signal.
             render_thread_list_for_tab(doc, incoming_tab.as_deref());
+            // AW-11 follows the same incoming-page identity rule: the
+            // inspector shows this tab's current prepared request, if any.
+            render_inspector_for_tab(doc, incoming_tab.as_deref());
         });
 
         // The first tab: the window always shows at least one document
@@ -6649,5 +7079,20 @@ mod tests {
         assert_eq!(occurrence_snippet(doc, 25), "third");
         // The tail offset carries the empty line — honest.
         assert_eq!(occurrence_snippet(doc, doc.len()), "");
+    }
+
+    #[test]
+    fn delayed_fallback_snapshot_cannot_replace_a_newer_round() {
+        let fallback = ai::RequestSnapshot {
+            body: b"{}".to_vec(),
+            tab_id: Some(7),
+            sequence: 2,
+            generation: 1,
+            attempt: ai::RequestAttempt::NonStreaming,
+        };
+        assert!(snapshot_is_current(&fallback, 7, 1, 1));
+        assert!(!snapshot_is_current(&fallback, 7, 2, 0));
+        assert!(!snapshot_is_current(&fallback, 7, 1, 2));
+        assert!(!snapshot_is_current(&fallback, 8, 1, 0));
     }
 }
