@@ -187,6 +187,16 @@ impl DocumentGraph {
         self.nodes.iter().find(|node| node.id == id)
     }
 
+    /// The most recently added revision is the current document head. Variant
+    /// and synthesis nodes are alternatives and do not become the head until
+    /// the editor explicitly accepts a revision from them.
+    pub fn latest_revision(&self) -> Option<&DocumentNode> {
+        self.nodes
+            .iter()
+            .rev()
+            .find(|node| node.kind == DocumentNodeKind::Revision)
+    }
+
     pub fn children(&self, id: &str) -> Vec<&DocumentNode> {
         self.nodes
             .iter()
@@ -324,6 +334,47 @@ impl DocumentGraphStore {
         self.graphs.push(DocumentGraph::new(document_key));
         self.graphs.last_mut().expect("a graph was just inserted")
     }
+
+    /// Move a document's graph when Save As changes its persistent identity.
+    /// Node ids and parent edges stay stable except for the path-derived root
+    /// id, which is rewritten in both directions. An existing destination is
+    /// never overwritten or merged implicitly.
+    pub fn move_graph(
+        &mut self,
+        old_key: &str,
+        new_key: &str,
+        old_root_id: &str,
+        new_root_id: &str,
+    ) -> Result<(), String> {
+        if old_key == new_key {
+            return Ok(());
+        }
+        let Some(index) = self
+            .graphs
+            .iter()
+            .position(|graph| graph.document_key == old_key)
+        else {
+            return Ok(());
+        };
+        if self.graph(new_key).is_some() {
+            return Err(format!("A document graph already exists for {new_key}"));
+        }
+        let mut graph = self.graphs.remove(index);
+        graph.document_key = new_key.to_string();
+        for node in &mut graph.nodes {
+            if node.id == old_root_id {
+                node.id = new_root_id.to_string();
+            }
+            for parent in &mut node.parents {
+                if parent == old_root_id {
+                    *parent = new_root_id.to_string();
+                }
+            }
+        }
+        graph.validate()?;
+        self.graphs.insert(index, graph);
+        Ok(())
+    }
 }
 
 pub fn graph_path() -> Option<PathBuf> {
@@ -448,6 +499,24 @@ pub fn add_identified_node(
     Ok(node)
 }
 
+/// Move a graph in one locked read-modify-write transaction. The caller keeps
+/// the old and new root ids so Save As does not break parent references.
+pub fn move_graph(
+    old_key: &str,
+    new_key: &str,
+    old_root_id: &str,
+    new_root_id: &str,
+) -> Result<(), String> {
+    let path = graph_path().ok_or("No config dir resolvable")?;
+    let _guard = graph_lock();
+    let mut store = load_from(&path)?;
+    if old_key == new_key || store.graph(old_key).is_none() {
+        return Ok(());
+    }
+    store.move_graph(old_key, new_key, old_root_id, new_root_id)?;
+    save_to(&path, &store)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,6 +553,55 @@ mod tests {
             ])
         );
         assert_eq!(ids(&graph.children(&root.id)), vec![branch.id.clone()]);
+    }
+
+    #[test]
+    fn latest_revision_ignores_alternative_variant_nodes() {
+        let mut graph = graph();
+        let root = graph.root("Root", "root").unwrap();
+        let revision = graph.revise(&root.id, "Accepted", "accepted").unwrap();
+        graph
+            .branch(&revision.id, "Alternative", "alternative")
+            .unwrap();
+        assert_eq!(graph.latest_revision().unwrap().id, revision.id);
+        let next = graph.revise(&revision.id, "Next", "next").unwrap();
+        graph
+            .synthesize(
+                &[revision.id.clone(), root.id.clone()],
+                "Synthesis",
+                "synthesis",
+            )
+            .unwrap();
+        assert_eq!(graph.latest_revision().unwrap().id, next.id);
+    }
+
+    #[test]
+    fn move_graph_preserves_edges_and_never_overwrites_a_destination() {
+        let mut graph = graph();
+        let root = graph.root("Root", "root").unwrap();
+        let revision = graph.revise(&root.id, "Accepted", "accepted").unwrap();
+        let old_key = graph.document_key.clone();
+        let new_key = "doc:renamed.md".to_string();
+        let new_root_id = "document:doc:renamed.md:root".to_string();
+        let mut store = DocumentGraphStore {
+            graphs: vec![graph],
+        };
+        store
+            .move_graph(&old_key, &new_key, &root.id, &new_root_id)
+            .unwrap();
+        let moved = store.graph(&new_key).unwrap();
+        assert!(store.graph(&old_key).is_none());
+        assert_eq!(moved.node(&new_root_id).unwrap().content, "root");
+        assert_eq!(
+            moved.node(&revision.id).unwrap().parents,
+            vec![new_root_id.clone()]
+        );
+        store.graphs.push(DocumentGraph::new("doc:other.md"));
+        assert!(
+            store
+                .move_graph("doc:other.md", &new_key, "other-root", &new_root_id)
+                .is_err()
+        );
     }
 
     #[test]
