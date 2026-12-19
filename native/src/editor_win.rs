@@ -151,8 +151,25 @@ fn round_selections(doc: &EditorDoc) -> PromptSelections {
     sel
 }
 
+/// The stable identity of the tab that started a round. The numeric id is
+/// session-unique and never reused after a close; the history key is the
+/// fallback record destination when that tab has already been closed.
+struct TabTarget {
+    id: u64,
+    thread_key: String,
+}
+
+impl TabTarget {
+    fn new(tab: &Tab) -> Self {
+        Self {
+            id: tab.id,
+            thread_key: tab_history_key(tab),
+        }
+    }
+}
+
 /// The instruct round-trip message: the outcome plus the captured
-/// selection range plus the tab index at send time (the proposal
+/// selection range plus the stable tab target at send time (the proposal
 /// must land on the document it was made for, never the one that happens
 /// to be selected when the AI answers) plus the round's instruction +
 /// model (UX-07 — the resolved turn records them on the thread).
@@ -160,27 +177,27 @@ struct ProposeMsg {
     outcome: Result<ai::EditProposal, String>,
     start: usize,
     end: usize,
-    tab_index: Option<u32>,
+    target: TabTarget,
     instruction: String,
     model: String,
 }
 
-/// The plan round-trip message: the outcome plus the tab index at send
-/// time (same landing rule as the proposal) plus the round's
+/// The plan round-trip message: the outcome plus the stable tab target at
+/// send time (same landing rule as the proposal) plus the round's
 /// instruction + model (UX-07).
 struct PlanMsg {
     outcome: Result<Vec<ai::ResolvedEdit>, String>,
-    tab_index: Option<u32>,
+    target: TabTarget,
     instruction: String,
     model: String,
 }
 
 /// The chat round-trip message (UX-08): the answer (or the error) plus
-/// the tab index at send time (the same landing rule) plus the round's
-/// instruction + model — the thread records the Question turn.
+/// the stable tab target at send time (the same landing rule) plus the
+/// round's instruction + model — the thread records the Question turn.
 struct ChatMsg {
     outcome: Result<String, String>,
-    tab_index: Option<u32>,
+    target: TabTarget,
     instruction: String,
     model: String,
 }
@@ -702,6 +719,9 @@ pub struct EditorDoc {
     panel_toggle: gtk::ToggleButton,
     // --- Instruct → diff → accept/reject ---
     instruct_bar: gtk::Box,
+    /// The selection-only intent menu. Its visibility and sensitivity are
+    /// refreshed with the current tab's selection and edit/question mode.
+    intent_button: gtk::MenuButton,
     instruct_entry: gtk::Entry,
     instruct_status: gtk::Label,
     /// The LIVE suggestion view — the model's streamed text while
@@ -797,9 +817,9 @@ pub struct EditorDoc {
     // retags the tab whose buffer changed) ---
     retag_scheduled: Rc<Cell<bool>>,
     // --- Crash-recovery autosave (NR-43): one write per typing burst;
-    // the untitled-id sequence keys the untitled tabs' snapshots; the
-    // recovery offer runs once per window (on first map) ---
-    untitled_seq: Cell<u64>,
+    // the session-unique tab sequence keys untitled snapshots and routes
+    // in-flight round results; the recovery offer runs once per window ---
+    tab_seq: Cell<u64>,
     autosave_scheduled: Rc<Cell<bool>>,
     recovery_offered: Rc<Cell<bool>>,
 }
@@ -827,15 +847,60 @@ struct Tab {
     /// the incoming tab's proposal re-shows (the thread already
     /// survived the switch — UX-07/08 — this is the object itself).
     proposal: Rc<RefCell<Option<PendingProposal>>>,
-    /// The session-unique id behind an untitled tab's recovery key
-    /// (a path tab's key comes from its path; NR-43).
-    recovery_id: u64,
+    /// Session-unique id for in-flight result routing and, for untitled
+    /// tabs, the recovery key (a path tab's key comes from its path).
+    id: u64,
 }
 
 /// The CURRENT tab (the notebook's page, the shared bars operate on it).
 fn current_tab(doc: &EditorDoc) -> Option<Rc<Tab>> {
     let num = doc.notebook.current_page()? as usize;
     doc.tabs.borrow().get(num).cloned()
+}
+
+/// Resolve a notebook `switch-page` signal by PAGE IDENTITY, not by the
+/// signal's index. During `remove_page`, the old `doc.tabs` vector can still
+/// contain the closed tab while the notebook already names the incoming page.
+fn tab_for_page(doc: &EditorDoc, page: &gtk::Widget) -> Option<Rc<Tab>> {
+    doc.tabs
+        .borrow()
+        .iter()
+        .find(|tab| tab.page == *page)
+        .cloned()
+}
+
+/// Find an item by its stable id, not by its reusable vector position.
+/// Keeping this pure lets the close/index-shift regression test exercise
+/// the same lookup rule without constructing GTK widgets.
+fn position_by_id<T>(items: &[T], id: u64, id_of: impl Fn(&T) -> u64) -> Option<usize> {
+    items.iter().position(|item| id_of(item) == id)
+}
+
+/// Resolve an in-flight round's source tab by its session-unique id.
+fn tab_by_id(doc: &EditorDoc, id: u64) -> Option<Rc<Tab>> {
+    let tabs = doc.tabs.borrow();
+    let index = position_by_id(tabs.as_slice(), id, |tab| tab.id)?;
+    tabs.get(index).cloned()
+}
+
+/// A result may land only while its original tab is still current. A
+/// different id at the same notebook index is a different document.
+fn target_matches_current_id(target_id: u64, current_id: Option<u64>) -> bool {
+    current_id == Some(target_id)
+}
+
+fn tab_target_is_current(doc: &EditorDoc, target: &TabTarget) -> bool {
+    target_matches_current_id(target.id, current_tab(doc).map(|tab| tab.id))
+}
+
+/// Resolve the source tab only when it both exists and is current. The
+/// caller uses `None` to record an unlanded result, never to land it on a
+/// different tab.
+fn current_target_tab(doc: &EditorDoc, target: &TabTarget) -> Option<Rc<Tab>> {
+    if !tab_target_is_current(doc, target) {
+        return None;
+    }
+    tab_by_id(doc, target.id)
 }
 
 /// The CURRENT tab's pending proposal (UX-F3): the diff panel, the
@@ -961,7 +1026,7 @@ fn remember_opened(path: &str) {
 /// untitled tab by its session-unique id (a save-as moves the key —
 /// the caller cleans the old snapshot).
 fn tab_recovery_key(tab: &Tab) -> String {
-    recovery::recovery_key(tab.path.borrow().as_deref(), tab.recovery_id)
+    recovery::recovery_key(tab.path.borrow().as_deref(), tab.id)
 }
 
 /// The tab's history key (UX-07): the SAME identity pattern as the
@@ -969,7 +1034,7 @@ fn tab_recovery_key(tab: &Tab) -> String {
 /// by tab; a save-as moves it, `present_save_as` carries the old one
 /// along).
 fn tab_history_key(tab: &Tab) -> String {
-    history::history_key(tab.path.borrow().as_deref(), tab.recovery_id)
+    history::history_key(tab.path.borrow().as_deref(), tab.id)
 }
 
 /// The recovery cleanup: the tab's snapshot goes when the document is
@@ -1590,16 +1655,11 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
     tab_label.append(&title_label);
     tab_label.append(&close_button);
 
-    // The untitled tabs' recovery ids (NR-43): session-unique, the
-    // sequence lives on the doc. A path tab needs no id (its key is
-    // the path itself).
-    let recovery_id = if path.is_none() {
-        let id = doc.untitled_seq.get() + 1;
-        doc.untitled_seq.set(id);
-        id
-    } else {
-        0
-    };
+    // Every tab gets a session-unique id for in-flight result routing.
+    // Untitled recovery keys use the same id; path tabs keep their path
+    // key, so this does not change their persistent identity.
+    let id = doc.tab_seq.get() + 1;
+    doc.tab_seq.set(id);
 
     let tab = Rc::new(Tab {
         buffer: text_view.buffer(),
@@ -1610,7 +1670,7 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         path: RefCell::new(path),
         dirty: Cell::new(false),
         snapshots: RefCell::new(SnapshotStack::default()),
-        recovery_id,
+        id,
         proposal: Rc::new(RefCell::new(None)),
         // One burst-length in the PAST: the first typed burst after the
         // load is always a boundary, so the loaded state stays reachable
@@ -1753,8 +1813,11 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
             .selection_bounds()
             .is_some_and(|(s, e)| e.offset() > s.offset());
         let page_num = doc_for_sel.notebook.page_num(&page_for_sel);
-        let shows_instruct = has && page_num == doc_for_sel.notebook.current_page();
-        doc_for_sel.instruct_bar.set_visible(shows_instruct);
+        let is_current = page_num == doc_for_sel.notebook.current_page();
+        let shows_instruct = has && is_current;
+        if is_current {
+            refresh_instruct_bar_state(&doc_for_sel, has);
+        }
         update_panel_chip(&doc_for_sel);
         if panel_reveals(shows_instruct, doc_for_sel.plan_bar.is_visible()) {
             reveal_panel(&doc_for_sel);
@@ -1829,6 +1892,12 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
         clear_turn_detail(doc);
         render_thread_list(doc);
     }
+    // `remove_page` can emit `switch-page` before the tabs vector is
+    // updated. Re-read the surviving CURRENT tab after both structures have
+    // changed so the instruction menu and scope chip cannot retain the
+    // closed tab's selection.
+    refresh_current_instruct_bar_state(doc);
+    update_panel_chip(doc);
     update_title(doc);
     refresh_undo_ui(doc);
 }
@@ -1837,9 +1906,17 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
 // Instruct → diff → accept/reject — the widget builders
 // ---------------------------------------------------------------------------
 
+/// The selection intent menu and its action buttons. The choice index and
+/// msgid travel with each button so the caller can route the action through
+/// the same contract registry and edit proposer as a manual instruction.
+struct IntentMenu {
+    popover: gtk::Popover,
+    actions: Vec<(usize, String, gtk::Button)>,
+}
+
 /// The instruct bar (the `instruct` bar): an entry + the Propose
 /// button, with the status line below. Hidden until a selection exists.
-fn build_instruct_bar(doc: &EditorDoc) {
+fn build_instruct_bar(doc: &EditorDoc) -> IntentMenu {
     doc.instruct_bar.set_margin_start(12);
     doc.instruct_bar.set_margin_end(12);
     doc.instruct_bar.set_margin_bottom(8);
@@ -1852,6 +1929,42 @@ fn build_instruct_bar(doc: &EditorDoc) {
     );
     doc.instruct_entry.set_hexpand(true);
     row.append(&doc.instruct_entry);
+
+    let intent_button = doc.intent_button.clone();
+    intent_button.set_label(&i18n::tr("Intent menu"));
+    i18n::tooltip(
+        &intent_button,
+        "Apply a pre-filled contract to the current selection",
+    );
+    let intent_popover = gtk::Popover::new();
+    intent_popover.set_has_arrow(true);
+    let intent_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    intent_box.set_margin_top(8);
+    intent_box.set_margin_bottom(8);
+    intent_box.set_margin_start(8);
+    intent_box.set_margin_end(8);
+    let intent_heading = gtk::Label::new(None);
+    i18n::label(&intent_heading, "Selection actions");
+    intent_heading.set_xalign(0.0);
+    intent_heading.add_css_class("heading");
+    intent_box.append(&intent_heading);
+    let mut actions = Vec::new();
+    // Contract choice 0 is None and choice 1 is the original shorten
+    // contract. The registry supplies the remaining eight actions and their
+    // picker indices as one tested mapping.
+    for (choice_index, contract) in contracts::intent_menu_choices() {
+        let action = gtk::Button::new();
+        action.add_css_class("flat");
+        action.set_halign(gtk::Align::Start);
+        i18n::button(&action, &contract.name);
+        intent_box.append(&action);
+        actions.push((choice_index, contract.name, action));
+    }
+    intent_popover.set_child(Some(&intent_box));
+    intent_button.set_popover(Some(&intent_popover));
+    intent_button.set_visible(false);
+    intent_button.set_sensitive(false);
+    row.append(&intent_button);
     row.append(&doc.propose_button);
     doc.instruct_bar.append(&row);
 
@@ -1867,6 +1980,39 @@ fn build_instruct_bar(doc: &EditorDoc) {
     doc.instruct_bar.append(doc.instruct_preview.widget());
 
     doc.instruct_bar.set_visible(false);
+    IntentMenu {
+        popover: intent_popover,
+        actions,
+    }
+}
+
+fn current_has_selection(doc: &EditorDoc) -> bool {
+    current_tab(doc).is_some_and(|tab| {
+        tab.buffer
+            .selection_bounds()
+            .is_some_and(|(start, end)| end.offset() > start.offset())
+    })
+}
+
+/// Keep the shared instruction surface and its selection-only menu in sync
+/// with the tab that will actually receive the next round. Question mode may
+/// show the instruction entry without a selection, but it never shows the
+/// intent menu: that menu is an edit action and needs a spanning selection.
+fn refresh_intent_menu_state(doc: &EditorDoc, has_selection: bool) {
+    let question = doc.question_toggle.is_active();
+    doc.intent_button.set_visible(has_selection && !question);
+    doc.intent_button
+        .set_sensitive(has_selection && !question && !doc.inflight.get());
+}
+
+fn refresh_instruct_bar_state(doc: &EditorDoc, has_selection: bool) {
+    let question = doc.question_toggle.is_active();
+    doc.instruct_bar.set_visible(question || has_selection);
+    refresh_intent_menu_state(doc, has_selection);
+}
+
+fn refresh_current_instruct_bar_state(doc: &EditorDoc) {
+    refresh_instruct_bar_state(doc, current_has_selection(doc));
 }
 
 /// The live streaming preview (UX-04; audit F06): a monospace TextView
@@ -2017,7 +2163,12 @@ fn chip_decision(selection_chars: Option<usize>, question: bool) -> ChipState {
 /// question override. This chip is the thread's scope statement (the
 /// plan's §4.2): the scope is never a guess.
 fn update_panel_chip(doc: &EditorDoc) {
-    let chars = current_tab(doc).and_then(|tab| {
+    let tab = current_tab(doc);
+    update_panel_chip_for_tab(doc, tab.as_deref());
+}
+
+fn update_panel_chip_for_tab(doc: &EditorDoc, tab: Option<&Tab>) {
+    let chars = tab.and_then(|tab| {
         tab.buffer.selection_bounds().and_then(|(start, end)| {
             (end.offset() > start.offset())
                 .then(|| tab.buffer.text(&start, &end, true).chars().count())
@@ -2678,25 +2829,30 @@ fn record_pending(doc: &Rc<EditorDoc>, pending: &PendingProposal, outcome: Outco
     record_turn(doc, &pending.thread_key, turn);
 }
 
+/// The record destination for a result that could not land on its source
+/// tab. If the tab still exists, use its current history key; if it was
+/// closed, retain the key captured at send time rather than touching a
+/// different tab that happened to take its old index.
+fn unlanded_thread_key(doc: &EditorDoc, target: &TabTarget) -> String {
+    tab_by_id(doc, target.id)
+        .map(|tab| tab_history_key(&tab))
+        .unwrap_or_else(|| target.thread_key.clone())
+}
+
 /// Record a round whose result never landed (UX-07): the round ran
 /// against ITS document while the user switched away — the thread
 /// stays the honest record (the proposal arrives as never answered;
-/// an error records as errored). The tab lookup is defensive: a
-/// closed tab's index records nothing.
+/// an error records as errored). The stable target prevents a closed or
+/// reordered tab from redirecting the record to another document.
 fn record_unlanded(
     doc: &Rc<EditorDoc>,
-    tab_index: Option<u32>,
+    target: &TabTarget,
     instruction: &str,
     model: &str,
     landed: Result<ai::EditProposal, String>,
     range: (usize, usize),
 ) {
-    let Some(index) = tab_index else {
-        return;
-    };
-    let Some(tab) = doc.tabs.borrow().get(index as usize).cloned() else {
-        return;
-    };
+    let key = unlanded_thread_key(doc, target);
     let mut turn = history::pending_turn(history::Scope::Selection, instruction, model);
     match landed {
         Ok(proposal) => {
@@ -2707,24 +2863,19 @@ fn record_unlanded(
             history::set_error(&mut turn, &e);
         }
     }
-    record_turn(doc, &tab_history_key(&tab), turn);
+    record_turn(doc, &key, turn);
 }
 
 /// The plan variant of `record_unlanded` (the Document scope's round
 /// result: the resolved plan, or the error).
 fn record_unlanded_plan(
     doc: &Rc<EditorDoc>,
-    tab_index: Option<u32>,
+    target: &TabTarget,
     instruction: &str,
     model: &str,
     landed: Result<Vec<ai::ResolvedEdit>, String>,
 ) {
-    let Some(index) = tab_index else {
-        return;
-    };
-    let Some(tab) = doc.tabs.borrow().get(index as usize).cloned() else {
-        return;
-    };
+    let key = unlanded_thread_key(doc, target);
     let mut turn = history::pending_turn(history::Scope::Document, instruction, model);
     match landed {
         Ok(edits) => {
@@ -2734,7 +2885,7 @@ fn record_unlanded_plan(
             history::set_error(&mut turn, &e);
         }
     }
-    record_turn(doc, &tab_history_key(&tab), turn);
+    record_turn(doc, &key, turn);
 }
 
 /// The chat variant of `record_unlanded` (UX-08): the question round
@@ -2743,17 +2894,12 @@ fn record_unlanded_plan(
 /// as errored).
 fn record_unlanded_chat(
     doc: &Rc<EditorDoc>,
-    tab_index: Option<u32>,
+    target: &TabTarget,
     instruction: &str,
     model: &str,
     landed: Result<String, String>,
 ) {
-    let Some(index) = tab_index else {
-        return;
-    };
-    let Some(tab) = doc.tabs.borrow().get(index as usize).cloned() else {
-        return;
-    };
+    let key = unlanded_thread_key(doc, target);
     let mut turn = history::pending_turn(history::Scope::Question, instruction, model);
     match landed {
         Ok(answer) => {
@@ -2763,7 +2909,7 @@ fn record_unlanded_chat(
             history::set_error(&mut turn, &e);
         }
     }
-    record_turn(doc, &tab_history_key(&tab), turn);
+    record_turn(doc, &key, turn);
 }
 
 /// Mark the current document's latest plan turn as accepted (the
@@ -3238,14 +3384,22 @@ fn clear_history(doc: &Rc<EditorDoc>) {
 /// The thread loads lazily from disk (the re-entry: a restart
 /// re-offers the thread).
 fn render_thread_list(doc: &Rc<EditorDoc>) {
+    let tab = current_tab(doc);
+    render_thread_list_for_tab(doc, tab.as_deref());
+}
+
+/// Paint the thread for an explicitly resolved tab. `switch-page` uses
+/// this variant because current_tab() still names the outgoing page inside
+/// the signal; row callbacks retain that tab's id for the insertion guard.
+fn render_thread_list_for_tab(doc: &Rc<EditorDoc>, tab: Option<&Tab>) {
     while let Some(old) = doc.thread_list.first_child() {
         doc.thread_list.remove(&old);
     }
-    let Some(tab) = current_tab(doc) else {
+    let Some(tab) = tab else {
         doc.thread_empty.set_visible(true);
         return;
     };
-    let key = tab_history_key(&tab);
+    let key = tab_history_key(tab);
     let dir = history::history_dir();
     let turns = {
         let mut threads = doc.threads.borrow_mut();
@@ -3258,14 +3412,14 @@ fn render_thread_list(doc: &Rc<EditorDoc>) {
     };
     doc.thread_empty.set_visible(turns.is_empty());
     for turn in &turns {
-        doc.thread_list.append(&turn_row(doc, turn));
+        doc.thread_list.append(&turn_row(doc, turn, tab.id));
     }
 }
 
 /// One turn's row (UX-08): the scope chip, the instruction (ellipsized
 /// — the full instruction rides the re-show), the outcome. Click
 /// re-shows the result.
-fn turn_row(doc: &Rc<EditorDoc>, turn: &history::Turn) -> gtk::Button {
+fn turn_row(doc: &Rc<EditorDoc>, turn: &history::Turn, tab_id: u64) -> gtk::Button {
     let row = gtk::Button::new();
     row.add_css_class("flat");
     let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -3294,7 +3448,7 @@ fn turn_row(doc: &Rc<EditorDoc>, turn: &history::Turn) -> gtk::Button {
     let turn_for_click = turn.clone();
     let doc_for_click = doc.clone();
     row.connect_clicked(move |_| {
-        show_turn_detail(&doc_for_click, &turn_for_click);
+        show_turn_detail(&doc_for_click, &turn_for_click, tab_id);
     });
     row
 }
@@ -3318,7 +3472,7 @@ fn clear_turn_detail(doc: &EditorDoc) {
 /// DEC-0057 §7 amendment, 2026-12-17 — never automatic). A thread with
 /// only Question turns re-shows answers — the UI never assumes a
 /// proposal exists.
-fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn) {
+fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn, tab_id: u64) {
     clear_turn_detail(doc);
 
     let head = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -3465,6 +3619,12 @@ fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn) {
                 let Some(tab) = current_tab(&doc_for_insert) else {
                     return;
                 };
+                // The detail belongs to the tab that supplied the row.
+                // A stale row or a tab switch must never insert into the
+                // document that happens to be current at click time.
+                if tab.id != tab_id {
+                    return;
+                }
                 let buf = text_for_insert.buffer();
                 let answer = buf
                     .text(&buf.start_iter(), &buf.end_iter(), true)
@@ -3542,7 +3702,14 @@ fn typing_boundary(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
 
 /// The header Undo/Redo sensitivity follows the CURRENT tab's stacks.
 fn refresh_undo_ui(doc: &EditorDoc) {
-    match current_tab(doc) {
+    let tab = current_tab(doc);
+    refresh_undo_ui_for_tab(doc, tab.as_deref());
+}
+
+/// Paint Undo/Redo for an explicitly resolved tab. This is the
+/// switch-page variant; the ordinary path resolves the current tab first.
+fn refresh_undo_ui_for_tab(doc: &EditorDoc, tab: Option<&Tab>) {
+    match tab {
         Some(tab) => {
             let snapshots = tab.snapshots.borrow();
             doc.undo_button.set_sensitive(!snapshots.undo.is_empty());
@@ -3865,6 +4032,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             chip: gtk::Label::new(None),
             panel_toggle: panel_toggle.clone(),
             instruct_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
+            intent_button: gtk::MenuButton::new(),
             instruct_entry: gtk::Entry::new(),
             instruct_status: gtk::Label::new(None),
             instruct_preview: PreviewView::new(),
@@ -3902,7 +4070,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             search_counter: gtk::Label::new(None),
             search_state: Rc::new(RefCell::new(SearchState::default())),
             retag_scheduled: Rc::new(Cell::new(false)),
-            untitled_seq: Cell::new(0),
+            tab_seq: Cell::new(0),
             autosave_scheduled: Rc::new(Cell::new(false)),
             recovery_offered: Rc::new(Cell::new(false)),
             thinking: Rc::new(RefCell::new(ThinkingUiState::default())),
@@ -4590,7 +4758,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         panel_header.append(&header_spacer);
         panel_header.append(&doc.question_toggle);
         panel.append(&panel_header);
-        build_instruct_bar(&doc);
+        let intent_menu = build_instruct_bar(&doc);
         panel.append(&doc.instruct_bar);
         let (accept_button, reject_button) = build_diff_panel(&doc);
         panel.append(&doc.diff_panel);
@@ -4678,18 +4846,11 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 }
                 // The toggle is a live affordance: turning the override
                 // ON shows the entry (the user is about to ask); OFF
-                // restores the hasSelection rule (the bar hides again
-                // unless the current tab still holds a selection).
+                // restores the hasSelection rule. The intent menu remains
+                // selection-only and is hidden while Question mode is active.
+                refresh_instruct_bar_state(&doc_q, current_has_selection(&doc_q));
                 if question {
-                    doc_q.instruct_bar.set_visible(true);
                     reveal_panel(&doc_q);
-                } else {
-                    let has_selection = current_tab(&doc_q).is_some_and(|tab| {
-                        tab.buffer
-                            .selection_bounds()
-                            .is_some_and(|(s, e)| e.offset() > s.offset())
-                    });
-                    doc_q.instruct_bar.set_visible(has_selection);
                 }
                 update_panel_chip(&doc_q);
             });
@@ -4749,9 +4910,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         // MainContext::channel — measured; this is the tray's pattern,
         // the same cross-thread rule: only main-context code touches the
         // Rc widgets).
-        // The tab index travels with the result: a proposal
+        // The stable tab target travels with the result: a proposal
         // belongs to the document it was proposed on — landing after a
-        // tab switch is stale, dropped rather than spliced.
+        // tab switch is stale, recorded rather than spliced.
         let (tx, rx) = std::sync::mpsc::channel::<ProposeMsg>();
         {
             let doc = doc.clone();
@@ -4761,29 +4922,23 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         outcome,
                         start,
                         end,
-                        tab_index,
+                        target,
                         instruction,
                         model,
                     } = msg;
                     doc.inflight.set(false);
                     doc.propose_button.set_sensitive(true);
+                    refresh_current_instruct_bar_state(&doc);
                     doc.instruct_preview.set_visible(false);
-                    if doc.notebook.current_page() != tab_index {
+                    let Some(tab) = current_target_tab(&doc, &target) else {
                         eprintln!("[re-gestalt] editor: proposal for another tab \u{2014} dropped");
                         // UX-07: the round still happened against ITS
                         // document — the thread records it there (the
                         // proposal never reached the screen: unanswered;
                         // an error records as errored).
-                        record_unlanded(
-                            &doc,
-                            tab_index,
-                            &instruction,
-                            &model,
-                            outcome,
-                            (start, end),
-                        );
+                        record_unlanded(&doc, &target, &instruction, &model, outcome, (start, end));
                         continue;
-                    }
+                    };
                     match outcome {
                         Ok(proposal) => {
                             // UX-F3: the proposal is the landing tab's
@@ -4793,9 +4948,6 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                             // UX-07: a proposal replacing another one
                             // was never answered — record the old one
                             // before it goes.
-                            let Some(tab) = current_tab(&doc) else {
-                                continue;
-                            };
                             if let Some(old) = tab.proposal.borrow_mut().take() {
                                 record_pending(&doc, &old, Outcome::Unanswered);
                             }
@@ -4839,15 +4991,13 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                             // UX-07: the failed round records on the
                             // thread (Errored) — one bad round never
                             // loses the thread.
-                            if let Some(tab) = current_tab(&doc) {
-                                let mut turn = history::pending_turn(
-                                    history::Scope::Selection,
-                                    &instruction,
-                                    &model,
-                                );
-                                history::set_error(&mut turn, &e);
-                                record_turn(&doc, &tab_history_key(&tab), turn);
-                            }
+                            let mut turn = history::pending_turn(
+                                history::Scope::Selection,
+                                &instruction,
+                                &model,
+                            );
+                            history::set_error(&mut turn, &e);
+                            record_turn(&doc, &tab_history_key(&tab), turn);
                         }
                     }
                 }
@@ -4865,14 +5015,15 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 while let Ok(msg) = chat_rx.try_recv() {
                     let ChatMsg {
                         outcome,
-                        tab_index,
+                        target,
                         instruction,
                         model,
                     } = msg;
                     doc.inflight.set(false);
                     doc.propose_button.set_sensitive(true);
+                    refresh_current_instruct_bar_state(&doc);
                     doc.instruct_preview.set_visible(false);
-                    if doc.notebook.current_page() != tab_index {
+                    let Some(tab) = current_target_tab(&doc, &target) else {
                         eprintln!(
                             "[re-gestalt] editor: answer for another tab \u{2014} the thread \
                              records it on its OWN document"
@@ -4881,9 +5032,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         // still happened against ITS document — the
                         // answer arrived but was never seen
                         // (Unanswered); an error records as errored.
-                        record_unlanded_chat(&doc, tab_index, &instruction, &model, outcome);
+                        record_unlanded_chat(&doc, &target, &instruction, &model, outcome);
                         continue;
-                    }
+                    };
                     let mut turn =
                         history::pending_turn(history::Scope::Question, &instruction, &model);
                     match outcome {
@@ -4904,11 +5055,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     // The thread records the Question turn; the detail
                     // re-shows the result (the list follows via the
                     // record).
-                    if let Some(tab) = current_tab(&doc) {
-                        let key = tab_history_key(&tab);
-                        show_turn_detail(&doc, &turn);
-                        record_turn(&doc, &key, turn);
-                    }
+                    let key = tab_history_key(&tab);
+                    show_turn_detail(&doc, &turn, tab.id);
+                    record_turn(&doc, &key, turn);
                 }
                 gtk::glib::ControlFlow::Continue
             });
@@ -4951,7 +5100,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         // status (the gate's honesty, UX-02).
         let propose = move |doc: &Rc<EditorDoc>,
                             tx: &std::sync::mpsc::Sender<ProposeMsg>,
-                            chat_tx: &std::sync::mpsc::Sender<ChatMsg>| {
+                            chat_tx: &std::sync::mpsc::Sender<ChatMsg>,
+                            contract_override: Option<usize>| {
             if doc.inflight.get() {
                 return; // one round at a time (the `proposing` guard)
             }
@@ -4966,7 +5116,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 Some(tab) => tab,
                 None => return,
             };
-            let tab_index = doc.notebook.page_num(&tab.page);
+            let target = TabTarget::new(&tab);
             // The selection gate (UX-02): a collapsed selection or none
             // is the no-selection case — the status line says so instead
             // of the round dying silently (the audit's F04 dead end).
@@ -4996,6 +5146,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 };
                 doc.inflight.set(true);
                 doc.propose_button.set_sensitive(false);
+                refresh_instruct_bar_state(doc, current_has_selection(doc));
                 set_instruct_status(doc, "Asking the AI\u{2026}", false);
                 doc.instruct_preview.clear();
                 doc.instruct_preview.set_visible(false);
@@ -5036,7 +5187,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     .await;
                     let _ = chat_tx.send(ChatMsg {
                         outcome,
-                        tab_index,
+                        target,
                         instruction,
                         model,
                     });
@@ -5063,6 +5214,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             let (before, after) = context_around(&content, sel_start, sel_end);
             doc.inflight.set(true);
             doc.propose_button.set_sensitive(false);
+            refresh_instruct_bar_state(doc, current_has_selection(doc));
             set_instruct_status(doc, "Asking the AI\u{2026}", false);
             doc.instruct_preview.clear();
             doc.instruct_preview.set_visible(false);
@@ -5077,8 +5229,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // question rounds do not silently inherit an unvalidated one.
             let mut selections = round_selections(doc);
             let budget = contracts::change_budget_at(doc.budget.get());
-            selections.contract = contracts::contract_at(doc.contract.get())
-                .map(|contract| contract.with_budget(budget));
+            let contract_index = contract_override.unwrap_or(doc.contract.get());
+            selections.contract =
+                contracts::contract_at(contract_index).map(|contract| contract.with_budget(budget));
             relm4::spawn(async move {
                 let outcome = ai::propose_edit_stream(
                     &config,
@@ -5094,15 +5247,51 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     outcome,
                     start: sel_start,
                     end: sel_end,
-                    tab_index,
+                    target,
                     instruction,
                     model,
                 });
             });
         };
+        // A local intent action is an explicit edit request with a one-off
+        // contract override. It never changes the manual picker's state, and
+        // both it and the entry's Propose button use the very same proposer.
+        // No second AI request path or automatic document write is introduced.
+        let IntentMenu {
+            popover: intent_popover,
+            actions: intent_actions,
+        } = intent_menu;
+        for (choice_index, name, action) in intent_actions {
+            let doc_for_intent = doc.clone();
+            let popover_for_intent = intent_popover.clone();
+            let propose_for_intent = propose.clone();
+            let tx_for_intent = tx.clone();
+            let chat_tx_for_intent = chat_tx.clone();
+            action.connect_clicked(move |_| {
+                if doc_for_intent.inflight.get()
+                    || doc_for_intent.question_toggle.is_active()
+                    || !current_has_selection(&doc_for_intent)
+                {
+                    return;
+                }
+                doc_for_intent.instruct_entry.set_text(&i18n::tr(&name));
+                popover_for_intent.popdown();
+                propose_for_intent(
+                    &doc_for_intent,
+                    &tx_for_intent,
+                    &chat_tx_for_intent,
+                    Some(choice_index),
+                );
+            });
+        }
         let propose_for_button = propose.clone();
         doc.propose_button.connect_clicked(move |_| {
-            propose_for_button(&doc_for_propose, &tx_for_propose, &chat_tx_for_propose);
+            propose_for_button(
+                &doc_for_propose,
+                &tx_for_propose,
+                &chat_tx_for_propose,
+                None,
+            );
         });
         let doc_for_enter = doc.clone();
         let tx_for_enter = tx.clone();
@@ -5113,7 +5302,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         doc.instruct_entry.connect_activate(move |_| {
             // Enter in the instruction entry = the same propose (the
             // form submit — the scope router decides the contract).
-            propose_for_enter(&doc_for_enter, &tx_for_enter, &chat_tx_for_enter);
+            propose_for_enter(&doc_for_enter, &tx_for_enter, &chat_tx_for_enter, None);
         });
 
         // Accept: splice EXACTLY the captured range (a later selection
@@ -5176,21 +5365,21 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 while let Ok(msg) = plan_rx.try_recv() {
                     let PlanMsg {
                         outcome,
-                        tab_index,
+                        target,
                         instruction,
                         model,
                     } = msg;
                     doc.plan_busy.set(false);
                     doc.plan_preview.set_visible(false);
-                    if doc.notebook.current_page() != tab_index {
+                    let Some(tab) = current_target_tab(&doc, &target) else {
                         eprintln!("[re-gestalt] editor: plan for another tab \u{2014} dropped");
                         // UX-07: the round still happened against ITS
                         // document — record it there (the plan never
                         // reached the screen: unanswered; an error
                         // records as errored).
-                        record_unlanded_plan(&doc, tab_index, &instruction, &model, outcome);
+                        record_unlanded_plan(&doc, &target, &instruction, &model, outcome);
                         continue;
-                    }
+                    };
                     match outcome {
                         Ok(edits) => {
                             eprintln!(
@@ -5201,16 +5390,14 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                             // UX-07: the plan round records on the
                             // thread — delivered = Unanswered; applying
                             // its edits accepts it (record_plan_applied).
-                            if let Some(tab) = current_tab(&doc) {
-                                let key = tab_history_key(&tab);
-                                let mut turn = history::pending_turn(
-                                    history::Scope::Document,
-                                    &instruction,
-                                    &model,
-                                );
-                                history::set_plan(&mut turn, edits.clone());
-                                record_turn(&doc, &key, turn);
-                            }
+                            let key = tab_history_key(&tab);
+                            let mut turn = history::pending_turn(
+                                history::Scope::Document,
+                                &instruction,
+                                &model,
+                            );
+                            history::set_plan(&mut turn, edits.clone());
+                            record_turn(&doc, &key, turn);
                             *doc.plan_edits.borrow_mut() = edits;
                             render_plan(&doc);
                         }
@@ -5228,15 +5415,13 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                             // UX-07: the failed round records on the
                             // thread (Errored) — one bad round never
                             // loses the thread.
-                            if let Some(tab) = current_tab(&doc) {
-                                let mut turn = history::pending_turn(
-                                    history::Scope::Document,
-                                    &instruction,
-                                    &model,
-                                );
-                                history::set_error(&mut turn, &e);
-                                record_turn(&doc, &tab_history_key(&tab), turn);
-                            }
+                            let mut turn = history::pending_turn(
+                                history::Scope::Document,
+                                &instruction,
+                                &model,
+                            );
+                            history::set_error(&mut turn, &e);
+                            record_turn(&doc, &tab_history_key(&tab), turn);
                         }
                     }
                 }
@@ -5275,7 +5460,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 Some(tab) => tab,
                 None => return,
             };
-            let tab_index = doc.notebook.page_num(&tab.page);
+            let target = TabTarget::new(&tab);
             let document = buffer_text(&tab.buffer);
             doc.plan_busy.set(true);
             doc.plan_run.set_sensitive(false);
@@ -5303,7 +5488,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 .await;
                 let _ = tx.send(PlanMsg {
                     outcome,
-                    tab_index,
+                    target,
                     instruction,
                     model,
                 });
@@ -5367,20 +5552,26 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         // the document they were resolved against — switching drops them
         // (the same staleness rule as any edit), and the title follows the
         // incoming tab. (Inside switch-page `current_page()` is STILL the
-        // old page — measured; the signal hands out the incoming index.)
+        // old page — measured; resolve the incoming PAGE by identity because
+        // removal can temporarily desynchronize the index and tabs vector.)
         // UX-F3 exception: the pending proposal SURVIVES the switch —
         // it is the tab's own object; the incoming tab's proposal
-        // re-shows (read by the incoming index, never through
-        // current_tab — the measured rule above).
+        // re-shows (read from that resolved page, never through current_tab).
         let doc_for_switch = doc.clone();
-        doc.notebook.connect_switch_page(move |_nb, _page, num| {
+        doc.notebook.connect_switch_page(move |_nb, page, _num| {
             let doc = &doc_for_switch;
             if !doc.plan_edits.borrow().is_empty() {
                 doc.plan_edits.borrow_mut().clear();
                 render_plan(doc);
             }
             set_instruct_status(doc, "", false);
-            doc.instruct_bar.set_visible(false);
+            let incoming_tab = tab_for_page(doc, page);
+            let incoming_has_selection = incoming_tab.as_ref().is_some_and(|tab| {
+                tab.buffer
+                    .selection_bounds()
+                    .is_some_and(|(start, end)| end.offset() > start.offset())
+            });
+            refresh_instruct_bar_state(doc, incoming_has_selection);
             // The re-show area belonged to the outgoing document's
             // thread (UX-F1: the Insert act must never ride a stale
             // detail into another document — the same staleness rule
@@ -5389,26 +5580,24 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // The search state belonged to the outgoing document (the
             // same staleness rule as the proposal/plan surfaces).
             close_search(doc);
-            if let Some(tab) = doc.tabs.borrow().get(num as usize).cloned() {
+            if let Some(tab) = incoming_tab.clone() {
                 apply_editor_title(doc, tab.path.borrow().as_deref(), tab.dirty.get());
             }
             // Undo/Redo are PER TAB — the incoming tab's stacks
-            // drive the buttons.
-            refresh_undo_ui(doc);
+            // drive the buttons, resolved by page identity above.
+            refresh_undo_ui_for_tab(doc, incoming_tab.as_deref());
             // The chip follows the incoming tab's selection state
             // (UX-05): what the next turn acts on is the NEW tab's.
-            update_panel_chip(doc);
+            update_panel_chip_for_tab(doc, incoming_tab.as_deref());
             // UX-F3: the incoming tab's proposal re-shows (diff + the
             // Accept/Reject pair), or the panel hides — the outgoing
             // tab's proposal rides its tab, never dropped by the
             // switch. The signal reads the INCOMING tab's state (the
             // measured switch-page rule: current_page() is the OLD
             // page inside this handler).
-            let incoming_proposal = doc
-                .tabs
-                .borrow()
-                .get(num as usize)
-                .and_then(|t| t.proposal.borrow().clone());
+            let incoming_proposal = incoming_tab
+                .as_ref()
+                .and_then(|tab| tab.proposal.borrow().clone());
             let incoming_has_proposal = incoming_proposal.is_some();
             match incoming_proposal {
                 Some(pending) => {
@@ -5423,8 +5612,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             );
             // The thread follows the tab (UX-08): the incoming
             // document's conversation (the lazy disk load — a switch
-            // never loses the thread).
-            render_thread_list(doc);
+            // never loses the thread). Use the resolved page, not the
+            // outgoing current_page() inside this signal.
+            render_thread_list_for_tab(doc, incoming_tab.as_deref());
         });
 
         // The first tab: the window always shows at least one document
@@ -5647,6 +5837,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     // UX-05: the panel reveals first, so the entry is
                     // visible when it takes focus.
                     doc_for_keys.instruct_bar.set_visible(true);
+                    refresh_intent_menu_state(&doc_for_keys, current_has_selection(&doc_for_keys));
                     reveal_panel(&doc_for_keys);
                     doc_for_keys.instruct_entry.grab_focus();
                 }
@@ -5655,7 +5846,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 // Ctrl+Enter = propose from anywhere (Enter in the
                 // entry runs the same closure — the scope router
                 // decides the contract).
-                propose_for_keys(&doc_for_keys, &tx_for_keys, &chat_tx_for_keys);
+                propose_for_keys(&doc_for_keys, &tx_for_keys, &chat_tx_for_keys, None);
                 Propagation::Stop
             } else if state.contains(gtk::gdk::ModifierType::ALT_MASK)
                 && !control
@@ -5750,6 +5941,28 @@ pub fn editor_window(state: &EditorState) -> Option<adw::ApplicationWindow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_lookup_does_not_reuse_a_closed_tabs_index() {
+        let tabs = vec![11_u64, 22, 33];
+        assert_eq!(position_by_id(&tabs, 22, |id| *id), Some(1));
+
+        // Closing the first tab shifts the surviving tab to index zero.
+        // Its stable id still resolves to itself, while the closed id is
+        // gone instead of aliasing whichever tab took the old position.
+        let surviving = vec![22_u64, 33];
+        assert_eq!(position_by_id(&surviving, 22, |id| *id), Some(0));
+        assert_eq!(position_by_id(&surviving, 11, |id| *id), None);
+    }
+
+    #[test]
+    fn result_target_requires_the_same_current_tab_identity() {
+        assert!(target_matches_current_id(22, Some(22)));
+        // A different tab at the old index is not the source document.
+        assert!(!target_matches_current_id(22, Some(33)));
+        // Close-before-result: no current source tab means no landing.
+        assert!(!target_matches_current_id(22, None));
+    }
 
     #[test]
     fn contract_validation_rows_include_every_violation() {

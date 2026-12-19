@@ -828,3 +828,72 @@ msgstr "Modifiche stilistiche ampie"
 msgid "Budget rule review required — this is an intention, not a verified check."
 msgstr "Revisione della regola del budget richiesta — è un'intenzione, non un controllo verificato."
 
+msgid "Action rule review required — this is an intention, not a verified check."
+msgstr "Richiesta revisione della regola dell’azione: è un’intenzione, non una regola verificata."
+
+msgid "Make precise"
+msgstr "Rendi preciso"
+
+msgid "Precision improved"
+msgstr "Precisione migliorata"
+
+msgid "Soften"
+msgstr "Addolcisci"
+
+msgid "Tone softened"
+msgstr "Tono addolcito"
+
+msgid "Make concrete"
+msgstr "Rendi concreto"
+
+msgid "Concreteness improved"
+msgstr "Concretezza migliorata"
+
+msgid "Strengthen reasoning"
+msgstr "Rafforza il ragionamento"
+
+msgid "Reasoning strengthened"
+msgstr "Ragionamento rafforzato"
+
+msgid "Question claim"
+msgstr "Metti in discussione l’affermazione"
+
+msgid "Claim questioned"
+msgstr "Affermazione messa in discussione"
+
+msgid "Shorten without losing information"
+msgstr "Accorcia senza perdere informazioni"
+
+msgid "Information preserved"
+msgstr "Informazione preservata"
+
+msgid "Change sentence structure only"
+msgstr "Modifica solo la struttura delle frasi"
+
+msgid "Only sentence structure changed"
+msgstr "Solo la struttura delle frasi è cambiata"
+
+msgid "Add counterargument"
+msgstr "Aggiungi un controargomento"
+
+msgid "Counterargument added"
+msgstr "Controargomento aggiunto"
+
+msgid "Intent menu"
+msgstr "Menu dell’intenzione"
+
+msgid "Selection actions"
+msgstr "Azioni sulla selezione"
+
+msgid "Apply a pre-filled contract to the current selection"
+msgstr "Applica un contratto precompilato alla selezione corrente"
+
+msgid "Length reduced"
+msgstr "Lunghezza ridotta"
+
+msgid "Length decreased from {before} to {after} characters."
+msgstr "Lunghezza ridotta da {before} a {after} caratteri."
+
+msgid "Length did not decrease (before: {before}; after: {after})."
+msgstr "La lunghezza non è diminuita (prima: {before}; dopo: {after})."
+
