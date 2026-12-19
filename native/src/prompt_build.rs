@@ -72,9 +72,8 @@ pub struct PromptSelections {
     pub rhetorical: Option<crate::rhetoric::RhetoricalControls>,
     /// Slot 4c — the taboo words (negative constraints).
     pub taboo: Vec<TabooWord>,
-    /// Slot 4d — the freeze/anchor passages (kept verbatim). RESERVED
-    /// for the §2C wave (board row AW-B02): the slot ships as an empty
-    /// vec, tested as no-op (DEC-0058 §5).
+    /// Slot 4d — the freeze/anchor passages (kept verbatim). AW-B02 fills
+    /// this from validated editor tags; the default remains a no-op.
     pub freeze: Vec<String>,
     /// The sampling preset's parameters (AW-05, DEC-0059): `None` =
     /// `Default` = no overrides — the request body carries exactly the
