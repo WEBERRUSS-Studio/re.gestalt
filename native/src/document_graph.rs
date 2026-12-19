@@ -151,6 +151,38 @@ impl DocumentGraph {
         Ok(node)
     }
 
+    /// Add a caller-identified node, returning an existing node when the
+    /// same stable id is submitted again. Parent validation is shared with
+    /// all other node creation paths.
+    pub fn add_identified(
+        &mut self,
+        node_id: &str,
+        parent_ids: &[String],
+        title: &str,
+        content: &str,
+        kind: DocumentNodeKind,
+    ) -> Result<DocumentNode, String> {
+        if node_id.trim().is_empty() {
+            return Err("A document node id cannot be empty".to_string());
+        }
+        if let Some(existing) = self.node(node_id) {
+            return Ok(existing.clone());
+        }
+        let node = DocumentNode {
+            id: node_id.to_string(),
+            title: title.to_string(),
+            content: content.to_string(),
+            kind,
+            parents: parent_ids.to_vec(),
+            created_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| format!("System clock is before the Unix epoch: {e}"))?
+                .as_secs(),
+        };
+        self.add_node(node.clone())?;
+        Ok(node)
+    }
+
     pub fn node(&self, id: &str) -> Option<&DocumentNode> {
         self.nodes.iter().find(|node| node.id == id)
     }
@@ -393,6 +425,29 @@ pub fn add_node(
     Ok(node)
 }
 
+/// Add a node with a caller-owned, stable identity. Unlike `create_node`,
+/// this is idempotent: retrying the same editor event returns the existing
+/// node instead of creating a duplicate branch. Parent ids use the same
+/// stable identity space, which lets the editor persist lineage across
+/// sessions without a second mapping table.
+pub fn add_identified_node(
+    document_key: &str,
+    node_id: &str,
+    parent_ids: &[String],
+    title: &str,
+    content: &str,
+    kind: DocumentNodeKind,
+) -> Result<DocumentNode, String> {
+    let path = graph_path().ok_or("No config dir resolvable")?;
+    let _guard = graph_lock();
+    let mut store = load_from(&path)?;
+    let node = store
+        .graph_mut(document_key)
+        .add_identified(node_id, parent_ids, title, content, kind)?;
+    save_to(&path, &store)?;
+    Ok(node)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +566,52 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(load_from(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn stable_ids_are_idempotent_and_keep_parent_lineage() {
+        let mut graph = graph();
+        let root = graph
+            .add_identified(
+                "document:root",
+                &[],
+                "Root",
+                "root text",
+                DocumentNodeKind::Revision,
+            )
+            .unwrap();
+        let branch = graph
+            .add_identified(
+                "variant:one",
+                std::slice::from_ref(&root.id),
+                "Branch",
+                "branch text",
+                DocumentNodeKind::Variant,
+            )
+            .unwrap();
+        let retry = graph
+            .add_identified(
+                "variant:one",
+                &["different-parent".to_string()],
+                "Changed title",
+                "changed text",
+                DocumentNodeKind::Revision,
+            )
+            .unwrap();
+        assert_eq!(retry, branch);
+        assert_eq!(graph.nodes.len(), 2);
+        assert_eq!(graph.node("variant:one").unwrap().parents, vec![root.id]);
+        assert!(
+            graph
+                .add_identified(
+                    "bad",
+                    &["missing".to_string()],
+                    "Bad",
+                    "bad",
+                    DocumentNodeKind::Variant,
+                )
+                .is_err()
+        );
     }
 
     #[test]

@@ -292,6 +292,8 @@ struct TournamentMsg {
 
 #[derive(Clone)]
 struct TournamentSession {
+    /// Distinct tournaments in one tab must not share r1v1/r2v1 node ids.
+    graph_session: String,
     target: TabTarget,
     start: usize,
     end: usize,
@@ -361,6 +363,10 @@ struct PendingProposal {
     model: String,
     thread_key: String,
     scope: history::Scope,
+    /// Stable graph parents captured with the proposal. The document is not
+    /// changed until Accept; a rejected proposal therefore creates no
+    /// revision node.
+    graph_parents: Vec<String>,
 }
 
 /// The search state (search & replace): the query, the case flag, the
@@ -984,6 +990,9 @@ struct Tab {
     /// Session-unique id for in-flight result routing and, for untitled
     /// tabs, the recovery key (a path tab's key comes from its path).
     id: u64,
+    /// A per-open-session identity prevents variant ids restarting at one
+    /// from colliding with persisted graph nodes from an earlier session.
+    graph_session: String,
     /// The latest prepared request body for this tab (AW-11). Keeping the
     /// snapshot here makes tab switches render this document's request,
     /// never the outgoing document's request.
@@ -1521,6 +1530,159 @@ fn tab_recovery_key(tab: &Tab) -> String {
 /// along).
 fn tab_history_key(tab: &Tab) -> String {
     history::history_key(tab.path.borrow().as_deref(), tab.id)
+}
+
+// ---------------------------------------------------------------------------
+// AW-B07 persistent document graph bridge
+// ---------------------------------------------------------------------------
+
+/// The graph document identity follows the same path/save-as pattern as the
+/// existing history and recovery keys. Untitled documents additionally carry
+/// the open-session id, so two untitled tabs never share a graph.
+fn tab_graph_document_key(tab: &Tab) -> String {
+    match tab.path.borrow().clone() {
+        Some(path) => format!("path:{path}"),
+        None => format!("untitled:{}:{}", tab.id, tab.graph_session),
+    }
+}
+
+fn tab_graph_root_id(tab: &Tab) -> String {
+    format!("document:{}:root", tab_graph_document_key(tab))
+}
+
+fn tab_variant_graph_id(tab: &Tab, variant_id: u64) -> String {
+    format!("variant:{}:{}:{}", tab.graph_session, tab.id, variant_id)
+}
+
+fn tab_tournament_graph_id(session: &TournamentSession, variant_id: &str) -> String {
+    format!(
+        "tournament:{}:{}:{}",
+        session.graph_session, session.target.id, variant_id
+    )
+}
+
+fn save_graph_node(
+    tab: &Tab,
+    id: &str,
+    parents: &[String],
+    title: &str,
+    content: &str,
+    kind: crate::document_graph::DocumentNodeKind,
+) -> Result<(), String> {
+    crate::document_graph::add_identified_node(
+        &tab_graph_document_key(tab),
+        id,
+        parents,
+        title,
+        content,
+        kind,
+    )
+    .map(|_| ())
+}
+
+/// The root is a real graph node, not an implicit parent. It is created on
+/// the first explicit variant/revision action and is idempotent thereafter.
+fn ensure_graph_root(tab: &Tab, root_content: &str) -> String {
+    let id = tab_graph_root_id(tab);
+    if let Err(error) = save_graph_node(
+        tab,
+        &id,
+        &[],
+        "Document root",
+        root_content,
+        crate::document_graph::DocumentNodeKind::Revision,
+    ) {
+        eprintln!("[re-gestalt] editor: document graph root: {error}");
+    }
+    id
+}
+
+fn record_variant_graph(
+    tab: &Tab,
+    variant_id: u64,
+    parent_id: Option<u64>,
+    title: &str,
+    content: &str,
+    root_content: &str,
+) {
+    let root = ensure_graph_root(tab, root_content);
+    let parents = parent_id
+        .map(|parent| vec![tab_variant_graph_id(tab, parent)])
+        .unwrap_or_else(|| vec![root]);
+    let id = tab_variant_graph_id(tab, variant_id);
+    if let Err(error) = save_graph_node(
+        tab,
+        &id,
+        &parents,
+        title,
+        content,
+        crate::document_graph::DocumentNodeKind::Variant,
+    ) {
+        eprintln!("[re-gestalt] editor: document graph variant: {error}");
+    }
+}
+
+/// Persist every tournament round after a validated state transition. The
+/// tournament's own parent ids become graph edges; a recombination with two
+/// parents is a synthesis rather than a linear revision.
+fn record_tournament_graph(doc: &Rc<EditorDoc>, tab_id: u64) {
+    let Some(tab) = tab_by_id(doc, tab_id) else {
+        return;
+    };
+    let Some(session) = doc.tournament_state.borrow().clone() else {
+        return;
+    };
+    let root = ensure_graph_root(&tab, &session.source);
+    for variant in session.tournament.rounds().iter().flatten() {
+        let parents = if variant.parents.is_empty() {
+            vec![root.clone()]
+        } else {
+            variant
+                .parents
+                .iter()
+                .map(|parent| tab_tournament_graph_id(&session, parent))
+                .collect()
+        };
+        let kind = if parents.len() > 1 {
+            crate::document_graph::DocumentNodeKind::Synthesis
+        } else {
+            crate::document_graph::DocumentNodeKind::Variant
+        };
+        let id = tab_tournament_graph_id(&session, &variant.id);
+        let title = format!("{} — {}", variant.name, variant.intended_effect);
+        if let Err(error) = save_graph_node(&tab, &id, &parents, &title, &variant.text, kind) {
+            eprintln!("[re-gestalt] editor: document graph tournament: {error}");
+        }
+    }
+}
+
+/// Record a revision only after the explicit accept/apply path has changed
+/// the buffer. `root_content` is the pre-change document; `content` is the
+/// resulting source text. No proposal or rejected result reaches this hook.
+fn record_graph_revision(
+    tab: &Tab,
+    parents: Vec<String>,
+    title: &str,
+    root_content: &str,
+    content: &str,
+) {
+    let root = ensure_graph_root(tab, root_content);
+    let parents = if parents.is_empty() {
+        vec![root]
+    } else {
+        parents
+    };
+    let id = format!("revision:{}:{}", tab.graph_session, uuid::Uuid::new_v4());
+    if let Err(error) = save_graph_node(
+        tab,
+        &id,
+        &parents,
+        title,
+        content,
+        crate::document_graph::DocumentNodeKind::Revision,
+    ) {
+        eprintln!("[re-gestalt] editor: document graph revision: {error}");
+    }
 }
 
 /// The recovery cleanup: the tab's snapshot goes when the document is
@@ -2337,6 +2499,7 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         dirty: Cell::new(false),
         snapshots: RefCell::new(SnapshotStack::default()),
         id,
+        graph_session: uuid::Uuid::new_v4().to_string(),
         proposal: Rc::new(RefCell::new(None)),
         request_snapshot: Rc::new(RefCell::new(None)),
         request_generation: Cell::new(0),
@@ -2895,6 +3058,14 @@ fn build_variant_ui(doc: &Rc<EditorDoc>) {
                     .edit_variant(parent_id, &text, "Edited variant");
             match result {
                 Ok(id) => {
+                    record_variant_graph(
+                        &tab,
+                        id,
+                        Some(parent_id),
+                        "Edited variant",
+                        &text,
+                        &buffer_text(&tab.buffer),
+                    );
                     tab.selected_variant.set(Some(id));
                     render_variant_ui(&doc_for_save);
                     set_variant_status(&doc_for_save, "Saved", false);
@@ -3627,7 +3798,9 @@ fn handle_tournament_result(doc: &Rc<EditorDoc>, msg: TournamentMsg) {
                 doc.tournament_ui.set_error(&error);
                 return;
             }
+            let tournament_target_id = msg.target.id;
             *doc.tournament_state.borrow_mut() = Some(TournamentSession {
+                graph_session: uuid::Uuid::new_v4().to_string(),
                 target: msg.target,
                 start: msg.start,
                 end: msg.end,
@@ -3636,6 +3809,7 @@ fn handle_tournament_result(doc: &Rc<EditorDoc>, msg: TournamentMsg) {
                 tournament,
                 scores: BTreeMap::new(),
             });
+            record_tournament_graph(doc, tournament_target_id);
             render_tournament(doc);
             doc.tournament_ui.set_status(
                 "Variants generated — score each criterion, then compare",
@@ -3666,6 +3840,7 @@ fn handle_tournament_result(doc: &Rc<EditorDoc>, msg: TournamentMsg) {
                 doc.tournament_ui.set_error(&error);
                 return;
             }
+            record_tournament_graph(doc, msg.target.id);
             render_tournament(doc);
             doc.tournament_ui.set_status(
                 "Round two generated — score, compare, then choose a variant",
@@ -3730,6 +3905,7 @@ fn choose_tournament_variant(doc: &Rc<EditorDoc>, id: String) {
         model,
         thread_key: tab_history_key(&tab),
         scope: session.scope,
+        graph_parents: vec![tab_tournament_graph_id(&session, &chosen.id)],
     };
     *tab.proposal.borrow_mut() = Some(pending.clone());
     render_diff(doc, &pending);
@@ -4604,6 +4780,7 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
     let Some(pending) = tab.proposal.borrow().clone() else {
         return;
     };
+    let root_content = buffer_text(&tab.buffer);
     if pending.end > tab.buffer.end_iter().offset() as usize {
         eprintln!("[re-gestalt] editor: proposal range is stale — dropped, not spliced");
         drop_proposal(doc, &tab, Outcome::Unanswered);
@@ -4628,6 +4805,13 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
     eprintln!(
         "[re-gestalt] editor: proposal accepted ({} characters replaced)",
         pending.proposal.replacement.chars().count()
+    );
+    record_graph_revision(
+        &tab,
+        pending.graph_parents.clone(),
+        &pending.instruction,
+        &root_content,
+        &buffer_text(&tab.buffer),
     );
     drop_proposal(doc, &tab, Outcome::Accepted);
 }
@@ -5353,6 +5537,18 @@ fn write_document_text(doc: &EditorDoc, text: &str) {
     doc.applying.set(false);
 }
 
+fn record_plan_revision(doc: &EditorDoc, root_content: &str, content: &str) {
+    if let Some(tab) = current_tab(doc) {
+        record_graph_revision(
+            &tab,
+            vec![tab_graph_root_id(&tab)],
+            "Plan edit",
+            root_content,
+            content,
+        );
+    }
+}
+
 /// The burst boundary for typed text. The buffer's INSERT and
 /// DELETE signals fire BEFORE the change, so the state a burst must
 /// return to is captured exactly (the changed signal only knows the
@@ -5474,6 +5670,7 @@ fn accept_plan_edit(doc: &Rc<EditorDoc>, index: usize) {
         }
     };
     write_document_text(doc, &next);
+    record_plan_revision(doc, &document, &next);
     // UX-07: applying a plan's edit IS the plan's acceptance — the
     // thread's latest plan turn records it.
     record_plan_applied(doc);
@@ -5527,6 +5724,7 @@ fn accept_plan_edit_at(doc: &Rc<EditorDoc>, index: usize, occurrence: usize) {
         }
     };
     write_document_text(doc, &next);
+    record_plan_revision(doc, &document, &next);
     // UX-07: applying a plan's edit IS the plan's acceptance — the
     // thread's latest plan turn records it.
     record_plan_applied(doc);
@@ -5569,6 +5767,7 @@ fn apply_all_unique(doc: &Rc<EditorDoc>) {
         Some(text) => text,
         None => return,
     };
+    let root_content = text.clone();
     for edit in &unique {
         let resolved = ai::resolve_anchor(&text, edit);
         text = match ai::apply_resolved(&text, &resolved) {
@@ -5591,6 +5790,7 @@ fn apply_all_unique(doc: &Rc<EditorDoc>) {
         ai::resolve_plan(&text, &rest)
     };
     write_document_text(doc, &text);
+    record_plan_revision(doc, &root_content, &text);
     // UX-07: the batch applied — the thread's latest plan turn
     // records the acceptance.
     record_plan_applied(doc);
@@ -6779,6 +6979,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                                 model,
                                 thread_key,
                                 scope: history::Scope::Selection,
+                                graph_parents: vec![tab_graph_root_id(&tab)],
                             };
                             eprintln!(
                                 "[re-gestalt] editor: proposal for offsets {start}..{end} ({} hunks)",
@@ -6977,6 +7178,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     match outcome {
                         Ok(generated) => {
                             let count = generated.len();
+                            let graph_round: Vec<(String, String)> = generated
+                                .iter()
+                                .map(|item| (item.label.clone(), item.text.clone()))
+                                .collect();
                             let result = tab.variant_book.borrow_mut().add_generated(
                                 parent_id,
                                 &source_text,
@@ -6985,6 +7190,17 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                             );
                             match result {
                                 Ok(ids) => {
+                                    for (id, (label, text)) in ids.iter().copied().zip(graph_round)
+                                    {
+                                        record_variant_graph(
+                                            &tab,
+                                            id,
+                                            parent_id,
+                                            &label,
+                                            &text,
+                                            &source_text,
+                                        );
+                                    }
                                     tab.selected_variant.set(ids.first().copied());
                                     if current_target {
                                         render_variant_ui(&doc);
