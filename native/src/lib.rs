@@ -50,6 +50,9 @@ pub mod settings;
 pub mod settings_win;
 pub mod side_channel;
 pub mod thinking;
+pub mod tournament;
+pub mod tournament_ui;
+pub mod variants;
 
 use std::path::PathBuf;
 

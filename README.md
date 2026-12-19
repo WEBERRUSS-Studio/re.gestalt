@@ -103,6 +103,18 @@ in memory only and is not logged or persisted. The inspector does not build a
 second prompt; the same serialization boundary covers assistant and editor
 transport identity tests.
 
+The editor's **Variants** panel generates three structurally and stylistically
+distinct alternatives from a selection, the whole document, or notes.
+**Dialectical** mode requests exactly two opposing thesis/antithesis poles.
+Generation uses the same read-only **Raw Prompt** confirmation as the other AI
+rounds and never inserts into the draft. Each result is a selectable,
+session-local node in the source tab: **Save** appends a manual edit as a child,
+and **Branch selected** generates sub-variants from the current editable text
+without changing the parent. **Discard** marks a node without deleting it so an
+exact selected fragment can be stashed and later inserted at the caret. Variant
+books and stashes are per tab and held in memory only; the existing proposal and
+assistant response paths are unchanged.
+
 Nothing the AI produces touches the document by itself: every edit arrives as
 a **proposal → diff → accept/reject**, each tab keeps its own pending
 proposal when you switch away, and a question answer enters the text only

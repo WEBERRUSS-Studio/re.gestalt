@@ -956,4 +956,78 @@ msgstr "Marcato come bloccato nelle richieste AI"
 
 msgid "Marked as excluded from AI context"
 msgstr "Marcato come escluso dal contesto AI"
+msgid "Variants"
+msgstr "Varianti"
+
+msgid "Generate, edit and branch non-destructive text variants"
+msgstr "Genera, modifica e dirama varianti senza sovrascrivere l’originale"
+
+msgid "Notes or instruction (optional)"
+msgstr "Note o istruzione (facoltativo)"
+
+msgid "Dialectical (thesis + antithesis)"
+msgstr "Dialettico (tesi + antitesi)"
+
+msgid "Generate variants"
+msgstr "Genera varianti"
+
+msgid "Branch selected"
+msgstr "Dirama la variante selezionata"
+
+msgid "Stash selected fragment"
+msgstr "Salva il frammento selezionato"
+
+msgid "No variants yet"
+msgstr "Nessuna variante"
+
+msgid "Stash"
+msgstr "Memoria"
+
+msgid "No stashed fragments"
+msgstr "Nessun frammento salvato"
+
+msgid "Antithesis"
+msgstr "Antitesi"
+
+msgid "Copy the variant without changing the draft"
+msgstr "Copia la variante senza modificare la bozza"
+
+msgid "Discard the selected variant, then stash an exact selected fragment"
+msgstr "Scarta la variante selezionata e salva un frammento selezionato esatto"
+
+msgid "Discard without deleting; fragments can be stashed"
+msgstr "Scarta senza eliminare; i frammenti possono essere salvati"
+
+msgid "Notes or source text required."
+msgstr "Richiesti note o testo sorgente."
+
+msgid "Save the edited text as a new child; the parent remains unchanged"
+msgstr "Salva il testo modificato come nuovo figlio; il genitore resta invariato"
+
+msgid "Select a fragment in the variant editor first."
+msgstr "Seleziona prima un frammento nell’editor delle varianti."
+
+msgid "Select a variant to branch."
+msgstr "Seleziona una variante da diramare."
+
+msgid "Stashed fragment"
+msgstr "Frammento salvato"
+
+msgid "The selected variant is empty."
+msgstr "La variante selezionata è vuota."
+
+msgid "Thesis"
+msgstr "Tesi"
+
+msgid "Variants generated"
+msgstr "Varianti generate"
+
+msgid "discarded"
+msgstr "scartata"
+
+msgid "Tournament"
+msgstr "Torneo"
+
+msgid "Generate, compare, recombine and explicitly choose a variant"
+msgstr "Generare, confrontare, ricombinare e scegliere esplicitamente una variante"
 

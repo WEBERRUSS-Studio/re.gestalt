@@ -113,6 +113,7 @@ fn main() {
         .arg("--keyword=present_error:2")
         .arg("--keyword=set_instruct_status:2")
         .arg("--keyword=set_plan_status:2")
+        .arg("--keyword=set_variant_status:2")
         .arg("--keyword=row_title:2")
         .arg("--keyword=row_title_fmt:2")
         .arg("--keyword=row_subtitle:2")

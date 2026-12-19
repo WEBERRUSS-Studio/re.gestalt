@@ -25,7 +25,7 @@
 #![allow(deprecated)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 // The lib target sees the raw crate names (the bin's adw/gtk come from
@@ -46,6 +46,9 @@ use crate::prompt_build::PromptSelections;
 use crate::recovery;
 use crate::render;
 use crate::thinking::{self, ThinkingDepth};
+use crate::tournament::{Scores, Tournament, VariantDraft};
+use crate::tournament_ui::TournamentUi;
+use crate::variants::{self, VariantMode};
 
 const CONTEXT_EXCLUDED_TAG: &str = "aw-context-excluded";
 const CONTEXT_FROZEN_TAG: &str = "aw-context-frozen";
@@ -180,6 +183,7 @@ fn round_selections(doc: &EditorDoc, tab_id: u64) -> PromptSelections {
 /// The stable identity of the tab that started a round. The numeric id is
 /// session-unique and never reused after a close; the history key is the
 /// fallback record destination when that tab has already been closed.
+#[derive(Clone)]
 struct TabTarget {
     id: u64,
     thread_key: String,
@@ -251,6 +255,50 @@ struct ChatMsg {
     ephemeral: bool,
 }
 
+/// A variant round keeps its source snapshot and parent identity with the
+/// result. The branch book is per tab, so a late answer cannot branch the
+/// document that happens to be visible when it arrives.
+struct VariantMsg {
+    outcome: Result<Vec<variants::GeneratedVariant>, String>,
+    generation: u64,
+    target: TabTarget,
+    instruction: String,
+    model: String,
+    mode: VariantMode,
+    parent_id: Option<u64>,
+    source_text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TournamentRequestKind {
+    Generate,
+    Recombine,
+}
+
+/// A tournament AI result carries its source snapshot and stable tab target.
+/// The snapshot is data for the panel only; it never writes the buffer.
+struct TournamentMsg {
+    kind: TournamentRequestKind,
+    outcome: Result<Vec<VariantDraft>, String>,
+    generation: u64,
+    target: TabTarget,
+    start: usize,
+    end: usize,
+    source: String,
+    scope: history::Scope,
+}
+
+#[derive(Clone)]
+struct TournamentSession {
+    target: TabTarget,
+    start: usize,
+    end: usize,
+    source: String,
+    scope: history::Scope,
+    tournament: Tournament,
+    scores: BTreeMap<String, Scores>,
+}
+
 /// The typing burst boundary for the snapshot stack: an edit
 /// that comes this long after the previous one starts a new undo step —
 /// typing folds in per burst, not per character.
@@ -310,6 +358,7 @@ struct PendingProposal {
     instruction: String,
     model: String,
     thread_key: String,
+    scope: history::Scope,
 }
 
 /// The search state (search & replace): the query, the case flag, the
@@ -845,6 +894,13 @@ pub struct EditorDoc {
     plan_busy: Rc<Cell<bool>>,
     /// Identity of the round owning `plan_busy`.
     plan_round: Rc<Cell<Option<RequestRound>>>,
+    // --- Variant Tournament (AW-B05): a window-level panel whose session
+    // belongs to the tab and source range captured when generation started.
+    tournament_toggle: gtk::ToggleButton,
+    tournament_ui: TournamentUi,
+    tournament_state: Rc<RefCell<Option<TournamentSession>>>,
+    tournament_busy: Rc<Cell<bool>>,
+    tournament_round: Rc<Cell<Option<RequestRound>>>,
     // --- The AI thread (UX-07, DEC-0057): one thread per document,
     // keyed by its history key. The cache is the in-session copy (no
     // re-read per round); the disk file is the durable record. ---
@@ -872,6 +928,9 @@ pub struct EditorDoc {
     /// The answer re-show text (selectable — the user copies it; it is
     /// never applied to the document, DEC-0057 §7).
     thread_answer_text: gtk::TextView,
+    /// AW-B01: the Variants panel owns its widgets; each tab owns the actual
+    /// branch book below, so switching documents cannot mix branch histories.
+    variant_ui: VariantUi,
     // --- Search & replace (window-level like the AI surfaces: a tab
     // switch drops the state, the tags live per buffer) ---
     search_bar: gtk::Box,
@@ -930,6 +989,13 @@ struct Tab {
     /// The decision channel and confirmation state for the current round.
     pending_request: RefCell<Option<PendingRequest>>,
     request_cancelled: Cell<bool>,
+    /// Immutable variant nodes and semantic stash for this document. These are
+    /// session branch history, not a second document buffer and not a proposal.
+    variant_book: RefCell<variants::VariantBook>,
+    selected_variant: Cell<Option<u64>>,
+    /// Unsaved text in the shared variant editor, keyed by its variant. It is
+    /// restored when returning to this tab instead of being lost on a switch.
+    variant_draft: RefCell<Option<(u64, String)>>,
 }
 
 /// The UI half of one inspector round. The AI task owns the matching
@@ -941,6 +1007,64 @@ struct PendingRequest {
     confirmed: bool,
     decision: tokio::sync::mpsc::Sender<ai::RequestDecision>,
     cancellation: ai::RequestCancellation,
+}
+
+/// Widgets for AW-B01. The branch book lives on `Tab`; this struct only owns
+/// the shared panel and remembers which variant is currently in its editable
+/// text view. That distinction prevents a list repaint from overwriting an
+/// unsaved manual edit.
+struct VariantUi {
+    toggle: gtk::ToggleButton,
+    section: gtk::Box,
+    notes: gtk::Entry,
+    dialectical: gtk::ToggleButton,
+    generate: gtk::Button,
+    branch: gtk::Button,
+    list: gtk::Box,
+    editor: gtk::TextView,
+    editor_scroll: gtk::ScrolledWindow,
+    save_edit: gtk::Button,
+    copy: gtk::Button,
+    discard: gtk::Button,
+    stash_fragment: gtk::Button,
+    stash_list: gtk::Box,
+    status: gtk::Label,
+    editor_variant: Cell<Option<(u64, u64)>>,
+}
+
+impl VariantUi {
+    fn new() -> Self {
+        let editor = gtk::TextView::new();
+        editor.set_editable(true);
+        editor.set_wrap_mode(gtk::WrapMode::WordChar);
+        editor.set_left_margin(8);
+        editor.set_right_margin(8);
+        editor.set_top_margin(6);
+        editor.set_bottom_margin(6);
+        let editor_scroll = gtk::ScrolledWindow::new();
+        editor_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        editor_scroll.set_min_content_height(100);
+        editor_scroll.set_max_content_height(240);
+        editor_scroll.set_child(Some(&editor));
+        Self {
+            toggle: gtk::ToggleButton::new(),
+            section: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            notes: gtk::Entry::new(),
+            dialectical: gtk::ToggleButton::new(),
+            generate: gtk::Button::new(),
+            branch: gtk::Button::new(),
+            list: gtk::Box::new(gtk::Orientation::Vertical, 2),
+            editor,
+            editor_scroll,
+            save_edit: gtk::Button::new(),
+            copy: gtk::Button::new(),
+            discard: gtk::Button::new(),
+            stash_fragment: gtk::Button::new(),
+            stash_list: gtk::Box::new(gtk::Orientation::Vertical, 4),
+            status: gtk::Label::new(None),
+            editor_variant: Cell::new(None),
+        }
+    }
 }
 
 /// The CURRENT tab (the notebook's page, the shared bars operate on it).
@@ -2213,6 +2337,9 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         request_generation: Cell::new(0),
         pending_request: RefCell::new(None),
         request_cancelled: Cell::new(false),
+        variant_book: RefCell::new(variants::VariantBook::default()),
+        selected_variant: Cell::new(None),
+        variant_draft: RefCell::new(None),
         // One burst-length in the PAST: the first typed burst after the
         // load is always a boundary, so the loaded state stays reachable
         // (an immediate start of typing would otherwise fold into a
@@ -2256,6 +2383,14 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
             .placeholder
             .set_visible(buffer_text(&tab_for_changed.buffer).is_empty());
         let doc = &doc_for_changed;
+        if doc.tournament_state.borrow().is_some()
+            && current_tab(doc).is_some_and(|current| current.id == tab_for_changed.id)
+        {
+            // The captured source no longer describes the buffer. Invalidate
+            // the panel and any in-flight tournament request instead of
+            // letting a late result recreate a stale session.
+            clear_tournament(doc);
+        }
         if !doc.applying.get() {
             // UX-F3: the edit abandons THIS tab's pending proposal
             // (UX-07: the turn records as never answered — not a
@@ -2384,6 +2519,7 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         doc.tabs.borrow().len()
     );
     render_inspector_for_tab(doc, Some(&tab));
+    render_variant_ui(doc);
     tab
 }
 
@@ -2458,6 +2594,403 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
 struct IntentMenu {
     popover: gtk::Popover,
     actions: Vec<(usize, String, gtk::Button)>,
+}
+
+fn set_variant_status(doc: &EditorDoc, msgid: &str, error: bool) {
+    let status = &doc.variant_ui.status;
+    i18n::label(status, msgid);
+    status.set_visible(!msgid.is_empty());
+    status.remove_css_class("error");
+    if error {
+        status.add_css_class("error");
+    }
+}
+
+fn selected_variant_id(doc: &EditorDoc) -> Option<u64> {
+    current_tab(doc)?.selected_variant.get()
+}
+
+fn refresh_variant_busy_state(doc: &EditorDoc) {
+    let busy = doc.inflight.get() || doc.plan_busy.get();
+    doc.variant_ui.generate.set_sensitive(!busy);
+    doc.variant_ui
+        .branch
+        .set_sensitive(!busy && selected_variant_id(doc).is_some());
+}
+
+/// The selection is in GTK character offsets, just like the existing edit
+/// proposer. A collapsed or invalid selection is not a source.
+fn selected_buffer_text(tab: &Tab) -> Option<String> {
+    let (start, end) = tab.buffer.selection_bounds()?;
+    if end.offset() <= start.offset() {
+        return None;
+    }
+    let chars: Vec<char> = buffer_text(&tab.buffer).chars().collect();
+    let start = start.offset() as usize;
+    let end = end.offset() as usize;
+    if end > chars.len() {
+        return None;
+    }
+    Some(chars[start..end].iter().collect())
+}
+
+/// Preserve the shared editor's current text under its (tab, variant) key
+/// before a selection or tab switch changes what the view will display.
+fn preserve_variant_editor_draft(doc: &EditorDoc) {
+    let Some((tab_id, variant_id)) = doc.variant_ui.editor_variant.get() else {
+        return;
+    };
+    let text = buffer_text(&doc.variant_ui.editor.buffer());
+    if let Some(tab) = tab_by_id(doc, tab_id) {
+        *tab.variant_draft.borrow_mut() = Some((variant_id, text));
+    }
+}
+
+/// Paint the current tab's branch book. Rebuilding the list never resets the
+/// editable text when the same variant remains selected.
+fn render_variant_ui(doc: &Rc<EditorDoc>) {
+    let tab = current_tab(doc);
+    render_variant_ui_for_tab(doc, tab.as_deref());
+}
+
+fn render_variant_ui_for_tab(doc: &Rc<EditorDoc>, tab: Option<&Tab>) {
+    let Some(tab) = tab else {
+        return;
+    };
+    preserve_variant_editor_draft(doc);
+    let (variant_rows, stash_rows, selected_id) = {
+        let book = tab.variant_book.borrow();
+        (
+            book.variants().to_vec(),
+            book.stash().to_vec(),
+            tab.selected_variant.get(),
+        )
+    };
+    let selected_id = selected_id.filter(|id| variant_rows.iter().any(|variant| variant.id == *id));
+    tab.selected_variant.set(selected_id);
+
+    while let Some(child) = doc.variant_ui.list.first_child() {
+        doc.variant_ui.list.remove(&child);
+    }
+    if variant_rows.is_empty() {
+        let empty = gtk::Label::new(None);
+        i18n::label(&empty, "No variants yet");
+        empty.add_css_class("dim-label");
+        doc.variant_ui.list.append(&empty);
+    } else {
+        for variant in &variant_rows {
+            let row = gtk::Button::new();
+            row.set_halign(gtk::Align::Start);
+            row.add_css_class("flat");
+            let mut label = format!("#{} {}", variant.id, variant.label);
+            if let Some(pole) = variant.pole {
+                let pole = match pole {
+                    variants::Pole::Thesis => i18n::tr("Thesis"),
+                    variants::Pole::Antithesis => i18n::tr("Antithesis"),
+                };
+                label.push_str(&format!(" \u{00B7} {pole}"));
+            }
+            if variant.discarded {
+                label.push_str(&format!(" \u{00B7} {}", i18n::tr("discarded")));
+            }
+            row.set_label(&label);
+            if selected_id == Some(variant.id) {
+                row.add_css_class("suggested-action");
+            }
+            let doc_for_row = doc.clone();
+            let id = variant.id;
+            row.connect_clicked(move |_| {
+                if let Some(tab) = current_tab(&doc_for_row) {
+                    tab.selected_variant.set(Some(id));
+                }
+                render_variant_ui(&doc_for_row);
+            });
+            doc.variant_ui.list.append(&row);
+        }
+    }
+
+    let selected = selected_id.and_then(|id| {
+        variant_rows
+            .iter()
+            .find(|variant| variant.id == id)
+            .cloned()
+    });
+    let editor_key = selected_id.map(|id| (tab.id, id));
+    if doc.variant_ui.editor_variant.get() != editor_key {
+        let draft = tab.variant_draft.borrow().clone();
+        let text = draft
+            .filter(|(id, _)| Some(*id) == selected_id)
+            .map(|(_, text)| text)
+            .or_else(|| selected.as_ref().map(|variant| variant.text.clone()))
+            .unwrap_or_default();
+        // Set the key first: the editor's changed handler, if connected, must
+        // associate this programmatic load with the newly selected variant.
+        doc.variant_ui.editor_variant.set(editor_key);
+        doc.variant_ui.editor.buffer().set_text(&text);
+    }
+    let has_selection = selected_id.is_some();
+    doc.variant_ui.save_edit.set_sensitive(has_selection);
+    doc.variant_ui.copy.set_sensitive(has_selection);
+    doc.variant_ui.discard.set_sensitive(has_selection);
+    doc.variant_ui.stash_fragment.set_sensitive(has_selection);
+    refresh_variant_busy_state(doc);
+    // During switch-page the notebook still names the outgoing page; use the
+    // explicitly resolved tab for the branch button's selection state too.
+    let busy = doc.inflight.get() || doc.plan_busy.get();
+    doc.variant_ui
+        .branch
+        .set_sensitive(!busy && selected_id.is_some());
+
+    while let Some(child) = doc.variant_ui.stash_list.first_child() {
+        doc.variant_ui.stash_list.remove(&child);
+    }
+    if stash_rows.is_empty() {
+        let empty = gtk::Label::new(None);
+        i18n::label(&empty, "No stashed fragments");
+        empty.add_css_class("dim-label");
+        doc.variant_ui.stash_list.append(&empty);
+    } else {
+        for entry in stash_rows {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let text = gtk::Label::new(Some(&entry.text));
+            text.set_wrap(true);
+            text.set_xalign(0.0);
+            text.set_selectable(true);
+            text.set_hexpand(true);
+            row.append(&text);
+            let insert = gtk::Button::new();
+            i18n::button(&insert, "Insert at caret");
+            let doc_for_insert = doc.clone();
+            let tab_id = tab.id;
+            let entry_id = entry.id;
+            insert.connect_clicked(move |_| {
+                insert_stash_at_caret(&doc_for_insert, tab_id, entry_id);
+            });
+            row.append(&insert);
+            doc.variant_ui.stash_list.append(&row);
+        }
+    }
+}
+
+/// Build the collapsible Variants section. Generation buttons are connected
+/// with the AI channel in `open_editor`; editing, discard, copy and stash are
+/// local explicit acts and never touch the proposal slot.
+fn build_variant_ui(doc: &Rc<EditorDoc>) {
+    i18n::toggle(&doc.variant_ui.toggle, "Variants");
+    i18n::tooltip(
+        &doc.variant_ui.toggle,
+        "Generate, edit and branch non-destructive text variants",
+    );
+    i18n::placeholder(&doc.variant_ui.notes, "Notes or instruction (optional)");
+    doc.variant_ui.notes.set_hexpand(true);
+    i18n::toggle(
+        &doc.variant_ui.dialectical,
+        "Dialectical (thesis + antithesis)",
+    );
+    i18n::button(&doc.variant_ui.generate, "Generate variants");
+    i18n::button(&doc.variant_ui.branch, "Branch selected");
+    i18n::button(&doc.variant_ui.save_edit, "Save");
+    i18n::button(&doc.variant_ui.copy, "Copy");
+    i18n::button(&doc.variant_ui.discard, "Discard");
+    i18n::button(&doc.variant_ui.stash_fragment, "Stash selected fragment");
+    i18n::tooltip(
+        &doc.variant_ui.save_edit,
+        "Save the edited text as a new child; the parent remains unchanged",
+    );
+    i18n::tooltip(
+        &doc.variant_ui.copy,
+        "Copy the variant without changing the draft",
+    );
+    i18n::tooltip(
+        &doc.variant_ui.discard,
+        "Discard without deleting; fragments can be stashed",
+    );
+    i18n::tooltip(
+        &doc.variant_ui.stash_fragment,
+        "Discard the selected variant, then stash an exact selected fragment",
+    );
+
+    let ui = &doc.variant_ui;
+    ui.section.set_margin_start(12);
+    ui.section.set_margin_end(12);
+    ui.section.set_margin_bottom(8);
+    ui.section.append(&ui.notes);
+    ui.section.append(&ui.dialectical);
+    let generate_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    generate_row.append(&ui.generate);
+    generate_row.append(&ui.branch);
+    ui.section.append(&generate_row);
+
+    let list_scroll = gtk::ScrolledWindow::new();
+    list_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    list_scroll.set_max_content_height(160);
+    list_scroll.set_child(Some(&ui.list));
+    ui.section.append(&list_scroll);
+    ui.section.append(&ui.editor_scroll);
+    let edit_actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    edit_actions.append(&ui.save_edit);
+    edit_actions.append(&ui.copy);
+    edit_actions.append(&ui.discard);
+    ui.section.append(&edit_actions);
+
+    let stash_heading = gtk::Label::new(None);
+    i18n::label(&stash_heading, "Stash");
+    stash_heading.add_css_class("heading");
+    stash_heading.set_halign(gtk::Align::Start);
+    ui.section.append(&stash_heading);
+    ui.section.append(&ui.stash_fragment);
+    let stash_scroll = gtk::ScrolledWindow::new();
+    stash_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    stash_scroll.set_max_content_height(140);
+    stash_scroll.set_child(Some(&ui.stash_list));
+    ui.section.append(&stash_scroll);
+    ui.status.set_wrap(true);
+    ui.status.set_xalign(0.0);
+    ui.status.add_css_class("dim-label");
+    ui.section.append(&ui.status);
+    ui.section.set_visible(false);
+
+    {
+        let doc_for_toggle = doc.clone();
+        ui.toggle.connect_toggled(move |toggle| {
+            doc_for_toggle
+                .variant_ui
+                .section
+                .set_visible(toggle.is_active());
+            if toggle.is_active() {
+                reveal_panel(&doc_for_toggle);
+                render_variant_ui(&doc_for_toggle);
+            }
+        });
+    }
+    {
+        let doc_for_edit = doc.clone();
+        ui.editor.buffer().connect_changed(move |buffer| {
+            let Some((tab_id, variant_id)) = doc_for_edit.variant_ui.editor_variant.get() else {
+                return;
+            };
+            if let Some(tab) = tab_by_id(&doc_for_edit, tab_id) {
+                *tab.variant_draft.borrow_mut() = Some((variant_id, buffer_text(buffer)));
+            }
+        });
+    }
+    {
+        let doc_for_save = doc.clone();
+        ui.save_edit.connect_clicked(move |_| {
+            let Some(tab) = current_tab(&doc_for_save) else {
+                return;
+            };
+            let Some(parent_id) = tab.selected_variant.get() else {
+                return;
+            };
+            let text = buffer_text(&doc_for_save.variant_ui.editor.buffer());
+            let result =
+                tab.variant_book
+                    .borrow_mut()
+                    .edit_variant(parent_id, &text, "Edited variant");
+            match result {
+                Ok(id) => {
+                    tab.selected_variant.set(Some(id));
+                    render_variant_ui(&doc_for_save);
+                    set_variant_status(&doc_for_save, "Saved", false);
+                }
+                Err(error) => set_variant_status(&doc_for_save, &error, true),
+            }
+        });
+    }
+    {
+        let doc_for_copy = doc.clone();
+        ui.copy.connect_clicked(move |_| {
+            let text = buffer_text(&doc_for_copy.variant_ui.editor.buffer());
+            if text.trim().is_empty() {
+                return;
+            }
+            if let Some(display) = gtk::gdk::Display::default() {
+                display.clipboard().set_text(&text);
+                set_variant_status(&doc_for_copy, "Copied to clipboard", false);
+            }
+        });
+    }
+    {
+        let doc_for_discard = doc.clone();
+        ui.discard.connect_clicked(move |_| {
+            let Some(tab) = current_tab(&doc_for_discard) else {
+                return;
+            };
+            let Some(id) = tab.selected_variant.get() else {
+                return;
+            };
+            if tab.variant_book.borrow_mut().discard(id) {
+                render_variant_ui(&doc_for_discard);
+            }
+        });
+    }
+    {
+        let doc_for_stash = doc.clone();
+        ui.stash_fragment.connect_clicked(move |_| {
+            let Some(tab) = current_tab(&doc_for_stash) else {
+                return;
+            };
+            let Some(id) = tab.selected_variant.get() else {
+                return;
+            };
+            let buffer = doc_for_stash.variant_ui.editor.buffer();
+            let Some((start, end)) = buffer.selection_bounds() else {
+                set_variant_status(
+                    &doc_for_stash,
+                    "Select a fragment in the variant editor first.",
+                    true,
+                );
+                return;
+            };
+            let fragment = buffer.text(&start, &end, true).to_string();
+            let result = tab.variant_book.borrow_mut().stash_fragment(id, &fragment);
+            match result {
+                Ok(_) => {
+                    render_variant_ui(&doc_for_stash);
+                    set_variant_status(&doc_for_stash, "Stashed fragment", false);
+                }
+                Err(error) => set_variant_status(&doc_for_stash, &error, true),
+            }
+        });
+    }
+    render_variant_ui(doc);
+}
+
+/// Insert a stashed fragment into the explicit current draft at its caret.
+/// The tab identity check mirrors the conversation Insert action: a stale row
+/// can never redirect text into a different document.
+fn insert_stash_at_caret(doc: &Rc<EditorDoc>, tab_id: u64, entry_id: u64) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    if tab.id != tab_id {
+        return;
+    }
+    let entry = tab.variant_book.borrow().stash_entry(entry_id).cloned();
+    let Some(entry) = entry else {
+        return;
+    };
+    let document = buffer_text(&tab.buffer);
+    let cursor = tab.buffer.cursor_position() as usize;
+    let insertion = match variants::stash_insertion(&document, cursor, &entry.text) {
+        Ok(insertion) => insertion,
+        Err(error) => {
+            set_variant_status(doc, &error, true);
+            return;
+        }
+    };
+    // Force one gate snapshot exactly like the existing conversation Insert
+    // action. The changed handler then marks dirty and abandons stale AI state.
+    *tab.last_edit.borrow_mut() = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_millis(
+            (TYPING_BURST_MS + 10) as u64,
+        ))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut caret = tab.buffer.iter_at_offset(tab.buffer.cursor_position());
+    tab.buffer.insert(&mut caret, &insertion);
+    tab.buffer.place_cursor(&caret);
+    set_variant_status(doc, "Inserted at caret", false);
 }
 
 /// Build the AW-11 read-only pre-send inspector. The toggle lives in the AI
@@ -2618,6 +3151,7 @@ fn refresh_instruct_bar_state(doc: &EditorDoc, has_selection: bool) {
     let question = doc.question_toggle.is_active();
     doc.instruct_bar.set_visible(question || has_selection);
     refresh_intent_menu_state(doc, has_selection);
+    refresh_variant_busy_state(doc);
 }
 
 fn refresh_current_instruct_bar_state(doc: &EditorDoc) {
@@ -2713,6 +3247,369 @@ fn set_instruct_status(doc: &EditorDoc, msgid: &str, error: bool) {
     if error {
         doc.instruct_status.add_css_class("error");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Variant Tournament (AW-B05) — editor controller
+// ---------------------------------------------------------------------------
+
+fn tournament_source(tab: &Tab) -> Option<(usize, usize, String, history::Scope)> {
+    let content = buffer_text(&tab.buffer);
+    let chars: Vec<char> = content.chars().collect();
+    if let Some((start, end)) = tab.buffer.selection_bounds()
+        && end.offset() > start.offset()
+        && end.offset() as usize <= chars.len()
+    {
+        let start = start.offset() as usize;
+        let end = end.offset() as usize;
+        return Some((
+            start,
+            end,
+            chars[start..end].iter().collect(),
+            history::Scope::Selection,
+        ));
+    }
+    if chars.is_empty() {
+        return None;
+    }
+    Some((0, chars.len(), content, history::Scope::Document))
+}
+
+fn refresh_tournament_controls(doc: &EditorDoc) {
+    let session = doc.tournament_state.borrow().clone();
+    match session.as_ref() {
+        Some(session) => doc
+            .tournament_ui
+            .refresh_controls(Some(&session.tournament), doc.tournament_busy.get()),
+        None => doc
+            .tournament_ui
+            .refresh_controls(None, doc.tournament_busy.get()),
+    }
+}
+
+fn render_tournament(doc: &Rc<EditorDoc>) {
+    let session = doc.tournament_state.borrow().clone();
+    if let Some(session) = session {
+        let scope = match session.scope {
+            history::Scope::Selection => i18n::msg("Selection"),
+            history::Scope::Document => i18n::msg("Whole document"),
+            history::Scope::Question => i18n::msg("Question"),
+        };
+        doc.tournament_ui
+            .set_source(&scope, session.source.chars().count());
+        doc.tournament_ui
+            .render(&session.tournament, &session.scores);
+    } else {
+        doc.tournament_ui.clear();
+    }
+    refresh_tournament_controls(doc);
+}
+
+fn invalidate_tournament_comparison(doc: &Rc<EditorDoc>) {
+    let had_ranking = {
+        let mut state = doc.tournament_state.borrow_mut();
+        let Some(session) = state.as_mut() else {
+            return;
+        };
+        if session.tournament.continuation().is_some() {
+            return;
+        }
+        let had_ranking = session.tournament.ranking().is_some();
+        session.tournament.invalidate_ranking();
+        had_ranking
+    };
+    if had_ranking {
+        doc.tournament_ui
+            .set_status("Scores or weights changed — compare again", false);
+        doc.tournament_ui.set_continuation_enabled(false);
+        refresh_tournament_controls(doc);
+    }
+}
+
+fn clear_tournament(doc: &Rc<EditorDoc>) {
+    let round = doc.tournament_round.get();
+    doc.tournament_round.set(None);
+    doc.tournament_busy.set(false);
+    if let Some(round) = round
+        && let Some(tab) = tab_by_id(doc, round.tab_id)
+        && tab
+            .pending_request
+            .borrow()
+            .as_ref()
+            .is_some_and(|pending| pending.generation == round.generation)
+    {
+        cancel_pending_request(doc, &tab);
+    }
+    doc.tournament_state.borrow_mut().take();
+    doc.tournament_ui.clear();
+    refresh_tournament_controls(doc);
+}
+
+fn start_tournament_generation(doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<TournamentMsg>) {
+    if doc.tournament_busy.get() || doc.inflight.get() || doc.plan_busy.get() {
+        return;
+    }
+    if doc.tournament_state.borrow().is_some() {
+        return;
+    }
+    if let Err(error) = doc.tournament_ui.weights() {
+        doc.tournament_ui.set_error(&error);
+        return;
+    }
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let Some((start, end, source, scope)) = tournament_source(&tab) else {
+        doc.tournament_ui.set_status("Add source text first", true);
+        return;
+    };
+    let target = TabTarget::new(&tab);
+    let config = crate::settings::Store::open().ai_config();
+    let selections = round_selections(doc, tab.id);
+    let inspector = begin_request_round(doc, &tab);
+    let generation = tab.request_generation.get();
+    doc.tournament_round.set(Some(RequestRound {
+        tab_id: tab.id,
+        generation,
+    }));
+    doc.tournament_busy.set(true);
+    refresh_tournament_controls(doc);
+    doc.tournament_ui
+        .set_status("Generating distinct variants…", false);
+    let tx = tx.clone();
+    relm4::spawn(async move {
+        let outcome = ai::generate_tournament_variants_with_inspector(
+            &config,
+            &selections,
+            &source,
+            inspector,
+        )
+        .await;
+        let _ = tx.send(TournamentMsg {
+            kind: TournamentRequestKind::Generate,
+            outcome,
+            generation,
+            target,
+            start,
+            end,
+            source,
+            scope,
+        });
+    });
+}
+
+fn start_tournament_recombination(
+    doc: &Rc<EditorDoc>,
+    tx: &std::sync::mpsc::Sender<TournamentMsg>,
+) {
+    if doc.tournament_busy.get() || doc.inflight.get() || doc.plan_busy.get() {
+        return;
+    }
+    let session = doc.tournament_state.borrow().clone();
+    let Some(session) = session else {
+        return;
+    };
+    let finalists = session.tournament.finalist_variants();
+    if finalists.len() != 2 || !tab_target_is_current(doc, &session.target) {
+        return;
+    }
+    let Some(tab) = current_target_tab(doc, &session.target) else {
+        return;
+    };
+    let config = crate::settings::Store::open().ai_config();
+    let selections = round_selections(doc, tab.id);
+    let inspector = begin_request_round(doc, &tab);
+    let generation = tab.request_generation.get();
+    doc.tournament_round.set(Some(RequestRound {
+        tab_id: tab.id,
+        generation,
+    }));
+    doc.tournament_busy.set(true);
+    refresh_tournament_controls(doc);
+    doc.tournament_ui
+        .set_status("Recombining the best two variants…", false);
+    let tx = tx.clone();
+    let source = session.source.clone();
+    let target = session.target.clone();
+    let start = session.start;
+    let end = session.end;
+    let scope = session.scope;
+    relm4::spawn(async move {
+        let outcome = ai::recombine_tournament_variants_with_inspector(
+            &config,
+            &selections,
+            &source,
+            &finalists,
+            inspector,
+        )
+        .await;
+        let _ = tx.send(TournamentMsg {
+            kind: TournamentRequestKind::Recombine,
+            outcome,
+            generation,
+            target,
+            start,
+            end,
+            source,
+            scope,
+        });
+    });
+}
+
+fn handle_tournament_result(doc: &Rc<EditorDoc>, msg: TournamentMsg) {
+    let route = route_request_result(
+        &doc.tournament_round,
+        &msg.target,
+        msg.generation,
+        current_tab(doc).map(|tab| tab.id),
+    );
+    finish_request_round(doc, &msg.target, msg.generation);
+    if route.complete_round {
+        doc.tournament_busy.set(false);
+        refresh_tournament_controls(doc);
+    }
+    if !route.complete_round || !route.land_on_current_tab {
+        return;
+    }
+    if matches!(&msg.outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
+        doc.tournament_ui
+            .set_status("Request cancelled before sending.", false);
+        return;
+    }
+
+    match msg.kind {
+        TournamentRequestKind::Generate => {
+            let drafts = match msg.outcome {
+                Ok(drafts) => drafts,
+                Err(error) => {
+                    doc.tournament_ui.set_error(&error);
+                    return;
+                }
+            };
+            let mut tournament = match Tournament::new(&msg.source) {
+                Ok(tournament) => tournament,
+                Err(error) => {
+                    doc.tournament_ui.set_error(&error);
+                    return;
+                }
+            };
+            if let Err(error) = tournament.add_initial_round(drafts) {
+                doc.tournament_ui.set_error(&error);
+                return;
+            }
+            *doc.tournament_state.borrow_mut() = Some(TournamentSession {
+                target: msg.target,
+                start: msg.start,
+                end: msg.end,
+                source: msg.source,
+                scope: msg.scope,
+                tournament,
+                scores: BTreeMap::new(),
+            });
+            render_tournament(doc);
+            doc.tournament_ui.set_status(
+                "Variants generated — score each criterion, then compare",
+                false,
+            );
+        }
+        TournamentRequestKind::Recombine => {
+            let drafts = match msg.outcome {
+                Ok(drafts) => drafts,
+                Err(error) => {
+                    doc.tournament_ui.set_error(&error);
+                    return;
+                }
+            };
+            let result = {
+                let mut state = doc.tournament_state.borrow_mut();
+                let Some(session) = state.as_mut() else {
+                    return;
+                };
+                if session.target.id != msg.target.id || session.source != msg.source {
+                    return;
+                }
+                session.tournament.recombine(drafts).map(|_| {
+                    session.scores.clear();
+                })
+            };
+            if let Err(error) = result {
+                doc.tournament_ui.set_error(&error);
+                return;
+            }
+            render_tournament(doc);
+            doc.tournament_ui.set_status(
+                "Round two generated — score, compare, then choose a variant",
+                false,
+            );
+        }
+    }
+}
+
+fn choose_tournament_variant(doc: &Rc<EditorDoc>, id: String) {
+    let session = doc.tournament_state.borrow().clone();
+    let Some(session) = session else {
+        return;
+    };
+    if !tab_target_is_current(doc, &session.target) {
+        doc.tournament_ui
+            .set_status("Return to the tournament's source tab first", true);
+        return;
+    }
+    let Some(tab) = current_target_tab(doc, &session.target) else {
+        return;
+    };
+    let content = buffer_text(&tab.buffer);
+    let chars: Vec<char> = content.chars().collect();
+    if session.start > session.end
+        || session.end > chars.len()
+        || chars[session.start..session.end].iter().collect::<String>() != session.source
+    {
+        doc.tournament_ui.set_status(
+            "The source changed — start a new tournament instead of applying this variant",
+            true,
+        );
+        return;
+    }
+    let chosen = {
+        let mut state = doc.tournament_state.borrow_mut();
+        let Some(session) = state.as_mut() else {
+            return;
+        };
+        match session.tournament.choose_continuation(&id) {
+            Ok(chosen) => chosen,
+            Err(error) => {
+                doc.tournament_ui.set_error(&error);
+                return;
+            }
+        }
+    };
+    let proposal = ai::proposal_from_replacement(&session.source, chosen.text.clone());
+    let model = crate::settings::Store::open().ai_config().model;
+    let instruction = format!(
+        "Variant tournament — {} — {}",
+        chosen.name, chosen.intended_effect
+    );
+    if let Some(old) = tab.proposal.borrow_mut().take() {
+        record_pending(doc, &old, Outcome::Unanswered);
+    }
+    let pending = PendingProposal {
+        proposal,
+        start: session.start,
+        end: session.end,
+        instruction,
+        model,
+        thread_key: tab_history_key(&tab),
+        scope: session.scope,
+    };
+    *tab.proposal.borrow_mut() = Some(pending.clone());
+    render_diff(doc, &pending);
+    doc.diff_panel.set_visible(true);
+    refresh_panel_signal(doc);
+    render_tournament(doc);
+    doc.tournament_ui.set_status(
+        "Variant selected — review the proposal, then Accept or Reject",
+        false,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3424,11 +4321,7 @@ fn record_turn(doc: &Rc<EditorDoc>, key: &str, turn: history::Turn) {
 /// closed tab — UX-F3: a switch no longer abandons; the proposal is
 /// the tab's and rides it).
 fn record_pending(doc: &Rc<EditorDoc>, pending: &PendingProposal, outcome: Outcome) {
-    let mut turn = history::pending_turn(
-        history::Scope::Selection,
-        &pending.instruction,
-        &pending.model,
-    );
+    let mut turn = history::pending_turn(pending.scope, &pending.instruction, &pending.model);
     history::set_proposal(
         &mut turn,
         pending.proposal.clone(),
@@ -4665,6 +5558,15 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             "Question mode — ask about the document instead of editing (read-only)",
         );
 
+        // AW-B05 opens a separate, non-destructive tournament surface in the
+        // same AI sidebar. Its toggle is independent of Question mode.
+        let tournament_toggle = gtk::ToggleButton::new();
+        i18n::toggle(&tournament_toggle, "Tournament");
+        i18n::tooltip(
+            &tournament_toggle,
+            "Generate, compare, recombine and explicitly choose a variant",
+        );
+
         // Snapshots cross from reqwest tasks to the GTK main context over
         // this editor-owned channel. Each round clones the sender; there is
         // no process-global request registry.
@@ -4716,6 +5618,11 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             plan_edits: Rc::new(RefCell::new(Vec::new())),
             plan_busy: Rc::new(Cell::new(false)),
             plan_round: Rc::new(Cell::new(None)),
+            tournament_toggle: tournament_toggle.clone(),
+            tournament_ui: TournamentUi::new(),
+            tournament_state: Rc::new(RefCell::new(None)),
+            tournament_busy: Rc::new(Cell::new(false)),
+            tournament_round: Rc::new(Cell::new(None)),
             threads: RefCell::new(HashMap::new()),
             question_toggle: question_toggle.clone(),
             context_ui: ContextUi::new(),
@@ -4725,6 +5632,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             thread_clear: gtk::Button::new(),
             thread_detail: gtk::Box::new(gtk::Orientation::Vertical, 6),
             thread_answer_text: gtk::TextView::new(),
+            variant_ui: VariantUi::new(),
             search_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
             search_entry: gtk::Entry::new(),
             replace_entry: gtk::Entry::new(),
@@ -4748,6 +5656,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
 
         build_inspector_ui(&doc);
         build_context_ui(&doc);
+        build_variant_ui(&doc);
 
         // The struct-built action buttons carry their translated,
         // registered labels right after construction.
@@ -4818,6 +5727,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         header.pack_end(&close_button);
         header.pack_end(&toggle_button);
         header.pack_end(&plan_toggle);
+        header.pack_end(&tournament_toggle);
         header.pack_end(&panel_toggle);
 
         // The model selector (UX-01; audit F01/F10): the editor shows
@@ -5423,12 +6333,14 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         let header_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         header_spacer.set_hexpand(true);
         panel_header.append(&header_spacer);
+        panel_header.append(&doc.variant_ui.toggle);
         panel_header.append(&doc.question_toggle);
         panel_header.append(&doc.context_ui.toggle);
         panel_header.append(&doc.inspector_toggle);
         panel.append(&panel_header);
         panel.append(&doc.inspector_panel);
         panel.append(&doc.context_ui.section);
+        panel.append(&doc.variant_ui.section);
         let intent_menu = build_instruct_bar(&doc);
         panel.append(&doc.instruct_bar);
         let (accept_button, reject_button) = build_diff_panel(&doc);
@@ -5441,7 +6353,20 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         // The AI thread (UX-08, DEC-0057): the conversation lives in
         // the panel — the turn list, the re-show area, Clear history.
         build_thread_ui(&doc);
+        let tournament_on_change: Rc<dyn Fn()> = Rc::new({
+            let doc = doc.clone();
+            move || invalidate_tournament_comparison(&doc)
+        });
+        let tournament_on_continue: Rc<dyn Fn(String)> = Rc::new({
+            let doc = doc.clone();
+            move |id| choose_tournament_variant(&doc, id)
+        });
+        doc.tournament_ui
+            .set_handlers(tournament_on_change, tournament_on_continue);
         panel.append(&doc.thread_section);
+        // AW-B05 lives beside the conversation; it is hidden until its header
+        // toggle is used and never writes the document while rendering.
+        panel.append(&doc.tournament_ui.panel);
 
         // The split view: sidebar = the AI panel (right), content = the
         // document. pin-sidebar (measured): the toggle fully owns
@@ -5484,6 +6409,16 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             let doc_t = doc.clone();
             doc.panel_toggle.connect_toggled(move |toggle| {
                 doc_t.split.set_show_sidebar(toggle.is_active());
+            });
+        }
+        {
+            let doc_t = doc.clone();
+            doc.tournament_toggle.connect_toggled(move |toggle| {
+                doc_t.tournament_ui.panel.set_visible(toggle.is_active());
+                if toggle.is_active() {
+                    reveal_panel(&doc_t);
+                    render_tournament(&doc_t);
+                }
             });
         }
         {
@@ -5706,6 +6641,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                                 instruction,
                                 model,
                                 thread_key,
+                                scope: history::Scope::Selection,
                             };
                             eprintln!(
                                 "[re-gestalt] editor: proposal for offsets {start}..{end} ({} hunks)",
@@ -5855,6 +6791,269 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             });
         }
 
+        // AW-B01 variant rounds use the same inspector and stable tab/round
+        // routing as the other editor requests. The variant book is the branch
+        // history; the ordinary AI thread remains reserved for edit/chat turns.
+        let (variant_tx, variant_rx) = std::sync::mpsc::channel::<VariantMsg>();
+        {
+            let doc = doc.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                while let Ok(msg) = variant_rx.try_recv() {
+                    let VariantMsg {
+                        outcome,
+                        generation,
+                        target,
+                        instruction,
+                        model,
+                        mode,
+                        parent_id,
+                        source_text,
+                    } = msg;
+                    let route = route_request_result(
+                        &doc.instruct_round,
+                        &target,
+                        generation,
+                        current_tab(&doc).map(|tab| tab.id),
+                    );
+                    let current_round = route.complete_round;
+                    let current_target = route.land_on_current_tab;
+                    finish_request_round(&doc, &target, generation);
+                    if current_round {
+                        doc.inflight.set(false);
+                        doc.propose_button.set_sensitive(true);
+                        refresh_current_instruct_bar_state(&doc);
+                        refresh_variant_busy_state(&doc);
+                    }
+                    if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
+                        if current_round && current_target {
+                            set_variant_status(&doc, "Request cancelled before sending.", false);
+                        }
+                        continue;
+                    }
+                    if !current_round {
+                        continue;
+                    }
+                    let Some(tab) = tab_by_id(&doc, target.id) else {
+                        eprintln!("[re-gestalt] editor: variant result for a closed tab");
+                        continue;
+                    };
+                    match outcome {
+                        Ok(generated) => {
+                            let count = generated.len();
+                            let result = tab.variant_book.borrow_mut().add_generated(
+                                parent_id,
+                                &source_text,
+                                mode,
+                                generated,
+                            );
+                            match result {
+                                Ok(ids) => {
+                                    tab.selected_variant.set(ids.first().copied());
+                                    if current_target {
+                                        render_variant_ui(&doc);
+                                        set_variant_status(&doc, "Variants generated", false);
+                                    }
+                                    eprintln!(
+                                        "[re-gestalt] editor: generated {} variant(s) for tab {}",
+                                        count, target.id
+                                    );
+                                }
+                                Err(error) => {
+                                    if current_target {
+                                        set_variant_status(&doc, &error, true);
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if current_target {
+                                set_variant_status(&doc, &error, true);
+                            }
+                            // A failed variant round is meta-history, not a
+                            // document edit and never a proposal.
+                            let mut turn = history::pending_turn(
+                                history::Scope::Question,
+                                &instruction,
+                                &model,
+                            );
+                            history::set_error(&mut turn, &error);
+                            record_turn(&doc, &tab_history_key(&tab), turn);
+                        }
+                    }
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        }
+
+        // Generate a root round from the selection (or whole document), or a
+        // sub-variant round from the selected variant's current editable text.
+        // Both paths use the same exact-request inspector and append nodes.
+        let run_variants =
+            move |doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<VariantMsg>, branch: bool| {
+                if doc.inflight.get() || doc.plan_busy.get() {
+                    return;
+                }
+                let Some(tab) = current_tab(doc) else {
+                    return;
+                };
+                let mode = if doc.variant_ui.dialectical.is_active() {
+                    VariantMode::Dialectical
+                } else {
+                    VariantMode::Distinct
+                };
+                let notes = doc.variant_ui.notes.text().trim().to_string();
+                let (parent_id, source) = if branch {
+                    let Some(parent_id) = tab.selected_variant.get() else {
+                        set_variant_status(doc, "Select a variant to branch.", true);
+                        return;
+                    };
+                    let source = buffer_text(&doc.variant_ui.editor.buffer());
+                    if source.trim().is_empty() {
+                        set_variant_status(doc, "The selected variant is empty.", true);
+                        return;
+                    }
+                    (Some(parent_id), source)
+                } else {
+                    let document = buffer_text(&tab.buffer);
+                    let selection = selected_buffer_text(&tab);
+                    let source = variants::source_from_selection(selection.as_deref(), &document)
+                        .to_string();
+                    if source.trim().is_empty() && notes.is_empty() {
+                        set_variant_status(doc, "Notes or source text required.", true);
+                        return;
+                    }
+                    (None, source)
+                };
+                let target = TabTarget::new(&tab);
+                let config = crate::settings::Store::open().ai_config();
+                let model = config.model.clone();
+                let instruction = if notes.is_empty() {
+                    "Generate variants".to_string()
+                } else {
+                    notes.clone()
+                };
+                let selections = round_selections(doc, tab.id);
+                doc.inflight.set(true);
+                doc.propose_button.set_sensitive(false);
+                set_variant_status(doc, "Asking the AI\u{2026}", false);
+                refresh_variant_busy_state(doc);
+                let inspector = begin_request_round(doc, &tab);
+                let generation = tab.request_generation.get();
+                doc.instruct_round.set(Some(RequestRound {
+                    tab_id: tab.id,
+                    generation,
+                }));
+                let tx = tx.clone();
+                relm4::spawn(async move {
+                    let outcome = ai::generate_variants_with_inspector(
+                        &config,
+                        &selections,
+                        &source,
+                        &notes,
+                        mode,
+                        inspector,
+                    )
+                    .await;
+                    let _ = tx.send(VariantMsg {
+                        outcome,
+                        generation,
+                        target,
+                        instruction,
+                        model,
+                        mode,
+                        parent_id,
+                        source_text: source,
+                    });
+                });
+            };
+        {
+            let doc_for_generate = doc.clone();
+            let tx_for_generate = variant_tx.clone();
+            doc.variant_ui.generate.connect_clicked(move |_| {
+                run_variants(&doc_for_generate, &tx_for_generate, false);
+            });
+        }
+        {
+            let doc_for_branch = doc.clone();
+            let tx_for_branch = variant_tx.clone();
+            doc.variant_ui.branch.connect_clicked(move |_| {
+                run_variants(&doc_for_branch, &tx_for_branch, true);
+            });
+        }
+
+        // AW-B05 uses the same cross-thread bridge as the other editor AI
+        // flows. Only the main context touches the Rc widgets and session.
+        let (tournament_tx, tournament_rx) = std::sync::mpsc::channel::<TournamentMsg>();
+        {
+            let doc = doc.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                while let Ok(msg) = tournament_rx.try_recv() {
+                    handle_tournament_result(&doc, msg);
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        }
+        {
+            let doc = doc.clone();
+            let tx = tournament_tx.clone();
+            let generate = doc.tournament_ui.generate.clone();
+            generate.connect_clicked(move |_| {
+                start_tournament_generation(&doc, &tx);
+            });
+        }
+        {
+            let doc = doc.clone();
+            let compare = doc.tournament_ui.compare.clone();
+            compare.connect_clicked(move |_| {
+                let session = doc.tournament_state.borrow().clone();
+                let Some(mut session) = session else {
+                    return;
+                };
+                let weights = match doc.tournament_ui.weights() {
+                    Ok(weights) => weights,
+                    Err(error) => {
+                        doc.tournament_ui.set_error(&error);
+                        return;
+                    }
+                };
+                let scores = match doc.tournament_ui.read_scores(&session.tournament) {
+                    Ok(scores) => scores,
+                    Err(error) => {
+                        doc.tournament_ui.set_error(&error);
+                        return;
+                    }
+                };
+                if let Err(error) = session.tournament.compare(weights, &scores) {
+                    doc.tournament_ui.set_error(&error);
+                    return;
+                }
+                session.scores = scores;
+                *doc.tournament_state.borrow_mut() = Some(session);
+                render_tournament(&doc);
+                let round = doc
+                    .tournament_state
+                    .borrow()
+                    .as_ref()
+                    .map(|session| session.tournament.current_round_number())
+                    .unwrap_or(0);
+                if round == 1 {
+                    doc.tournament_ui
+                        .set_status("Ranked — recombine the best two for round two", false);
+                } else {
+                    doc.tournament_ui
+                        .set_status("Ranked — explicitly choose which variant continues", false);
+                }
+            });
+        }
+        {
+            let doc = doc.clone();
+            let tx = tournament_tx.clone();
+            let recombine = doc.tournament_ui.recombine.clone();
+            recombine.connect_clicked(move |_| {
+                start_tournament_recombination(&doc, &tx);
+            });
+        }
+
         // The live deltas ride their OWN channel into the preview
         // label (the same tray bridge). One channel per flow for the
         // window's lifetime — the label is CLEARED at each round start,
@@ -5894,8 +7093,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                             tx: &std::sync::mpsc::Sender<ProposeMsg>,
                             chat_tx: &std::sync::mpsc::Sender<ChatMsg>,
                             contract_override: Option<usize>| {
-            if doc.inflight.get() {
-                return; // one round at a time (the `proposing` guard)
+            if doc.inflight.get() || doc.plan_busy.get() || doc.tournament_busy.get() {
+                return; // one round at a time across all editor AI flows
             }
             let instruction = doc.instruct_entry.text().trim().to_string();
             if instruction.is_empty() {
@@ -6231,6 +7430,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     if current_round {
                         doc.plan_busy.set(false);
                         refresh_plan_busy_controls(&doc);
+                        refresh_variant_busy_state(&doc);
                         if current_target {
                             doc.plan_preview.set_visible(false);
                         }
@@ -6327,8 +7527,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
 
         let pdelta_for_run = pdelta_tx.clone();
         let run_plan = move |doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<PlanMsg>| {
-            if doc.plan_busy.get() {
-                return; // one plan round at a time (the planBusy guard)
+            if doc.plan_busy.get() || doc.inflight.get() || doc.tournament_busy.get() {
+                return; // one round at a time across all editor AI flows
             }
             let instruction = doc.plan_input.text().trim().to_string();
             if instruction.is_empty() {
@@ -6349,6 +7549,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             };
             doc.plan_busy.set(true);
             doc.plan_run.set_sensitive(false);
+            refresh_variant_busy_state(doc);
             set_plan_status(doc, "Asking the AI\u{2026}", false);
             doc.plan_preview.clear();
             doc.plan_preview.set_visible(false);
@@ -6459,6 +7660,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 doc.plan_edits.borrow_mut().clear();
                 render_plan(doc);
             }
+            if doc.tournament_state.borrow().is_some() || doc.tournament_busy.get() {
+                clear_tournament(doc);
+                doc.tournament_toggle.set_active(false);
+            }
             set_instruct_status(doc, "", false);
             let incoming_tab = tab_for_page(doc, page);
             set_context_status(doc, "", false);
@@ -6514,6 +7719,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // AW-11 follows the same incoming-page identity rule: the
             // inspector shows this tab's current prepared request, if any.
             render_inspector_for_tab(doc, incoming_tab.as_deref());
+            // AW-B01 branch books and the editable variant view follow the
+            // incoming document, never the outgoing tab's selection. Inside
+            // switch-page `current_page()` still names the outgoing page.
+            render_variant_ui_for_tab(doc, incoming_tab.as_deref());
         });
 
         // The first tab: the window always shows at least one document
