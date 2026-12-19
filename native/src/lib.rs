@@ -43,6 +43,7 @@ pub mod prompt_build;
 pub mod prompts;
 pub mod recovery;
 pub mod render;
+pub mod rhetoric;
 pub mod sampling;
 pub mod settings;
 pub mod settings_win;
