@@ -195,14 +195,59 @@ msgstr "Vorgeschlagene Änderung"
 msgid "Accept"
 msgstr "Annehmen"
 
-msgid "Accept (Alt+Y)"
-msgstr "Annehmen (Alt+Y)"
-
 msgid "Reject"
 msgstr "Ablehnen"
 
-msgid "Reject (Esc)"
-msgstr "Ablehnen (Esc)"
+msgid "Accept all"
+msgstr "Alle annehmen"
+
+msgid "Accept the complete proposal (Alt+Y)"
+msgstr "Gesamten Vorschlag annehmen (Alt+Y)"
+
+msgid "Accept this change; choose again to reset"
+msgstr "Diese Änderung annehmen; erneut wählen zum Zurücksetzen"
+
+msgid "Applied subset — viewing only"
+msgstr "Angewendete Teilmenge — nur Ansicht"
+
+msgid "Apply approved"
+msgstr "Angenommene anwenden"
+
+msgid "Apply only changes accepted in the detailed review"
+msgstr "Nur in der detaillierten Prüfung angenommene Änderungen anwenden"
+
+msgid "Approved changes produce no document change"
+msgstr "Angenommene Änderungen erzeugen keine Dokumentänderung"
+
+msgid "Change {index}"
+msgstr "Änderung {index}"
+
+msgid "No changed passages"
+msgstr "Keine geänderten Passagen"
+
+msgid "No changes approved"
+msgstr "Keine Änderungen angenommen"
+
+msgid "Partially accepted"
+msgstr "Teilweise angenommen"
+
+msgid "Pending"
+msgstr "Ausstehend"
+
+msgid "Reject all"
+msgstr "Alle ablehnen"
+
+msgid "Reject the complete proposal (Esc)"
+msgstr "Gesamten Vorschlag ablehnen (Esc)"
+
+msgid "Reject this change; choose again to reset"
+msgstr "Diese Änderung ablehnen; erneut wählen zum Zurücksetzen"
+
+msgid "The source changed — review the proposal again"
+msgstr "Die Quelle hat sich geändert — Vorschlag erneut prüfen"
+
+msgid "{accepted} accepted · {rejected} rejected · {pending} pending"
+msgstr "{accepted} angenommen · {rejected} abgelehnt · {pending} ausstehend"
 
 msgid "Describe the changes for the whole document…"
 msgstr "Beschreibe die Änderungen für das gesamte Dokument…"

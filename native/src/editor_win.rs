@@ -39,6 +39,7 @@ use gtk4::glib::Propagation;
 use crate::ai;
 use crate::contracts::{self, RuleStatus};
 use crate::critique::{self, CritiqueRole, FindingKind};
+use crate::diff_review::{self, ChangeDecision};
 use crate::editor;
 use crate::history::{self, Outcome};
 use crate::i18n;
@@ -271,6 +272,9 @@ struct ProposeMsg {
     generation: u64,
     start: usize,
     end: usize,
+    /// The exact selected source sent to the edit contract. The granular
+    /// review is built from this snapshot, never from a later buffer state.
+    source: String,
     target: TabTarget,
     instruction: String,
     model: String,
@@ -417,6 +421,9 @@ impl SnapshotStack {
 #[derive(Clone)]
 struct PendingProposal {
     proposal: ai::EditProposal,
+    /// Character-level review state for the captured source/replacement pair.
+    /// It is session-local until the user resolves the proposal.
+    review: diff_review::DiffReview,
     start: usize,
     end: usize,
     instruction: String,
@@ -911,6 +918,8 @@ pub struct EditorDoc {
     propose_button: gtk::Button,
     diff_panel: gtk::Box,
     diff_rows: gtk::Box,
+    diff_apply_approved: gtk::Button,
+    diff_review_status: gtk::Label,
     /// True while accept splices the buffer — the buffer's changed handler
     /// must not drop the very proposal being applied (or mark it stale).
     applying: Rc<Cell<bool>>,
@@ -1481,7 +1490,7 @@ fn current_proposal(doc: &EditorDoc) -> Option<PendingProposal> {
 /// changes — the panel never shows a stale tab's proposal, and the UX-05
 /// signal follows the state (a proposal behind a collapsed panel
 /// signals).
-fn render_current_proposal(doc: &EditorDoc) {
+fn render_current_proposal(doc: &Rc<EditorDoc>) {
     match current_proposal(doc) {
         Some(pending) => {
             render_diff(doc, &pending);
@@ -4511,8 +4520,10 @@ fn choose_tournament_variant(doc: &Rc<EditorDoc>, id: String) {
     if let Some(old) = tab.proposal.borrow_mut().take() {
         record_pending(doc, &old, Outcome::Unanswered);
     }
+    let review = diff_review::DiffReview::new(&session.source, &proposal.replacement);
     let pending = PendingProposal {
         proposal,
+        review,
         start: session.start,
         end: session.end,
         instruction,
@@ -5052,14 +5063,28 @@ fn build_diff_panel(doc: &EditorDoc) -> (gtk::Button, gtk::Button) {
     scroller.set_child(Some(&doc.diff_rows));
     doc.diff_panel.append(&scroller);
 
+    let review_status = doc.diff_review_status.clone();
+    review_status.set_wrap(true);
+    review_status.set_xalign(0.0);
+    review_status.add_css_class("dim-label");
+    doc.diff_panel.append(&review_status);
+
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let apply_approved = doc.diff_apply_approved.clone();
+    i18n::button(&apply_approved, "Apply approved");
+    i18n::tooltip(
+        &apply_approved,
+        "Apply only changes accepted in the detailed review",
+    );
+    apply_approved.set_sensitive(false);
+    actions.append(&apply_approved);
     let accept = gtk::Button::new();
-    i18n::button(&accept, "Accept");
+    i18n::button(&accept, "Accept all");
     accept.add_css_class("suggested-action");
-    i18n::tooltip(&accept, "Accept (Alt+Y)");
+    i18n::tooltip(&accept, "Accept the complete proposal (Alt+Y)");
     let reject = gtk::Button::new();
-    i18n::button(&reject, "Reject");
-    i18n::tooltip(&reject, "Reject (Esc)");
+    i18n::button(&reject, "Reject all");
+    i18n::tooltip(&reject, "Reject the complete proposal (Esc)");
     actions.append(&accept);
     actions.append(&reject);
     doc.diff_panel.append(&actions);
@@ -5195,17 +5220,155 @@ fn append_contract_report(parent: &gtk::Box, report: &contracts::ContractReport)
     }
 }
 
-/// Paint the proposal's hunks and its validation report.
-fn render_diff(doc: &EditorDoc, proposal: &PendingProposal) {
+fn review_decision_msgid(decision: ChangeDecision) -> &'static str {
+    match decision {
+        ChangeDecision::Pending => i18n::msgid("Pending"),
+        ChangeDecision::Accepted => i18n::msgid("Accepted"),
+        ChangeDecision::Rejected => i18n::msgid("Rejected"),
+    }
+}
+
+fn refresh_diff_review_controls(doc: &EditorDoc, proposal: &PendingProposal) {
+    let (accepted, rejected, pending) = proposal.review.counts();
+    i18n::label_fmt(
+        &doc.diff_review_status,
+        "{accepted} accepted · {rejected} rejected · {pending} pending",
+        vec![
+            ("accepted".to_string(), accepted.to_string()),
+            ("rejected".to_string(), rejected.to_string()),
+            ("pending".to_string(), pending.to_string()),
+        ],
+    );
+    doc.diff_review_status
+        .set_visible(!proposal.review.changes.is_empty());
+    doc.diff_apply_approved.set_sensitive(accepted > 0);
+}
+
+/// Change one decision without writing the source. Choosing the active
+/// decision again returns the row to Pending; Apply approved remains a separate
+/// explicit document-write action.
+fn toggle_review_decision(doc: &Rc<EditorDoc>, tab_id: u64, index: usize, desired: ChangeDecision) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    if tab.id != tab_id {
+        return;
+    }
+    let updated = {
+        let mut slot = tab.proposal.borrow_mut();
+        let Some(pending) = slot.as_mut() else {
+            return;
+        };
+        let current = pending
+            .review
+            .changes
+            .get(index)
+            .map(|change| change.decision);
+        let next = if current == Some(desired) {
+            ChangeDecision::Pending
+        } else {
+            desired
+        };
+        if !pending.review.set_decision(index, next) {
+            return;
+        }
+        pending.clone()
+    };
+    render_diff(doc, &updated);
+}
+
+fn review_row(
+    doc: &Rc<EditorDoc>,
+    tab_id: u64,
+    index: usize,
+    change: &diff_review::ReviewChange,
+) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    row.set_margin_start(6);
+    row.set_margin_end(6);
+    row.set_margin_top(4);
+    row.set_margin_bottom(4);
+
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let title = gtk::Label::new(None);
+    i18n::label_fmt(
+        &title,
+        "Change {index}",
+        vec![("index".to_string(), (index + 1).to_string())],
+    );
+    title.set_xalign(0.0);
+    title.set_hexpand(true);
+    head.append(&title);
+    let state = gtk::Label::new(None);
+    i18n::label(&state, review_decision_msgid(change.decision));
+    state.add_css_class("dim-label");
+    head.append(&state);
+    row.append(&head);
+
+    let old = gtk::Label::new(Some(&format!("- {}", change.old.trim_end())));
+    old.set_xalign(0.0);
+    old.set_selectable(true);
+    old.set_wrap(true);
+    old.add_css_class("monospace");
+    old.add_css_class("error");
+    row.append(&old);
+    let new = gtk::Label::new(Some(&format!("+ {}", change.new.trim_end())));
+    new.set_xalign(0.0);
+    new.set_selectable(true);
+    new.set_wrap(true);
+    new.add_css_class("monospace");
+    new.add_css_class("success");
+    row.append(&new);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let accept = gtk::Button::new();
+    i18n::button(&accept, "Accept");
+    i18n::tooltip(&accept, "Accept this change; choose again to reset");
+    let reject = gtk::Button::new();
+    i18n::button(&reject, "Reject");
+    i18n::tooltip(&reject, "Reject this change; choose again to reset");
+    {
+        let doc = doc.clone();
+        accept.connect_clicked(move |_| {
+            toggle_review_decision(&doc, tab_id, index, ChangeDecision::Accepted);
+        });
+    }
+    {
+        let doc = doc.clone();
+        reject.connect_clicked(move |_| {
+            toggle_review_decision(&doc, tab_id, index, ChangeDecision::Rejected);
+        });
+    }
+    actions.append(&accept);
+    actions.append(&reject);
+    row.append(&actions);
+    row
+}
+
+/// Paint the proposal's granular changes and its validation report. The
+/// original line/word hunks remain available in plan and recorded-turn views;
+/// this surface exposes the independent decisions needed for a partial apply.
+fn render_diff(doc: &Rc<EditorDoc>, proposal: &PendingProposal) {
     while let Some(old) = doc.diff_rows.first_child() {
         doc.diff_rows.remove(&old);
     }
-    for hunk in &proposal.proposal.diff {
-        doc.diff_rows.append(&hunk_label(hunk));
+    if let Some(tab) = current_tab(doc) {
+        for (index, change) in proposal.review.changes.iter().enumerate() {
+            doc.diff_rows
+                .append(&review_row(doc, tab.id, index, change));
+        }
+    }
+    if proposal.review.changes.is_empty() {
+        let empty = gtk::Label::new(None);
+        i18n::label(&empty, "No changed passages");
+        empty.set_xalign(0.0);
+        empty.add_css_class("dim-label");
+        doc.diff_rows.append(&empty);
     }
     if let Some(report) = &proposal.proposal.contract_report {
         append_contract_report(&doc.diff_rows, report);
     }
+    refresh_diff_review_controls(doc, proposal);
 }
 
 /// Record one resolved turn on a document's thread (UX-07): the
@@ -5241,12 +5404,25 @@ fn record_turn(doc: &Rc<EditorDoc>, key: &str, turn: history::Turn) {
 /// closed tab — UX-F3: a switch no longer abandons; the proposal is
 /// the tab's and rides it).
 fn record_pending(doc: &Rc<EditorDoc>, pending: &PendingProposal, outcome: Outcome) {
+    record_pending_with_applied(doc, pending, outcome, None);
+}
+
+/// Record the original proposal and, for a granular partial apply, the exact
+/// subset that reached the document. Keeping both avoids turning a partial
+/// apply into a misleading whole-proposal acceptance.
+fn record_pending_with_applied(
+    doc: &Rc<EditorDoc>,
+    pending: &PendingProposal,
+    outcome: Outcome,
+    applied: Option<ai::EditProposal>,
+) {
     let mut turn = history::pending_turn(pending.scope, &pending.instruction, &pending.model);
     history::set_proposal(
         &mut turn,
         pending.proposal.clone(),
         (pending.start, pending.end),
     );
+    turn.applied_proposal = applied;
     history::resolve(&mut turn, outcome);
     record_turn(doc, &pending.thread_key, turn);
 }
@@ -5371,8 +5547,17 @@ fn record_plan_applied(doc: &Rc<EditorDoc>) {
 /// drop re-renders the panel from the state (hidden — the tab just went
 /// proposal-less).
 fn drop_proposal(doc: &Rc<EditorDoc>, tab: &Tab, outcome: Outcome) {
+    drop_proposal_with_applied(doc, tab, outcome, None);
+}
+
+fn drop_proposal_with_applied(
+    doc: &Rc<EditorDoc>,
+    tab: &Tab,
+    outcome: Outcome,
+    applied: Option<ai::EditProposal>,
+) {
     if let Some(pending) = tab.proposal.borrow_mut().take() {
-        record_pending(doc, &pending, outcome);
+        record_pending_with_applied(doc, &pending, outcome, applied);
     }
     let is_current = doc
         .notebook
@@ -5381,6 +5566,19 @@ fn drop_proposal(doc: &Rc<EditorDoc>, tab: &Tab, outcome: Outcome) {
     if is_current {
         render_current_proposal(doc);
     }
+}
+
+/// The captured selection is the review's source of truth. Character offsets
+/// are used on both sides; a later edit or selection cannot redirect a splice.
+fn proposal_source_matches(tab: &Tab, pending: &PendingProposal) -> bool {
+    let start = pending.start;
+    let end = pending.end;
+    let content = buffer_text(&tab.buffer);
+    let chars: Vec<char> = content.chars().collect();
+    if start > end || end > chars.len() {
+        return false;
+    }
+    chars[start..end].iter().collect::<String>() == pending.review.old
 }
 
 /// Accept: splice EXACTLY the captured range (the `proposalRange`
@@ -5395,8 +5593,8 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
         return;
     };
     let root_content = buffer_text(&tab.buffer);
-    if pending.end > tab.buffer.end_iter().offset() as usize {
-        eprintln!("[re-gestalt] editor: proposal range is stale — dropped, not spliced");
+    if !proposal_source_matches(&tab, &pending) {
+        eprintln!("[re-gestalt] editor: proposal source is stale — dropped, not spliced");
         drop_proposal(doc, &tab, Outcome::Unanswered);
         return;
     }
@@ -5428,6 +5626,73 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
         &buffer_text(&tab.buffer),
     );
     drop_proposal(doc, &tab, Outcome::Accepted);
+}
+
+/// Apply only the changes explicitly accepted in the granular review. One
+/// gated replacement keeps undo atomic; rejected and pending changes retain
+/// their original text. The history records both the original proposal and
+/// the actually applied subset when the result is partial.
+fn apply_approved_proposal(doc: &Rc<EditorDoc>) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let Some(pending) = tab.proposal.borrow().clone() else {
+        return;
+    };
+    if !proposal_source_matches(&tab, &pending) {
+        set_instruct_status(doc, "The source changed — review the proposal again", true);
+        drop_proposal(doc, &tab, Outcome::Unanswered);
+        return;
+    }
+    let (accepted, rejected, pending_changes) = pending.review.counts();
+    if accepted == 0 {
+        set_instruct_status(doc, "No changes approved", true);
+        return;
+    }
+    let approved = match pending.review.approved_replacement() {
+        Ok(replacement) => replacement,
+        Err(error) => {
+            set_instruct_status(doc, &error, true);
+            return;
+        }
+    };
+    if approved == pending.review.old {
+        set_instruct_status(doc, "Approved changes produce no document change", false);
+        return;
+    }
+    let partial = rejected > 0 || pending_changes > 0;
+    let applied = if partial {
+        let mut proposal = ai::proposal_from_replacement(&pending.review.old, approved.clone());
+        // The original contract report describes the full model proposal, not
+        // this subset. Do not present it as validation of the applied text.
+        proposal.contract_report = None;
+        Some(proposal)
+    } else {
+        None
+    };
+
+    let root_content = buffer_text(&tab.buffer);
+    doc.applying.set(true);
+    tab.snapshots.borrow_mut().gate(root_content.clone());
+    let mut start = tab.buffer.iter_at_offset(pending.start as i32);
+    let mut end = tab.buffer.iter_at_offset(pending.end as i32);
+    tab.buffer.delete(&mut start, &mut end);
+    let mut caret = tab.buffer.iter_at_offset(pending.start as i32);
+    tab.buffer.insert(&mut caret, &approved);
+    tab.buffer.place_cursor(&caret);
+    doc.applying.set(false);
+    record_graph_revision(
+        &tab,
+        pending.graph_parents.clone(),
+        &pending.instruction,
+        &root_content,
+        &buffer_text(&tab.buffer),
+    );
+    if partial {
+        drop_proposal_with_applied(doc, &tab, Outcome::PartiallyAccepted, applied);
+    } else {
+        drop_proposal(doc, &tab, Outcome::Accepted);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5678,6 +5943,7 @@ fn outcome_chip(w: &gtk::Label, outcome: history::Outcome) {
     match outcome {
         history::Outcome::Pending => w.set_text("\u{2026}"),
         history::Outcome::Accepted => i18n::label(w, "Accepted"),
+        history::Outcome::PartiallyAccepted => i18n::label(w, "Partially accepted"),
         history::Outcome::Rejected => i18n::label(w, "Rejected"),
         history::Outcome::Errored => i18n::label(w, "Errored"),
         history::Outcome::Unanswered => i18n::label(w, "Unanswered"),
@@ -5690,6 +5956,7 @@ fn outcome_text(outcome: history::Outcome) -> String {
     match outcome {
         history::Outcome::Pending => "\u{2026}".to_string(),
         history::Outcome::Accepted => i18n::msg("Accepted"),
+        history::Outcome::PartiallyAccepted => i18n::msg("Partially accepted"),
         history::Outcome::Rejected => i18n::msg("Rejected"),
         history::Outcome::Errored => i18n::msg("Errored"),
         history::Outcome::Unanswered => i18n::msg("Unanswered"),
@@ -5943,7 +6210,15 @@ fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn, tab_id: u64) {
             note.set_wrap(true);
             note.set_xalign(0.0);
             doc.thread_detail.append(&note);
-            if let Some(proposal) = &turn.proposal {
+            if turn.applied_proposal.is_some() {
+                let applied_note = gtk::Label::new(None);
+                i18n::label(&applied_note, "Applied subset — viewing only");
+                applied_note.set_wrap(true);
+                applied_note.set_xalign(0.0);
+                applied_note.add_css_class("dim-label");
+                doc.thread_detail.append(&applied_note);
+            }
+            if let Some(proposal) = turn.applied_proposal.as_ref().or(turn.proposal.as_ref()) {
                 for hunk in &proposal.diff {
                     doc.thread_detail.append(&hunk_label(hunk));
                 }
@@ -6541,6 +6816,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             propose_button: gtk::Button::new(),
             diff_panel: gtk::Box::new(gtk::Orientation::Vertical, 6),
             diff_rows: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            diff_apply_approved: gtk::Button::new(),
+            diff_review_status: gtk::Label::new(None),
             applying: Rc::new(Cell::new(false)),
             inflight: Rc::new(Cell::new(false)),
             instruct_round: Rc::new(Cell::new(None)),
@@ -7525,6 +7802,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         generation,
                         start,
                         end,
+                        source,
                         target,
                         instruction,
                         model,
@@ -7585,8 +7863,11 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                                 record_pending(&doc, &old, Outcome::Unanswered);
                             }
                             let thread_key = tab_history_key(&tab);
+                            let review =
+                                diff_review::DiffReview::new(&source, &proposal.replacement);
                             let pending = PendingProposal {
                                 proposal,
+                                review,
                                 start,
                                 end,
                                 instruction,
@@ -8291,6 +8572,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     generation,
                     start: sel_start,
                     end: sel_end,
+                    source: selection,
                     target,
                     instruction,
                     model,
@@ -8347,6 +8629,14 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // Enter in the instruction entry = the same propose (the
             // form submit — the scope router decides the contract).
             propose_for_enter(&doc_for_enter, &tx_for_enter, &chat_tx_for_enter, None);
+        });
+
+        // Granular approval is separate from the whole-proposal actions. No
+        // per-change button writes the buffer; Apply approved is the explicit
+        // write for the accepted subset.
+        let doc_for_apply_approved = doc.clone();
+        doc.diff_apply_approved.connect_clicked(move |_| {
+            apply_approved_proposal(&doc_for_apply_approved);
         });
 
         // Accept: splice EXACTLY the captured range (a later selection

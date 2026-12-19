@@ -195,14 +195,59 @@ msgstr "Önerilen değişiklik"
 msgid "Accept"
 msgstr "Kabul et"
 
-msgid "Accept (Alt+Y)"
-msgstr "Kabul et (Alt+Y)"
-
 msgid "Reject"
 msgstr "Reddet"
 
-msgid "Reject (Esc)"
-msgstr "Reddet (Esc)"
+msgid "Accept all"
+msgstr "Tümünü kabul et"
+
+msgid "Accept the complete proposal (Alt+Y)"
+msgstr "Tam öneriyi kabul et (Alt+Y)"
+
+msgid "Accept this change; choose again to reset"
+msgstr "Bu değişikliği kabul et; sıfırlamak için yeniden seç"
+
+msgid "Applied subset — viewing only"
+msgstr "Uygulanan alt küme — yalnızca görüntüleme"
+
+msgid "Apply approved"
+msgstr "Onaylananları uygula"
+
+msgid "Apply only changes accepted in the detailed review"
+msgstr "Ayrıntılı incelemede kabul edilen değişiklikleri uygula"
+
+msgid "Approved changes produce no document change"
+msgstr "Onaylanan değişiklikler belge değişikliği oluşturmuyor"
+
+msgid "Change {index}"
+msgstr "Değişiklik {index}"
+
+msgid "No changed passages"
+msgstr "Değişen bölüm yok"
+
+msgid "No changes approved"
+msgstr "Onaylanan değişiklik yok"
+
+msgid "Partially accepted"
+msgstr "Kısmen kabul edildi"
+
+msgid "Pending"
+msgstr "Beklemede"
+
+msgid "Reject all"
+msgstr "Tümünü reddet"
+
+msgid "Reject the complete proposal (Esc)"
+msgstr "Tam öneriyi reddet (Esc)"
+
+msgid "Reject this change; choose again to reset"
+msgstr "Bu değişikliği reddet; sıfırlamak için yeniden seç"
+
+msgid "The source changed — review the proposal again"
+msgstr "Kaynak değişti — Öneriyi yeniden incele"
+
+msgid "{accepted} accepted · {rejected} rejected · {pending} pending"
+msgstr "{accepted} kabul edildi · {rejected} reddedildi · {pending} beklemede"
 
 msgid "Describe the changes for the whole document…"
 msgstr "Tüm belge için değişiklikleri tanımlayın…"

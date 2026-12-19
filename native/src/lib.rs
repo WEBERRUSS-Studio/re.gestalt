@@ -33,6 +33,7 @@ pub mod capture;
 pub mod context;
 pub mod contracts;
 pub mod critique;
+pub mod diff_review;
 pub mod document_graph;
 pub mod editor;
 pub mod editor_win;

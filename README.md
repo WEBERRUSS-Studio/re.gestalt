@@ -140,6 +140,13 @@ inspected request boundary and shows the model's critique separately. Findings
 are review signals, not verified violations; neither scan nor critique writes
 the document or creates an edit proposal.
 
+The proposal diff also has a granular review: each changed passage can be
+accepted or rejected independently without writing the buffer. **Apply
+approved** writes only the accepted subset; pending and rejected passages keep
+their original text. **Accept all** remains the explicit whole-proposal action,
+and partial applies retain both the original proposal and the applied subset in
+history.
+
 The persistent document graph stores directed revision, variant and synthesis
 nodes in the application's XDG configuration directory. Explicit variant
 actions and accepted proposal/plan changes add nodes with stable parent
