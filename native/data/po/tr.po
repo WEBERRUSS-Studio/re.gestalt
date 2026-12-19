@@ -1031,3 +1031,66 @@ msgstr "Turnuva"
 msgid "Generate, compare, recombine and explicitly choose a variant"
 msgstr "Varyantları üret, karşılaştır, yeniden birleştir ve açıkça seç"
 
+msgid "Rhetoric"
+msgstr "Retorik"
+
+msgid "Rhetorical controls — five bipolar generation rules"
+msgstr "Retorik kontrolleri — beş bipolar üretim kuralı"
+
+msgid "Rhetorical controls"
+msgstr "Retorik kontrolleri"
+
+msgid "Each non-zero value becomes a generation rule; zero is neutral."
+msgstr "Sıfırdan farklı her değer bir üretim kuralına dönüşür; sıfır nötrdür."
+
+msgid "Directness"
+msgstr "Doğrudanlık"
+
+msgid "Concreteness"
+msgstr "Somutluk"
+
+msgid "Confidence"
+msgstr "Özgüven"
+
+msgid "Emotionality"
+msgstr "Duygusallık"
+
+msgid "Cooperativeness"
+msgstr "İşbirlikçilik"
+
+msgid "Indirect"
+msgstr "Dolaylı"
+
+msgid "Direct"
+msgstr "Doğrudan"
+
+msgid "Abstract"
+msgstr "Soyut"
+
+msgid "Concrete"
+msgstr "Somut"
+
+msgid "Cautious"
+msgstr "İhtiyatlı"
+
+msgid "Assertive"
+msgstr "Kesin"
+
+msgid "Factual"
+msgstr "Gerçekçi"
+
+msgid "Emotional"
+msgstr "Duygusal"
+
+msgid "Confrontational"
+msgstr "Yüzleştirici"
+
+msgid "Cooperative"
+msgstr "İşbirlikçi"
+
+msgid "Negative to positive rhetorical value"
+msgstr "Retorik değeri negatiften pozitife"
+
+msgid "Reset rhetorical controls"
+msgstr "Retorik kontrollerini sıfırla"
+

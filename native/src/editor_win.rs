@@ -177,6 +177,8 @@ fn round_selections(doc: &EditorDoc, tab_id: u64) -> PromptSelections {
         sel.presentation_preset = Some(preset.prompt.to_string());
     }
     crate::profiles::round_style(doc.textart.get(), doc.tone.get(), &mut sel);
+    let rhetorical = *doc.rhetorical.borrow();
+    sel.rhetorical = (!rhetorical.is_neutral()).then_some(rhetorical);
     sel
 }
 
@@ -854,6 +856,9 @@ pub struct EditorDoc {
     /// The thinking controls' state (AW-04): the rounds read it when
     /// they build their `PromptSelections`.
     thinking: Rc<RefCell<ThinkingUiState>>,
+    /// The five bipolar rhetorical dimensions (AW-B08). Session state:
+    /// each round reads a copy when it builds its `PromptSelections`.
+    rhetorical: Rc<RefCell<crate::rhetoric::RhetoricalControls>>,
     /// The sampling preset index (AW-05): index into
     /// `sampling::SAMPLING_PRESETS` (0 = `Default` = no overrides).
     /// The rounds read it with the thinking state at send time.
@@ -2955,6 +2960,131 @@ fn build_variant_ui(doc: &Rc<EditorDoc>) {
         });
     }
     render_variant_ui(doc);
+}
+
+/// The five bipolar rhetorical controls (AW-B08). The popover owns only
+/// widgets and the session values; `round_selections` remains the single
+/// route by which those values reach every editor request shape.
+fn build_rhetoric_ui(doc: &Rc<EditorDoc>) -> gtk::MenuButton {
+    use crate::rhetoric::{RhetoricalControls, RhetoricalDimension};
+
+    let button = gtk::MenuButton::new();
+    button.set_label(&i18n::msg("Rhetoric"));
+    i18n::tooltip(
+        &button,
+        "Rhetorical controls — five bipolar generation rules",
+    );
+    let popover = gtk::Popover::new();
+    popover.set_has_arrow(true);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    content.set_margin_top(10);
+    content.set_margin_bottom(10);
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+
+    let heading = gtk::Label::new(None);
+    i18n::label(&heading, "Rhetorical controls");
+    heading.add_css_class("heading");
+    heading.set_halign(gtk::Align::Start);
+    content.append(&heading);
+    let explanation = gtk::Label::new(None);
+    i18n::label(
+        &explanation,
+        "Each non-zero value becomes a generation rule; zero is neutral.",
+    );
+    explanation.set_wrap(true);
+    explanation.set_xalign(0.0);
+    explanation.add_css_class("dim-label");
+    content.append(&explanation);
+
+    // These call-site literals are extraction markers. The dimension and
+    // pole methods in the pure core provide the stable identifiers, while
+    // xgettext still sees every user-facing msgid in editor_win.rs.
+    let dimension_labels = [
+        i18n::msgid("Directness"),
+        i18n::msgid("Concreteness"),
+        i18n::msgid("Confidence"),
+        i18n::msgid("Emotionality"),
+        i18n::msgid("Cooperativeness"),
+    ];
+    let pole_labels = [
+        i18n::msgid("Indirect"),
+        i18n::msgid("Direct"),
+        i18n::msgid("Abstract"),
+        i18n::msgid("Concrete"),
+        i18n::msgid("Cautious"),
+        i18n::msgid("Assertive"),
+        i18n::msgid("Factual"),
+        i18n::msgid("Emotional"),
+        i18n::msgid("Confrontational"),
+        i18n::msgid("Cooperative"),
+    ];
+    let scales: Rc<RefCell<Vec<(RhetoricalDimension, gtk::Scale)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+
+    for (index, dimension) in RhetoricalDimension::ALL.into_iter().enumerate() {
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let title = gtk::Label::new(None);
+        i18n::label(&title, dimension_labels[index]);
+        title.set_halign(gtk::Align::Start);
+        title.set_hexpand(true);
+        title_row.append(&title);
+        let value = doc.rhetorical.borrow().value(dimension);
+        let value_label = gtk::Label::new(Some(&value.to_string()));
+        value_label.set_halign(gtk::Align::End);
+        title_row.append(&value_label);
+        row.append(&title_row);
+
+        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, -100.0, 100.0, 1.0);
+        scale.set_value(f64::from(value));
+        scale.set_draw_value(false);
+        scale.set_digits(0);
+        scale.set_hexpand(true);
+        i18n::tooltip(&scale, "Negative to positive rhetorical value");
+        {
+            let state = doc.rhetorical.clone();
+            let value_label = value_label.clone();
+            scale.connect_value_changed(move |scale| {
+                let value = scale.value() as i32;
+                state.borrow_mut().set(dimension, value);
+                value_label.set_text(&value.to_string());
+            });
+        }
+        row.append(&scale);
+
+        let poles = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let negative = gtk::Label::new(None);
+        i18n::label(&negative, pole_labels[index * 2]);
+        negative.set_xalign(0.0);
+        negative.set_hexpand(true);
+        poles.append(&negative);
+        let positive = gtk::Label::new(None);
+        i18n::label(&positive, pole_labels[index * 2 + 1]);
+        positive.set_xalign(1.0);
+        poles.append(&positive);
+        row.append(&poles);
+        content.append(&row);
+        scales.borrow_mut().push((dimension, scale));
+    }
+
+    let reset = gtk::Button::new();
+    i18n::button(&reset, "Reset rhetorical controls");
+    reset.set_halign(gtk::Align::End);
+    {
+        let state = doc.rhetorical.clone();
+        let scales = scales.clone();
+        reset.connect_clicked(move |_| {
+            for (_, scale) in scales.borrow().iter() {
+                scale.set_value(0.0);
+            }
+            *state.borrow_mut() = RhetoricalControls::default();
+        });
+    }
+    content.append(&reset);
+    popover.set_child(Some(&content));
+    button.set_popover(Some(&popover));
+    button
 }
 
 /// Insert a stashed fragment into the explicit current draft at its caret.
@@ -5646,6 +5776,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             autosave_scheduled: Rc::new(Cell::new(false)),
             recovery_offered: Rc::new(Cell::new(false)),
             thinking: Rc::new(RefCell::new(ThinkingUiState::default())),
+            rhetorical: Rc::new(RefCell::new(crate::rhetoric::RhetoricalControls::default())),
             sampling: Rc::new(Cell::new(0)),
             presentation: Rc::new(Cell::new(0)),
             textart: Rc::new(Cell::new(0)),
@@ -6294,6 +6425,12 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         contract_popover.set_child(Some(&contract_box));
         contract_button.set_popover(Some(&contract_popover));
         header.pack_end(&contract_button);
+
+        // AW-B08 reads the five session values in round_selections for edit,
+        // plan, chat, variant and tournament rounds. The assistant transport
+        // keeps its existing selections and is intentionally not changed.
+        let rhetoric_button = build_rhetoric_ui(&doc);
+        header.pack_end(&rhetoric_button);
 
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);

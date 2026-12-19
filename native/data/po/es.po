@@ -1031,3 +1031,66 @@ msgstr "Torneo"
 msgid "Generate, compare, recombine and explicitly choose a variant"
 msgstr "Generar, comparar, recombinar y elegir explícitamente una variante"
 
+msgid "Rhetoric"
+msgstr "Retórica"
+
+msgid "Rhetorical controls — five bipolar generation rules"
+msgstr "Controles retóricos — cinco reglas de generación bipolares"
+
+msgid "Rhetorical controls"
+msgstr "Controles retóricos"
+
+msgid "Each non-zero value becomes a generation rule; zero is neutral."
+msgstr "Cada valor distinto de cero se convierte en una regla de generación; cero es neutral."
+
+msgid "Directness"
+msgstr "Directividad"
+
+msgid "Concreteness"
+msgstr "Concretitud"
+
+msgid "Confidence"
+msgstr "Confianza"
+
+msgid "Emotionality"
+msgstr "Emotionalidad"
+
+msgid "Cooperativeness"
+msgstr "Cooperatividad"
+
+msgid "Indirect"
+msgstr "Indirecto"
+
+msgid "Direct"
+msgstr "Directo"
+
+msgid "Abstract"
+msgstr "Abstracto"
+
+msgid "Concrete"
+msgstr "Concreto"
+
+msgid "Cautious"
+msgstr "Cauteloso"
+
+msgid "Assertive"
+msgstr "Afirmativo"
+
+msgid "Factual"
+msgstr "Factual"
+
+msgid "Emotional"
+msgstr "Emocional"
+
+msgid "Confrontational"
+msgstr "Confrontacional"
+
+msgid "Cooperative"
+msgstr "Cooperativo"
+
+msgid "Negative to positive rhetorical value"
+msgstr "Valor retórico de negativo a positivo"
+
+msgid "Reset rhetorical controls"
+msgstr "Restablecer controles retóricos"
+

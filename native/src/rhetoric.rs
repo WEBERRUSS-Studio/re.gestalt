@@ -38,6 +38,17 @@ impl RhetoricalDimension {
         }
     }
 
+    /// English msgid used by the widget boundary for the dimension label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Directness => "Directness",
+            Self::Concreteness => "Concreteness",
+            Self::Confidence => "Confidence",
+            Self::Emotionality => "Emotionality",
+            Self::Cooperativeness => "Cooperativeness",
+        }
+    }
+
     /// The two poles in storage order: negative value first, positive second.
     pub fn poles(self) -> (&'static str, &'static str) {
         match self {
@@ -92,6 +103,18 @@ impl RhetoricalControls {
             .all(|dimension| self.value(*dimension) == 0)
     }
 
+    /// The explicit strength band used in the generated rule. Keeping this
+    /// visible makes a small correction different from a strong stylistic
+    /// intervention instead of treating every non-zero value alike.
+    pub fn strength(value: i32) -> &'static str {
+        match value.unsigned_abs() {
+            0 => "Neutral",
+            1..=33 => "Weak",
+            34..=66 => "Moderate",
+            _ => "Strong",
+        }
+    }
+
     /// Translate the current values into generation rules. Neutral dimensions
     /// are omitted, so `Some(RhetoricalControls::default())` is also a no-op.
     pub fn instructions(&self) -> Vec<String> {
@@ -131,7 +154,12 @@ impl RhetoricalControls {
                 }
                 (_, std::cmp::Ordering::Equal) => continue,
             };
-            rules.push(rule.to_string());
+            rules.push(format!(
+                "{} {} rule: {}",
+                Self::strength(value),
+                dimension.id(),
+                rule
+            ));
         }
         rules
     }
@@ -190,6 +218,25 @@ mod tests {
         assert!(rules[0].contains("direct"));
         assert!(rules[1].contains("abstract"));
         assert!(rules[2].contains("confidently"));
+    }
+
+    #[test]
+    fn strength_changes_the_rule_without_changing_neutrality() {
+        let mut controls = RhetoricalControls::default();
+        controls.set(RhetoricalDimension::Directness, -1);
+        let weak = controls.instructions();
+        controls.set(RhetoricalDimension::Directness, -50);
+        let moderate = controls.instructions();
+        controls.set(RhetoricalDimension::Directness, -100);
+        let strong = controls.instructions();
+        assert!(weak[0].starts_with("Weak directness rule:"));
+        assert!(moderate[0].starts_with("Moderate directness rule:"));
+        assert!(strong[0].starts_with("Strong directness rule:"));
+        assert_ne!(weak, moderate);
+        assert_ne!(moderate, strong);
+        controls.set(RhetoricalDimension::Directness, 0);
+        assert!(controls.instructions().is_empty());
+        assert_eq!(RhetoricalControls::strength(i32::MIN), "Strong");
     }
 
     #[test]
