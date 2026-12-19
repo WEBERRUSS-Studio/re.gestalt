@@ -31,6 +31,7 @@ pub mod ai;
 pub mod autostart;
 pub mod capture;
 pub mod contracts;
+pub mod document_graph;
 pub mod editor;
 pub mod editor_win;
 pub mod history;
