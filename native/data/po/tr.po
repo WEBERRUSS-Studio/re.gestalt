@@ -1178,6 +1178,12 @@ msgstr "Yapısal Editör"
 msgid "Suggested replacement: {replacement}"
 msgstr "Önerilen yerine koyma: {replacement}"
 
+msgid "The request snapshot changed — try again"
+msgstr "İstek anlık görüntüsü değişti — tekrar dene"
+
+msgid "The selection changed — scan again"
+msgstr "Seçim değişti — yeniden tara"
+
 msgid "The source changed — scan again"
 msgstr "Kaynak metin değişti — yeniden tara"
 

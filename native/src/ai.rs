@@ -1578,11 +1578,10 @@ pub async fn send_critique_with_inspector(
     config: &AIConfig,
     sel: &PromptSelections,
     role: critique::CritiqueRole,
-    textart_instruction: &str,
     source: &str,
     inspector: Option<RequestInspector>,
 ) -> Result<String, String> {
-    let messages: Vec<ChatMessage> = critique::messages(sel, role, textart_instruction, source)
+    let messages: Vec<ChatMessage> = critique::messages(sel, role, source)
         .into_iter()
         .map(|(role, content)| ChatMessage { role, content })
         .collect();

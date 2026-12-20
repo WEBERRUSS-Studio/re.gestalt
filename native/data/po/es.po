@@ -1178,6 +1178,12 @@ msgstr "Editor estructural"
 msgid "Suggested replacement: {replacement}"
 msgstr "Reemplazo sugerido: {replacement}"
 
+msgid "The request snapshot changed — try again"
+msgstr "La instantánea de la solicitud cambió — inténtalo de nuevo"
+
+msgid "The selection changed — scan again"
+msgstr "La selección cambió — analiza de nuevo"
+
 msgid "The source changed — scan again"
 msgstr "El texto fuente cambió — analiza de nuevo"
 

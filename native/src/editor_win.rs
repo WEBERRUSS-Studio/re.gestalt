@@ -1028,16 +1028,6 @@ pub struct EditorDoc {
     recovery_offered: Rc<Cell<bool>>,
 }
 
-/// The exact source identity of one critique request. A result is report data
-/// for this snapshot only; editing the document or changing its selection
-/// invalidates the result instead of painting a report for different text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CritiqueRequestSnapshot {
-    document: String,
-    start: usize,
-    end: usize,
-}
-
 /// One open document: the per-tab surface and save state. The
 /// dirty marker and the save-target memory are PER TAB — switching tabs
 /// never loses them, closing a tab runs its own discard guard.
@@ -1089,7 +1079,7 @@ struct Tab {
     critique_findings: RefCell<Vec<critique::Finding>>,
     critique_answer: RefCell<String>,
     critique_scan_done: Cell<bool>,
-    critique_request: RefCell<Option<CritiqueRequestSnapshot>>,
+    critique_request: RefCell<Option<critique::CritiqueRequestSnapshot>>,
 }
 
 /// The UI half of one inspector round. The AI task owns the matching
@@ -2464,6 +2454,13 @@ fn render_critique_for_tab(doc: &EditorDoc, tab: Option<&Tab>) {
         .set_text(&critique_report_text(tab));
 }
 
+fn critique_state_present(tab: &Tab) -> bool {
+    !tab.critique_findings.borrow().is_empty()
+        || !tab.critique_answer.borrow().is_empty()
+        || tab.critique_scan_done.get()
+        || tab.critique_request.borrow().is_some()
+}
+
 fn clear_critique_state(doc: &Rc<EditorDoc>, tab: &Tab) {
     clear_critique_tags(tab);
     tab.critique_findings.borrow_mut().clear();
@@ -2475,10 +2472,23 @@ fn clear_critique_state(doc: &Rc<EditorDoc>, tab: &Tab) {
     }
 }
 
+fn editor_ai_busy(doc: &EditorDoc) -> bool {
+    doc.inflight.get() || doc.plan_busy.get() || doc.tournament_busy.get()
+}
+
 fn refresh_critique_controls(doc: &EditorDoc) {
-    let busy = doc.inflight.get() || doc.plan_busy.get() || doc.tournament_busy.get();
+    let busy = editor_ai_busy(doc);
     doc.critique_ui.scan.set_sensitive(!busy);
     doc.critique_ui.ask.set_sensitive(!busy);
+}
+
+/// Every editor AI flow shares one busy state. Refresh all surfaces together
+/// so a tournament or plan round cannot leave Critique/variants clickable.
+fn refresh_ai_controls(doc: &EditorDoc) {
+    refresh_critique_controls(doc);
+    refresh_variant_busy_state(doc);
+    refresh_tournament_controls(doc);
+    refresh_plan_busy_controls(doc);
 }
 
 /// The source is a spanning selection when one exists, otherwise the whole
@@ -2501,7 +2511,7 @@ fn critique_source_range(tab: &Tab) -> Option<(usize, usize, String)> {
 }
 
 fn run_critique_scan(doc: &Rc<EditorDoc>) {
-    if doc.inflight.get() || doc.plan_busy.get() || doc.tournament_busy.get() {
+    if editor_ai_busy(doc) {
         return;
     }
     let Some(tab) = current_tab(doc) else {
@@ -2511,7 +2521,13 @@ fn run_critique_scan(doc: &Rc<EditorDoc>) {
         set_critique_status(doc, "The source changed — scan again", true);
         return;
     };
-    let taboo = profiles::list_taboo().unwrap_or_default();
+    let taboo = match profiles::list_taboo() {
+        Ok(entries) => entries,
+        Err(error) => {
+            set_critique_status(doc, &error, true);
+            return;
+        }
+    };
     let mut findings = critique::finding_report(&source, &taboo);
     for finding in &mut findings {
         finding.start += base;
@@ -2529,8 +2545,36 @@ fn run_critique_scan(doc: &Rc<EditorDoc>) {
     }
 }
 
+fn current_critique_role(doc: &EditorDoc) -> CritiqueRole {
+    CritiqueRole::ALL
+        .get(doc.critique_role.get())
+        .copied()
+        .unwrap_or(CritiqueRole::SkepticalReader)
+}
+
+fn critique_request_context(
+    doc: &EditorDoc,
+    tab: &Tab,
+    start: usize,
+    end: usize,
+    content: &str,
+) -> Result<(String, PromptSelections), String> {
+    let tags = context_tags_from_buffer(&tab.buffer);
+    let (source, freeze) = if start == 0 && end == content.chars().count() {
+        let projected = tags.project(content)?;
+        (projected.text, projected.freeze)
+    } else {
+        let projected =
+            tags.project_selection(content, crate::context::TextSpan::new(start, end))?;
+        (projected.selection, projected.freeze)
+    };
+    let mut selections = round_selections(doc, tab.id);
+    selections.freeze = freeze;
+    Ok((source, selections))
+}
+
 fn run_critique_request(doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<CritiqueMsg>) {
-    if doc.inflight.get() || doc.plan_busy.get() || doc.tournament_busy.get() {
+    if editor_ai_busy(doc) {
         return;
     }
     let Some(tab) = current_tab(doc) else {
@@ -2541,44 +2585,29 @@ fn run_critique_request(doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<Critiq
         return;
     };
     let content = buffer_text(&tab.buffer);
-    let tags = context_tags_from_buffer(&tab.buffer);
-    let (source, freeze) = if start == 0 && end == content.chars().count() {
-        match tags.project(&content) {
-            Ok(projected) => (projected.text, projected.freeze),
-            Err(error) => {
-                set_critique_status(doc, &error, true);
-                return;
-            }
-        }
-    } else {
-        match tags.project_selection(&content, crate::context::TextSpan::new(start, end)) {
-            Ok(projected) => (projected.selection, projected.freeze),
-            Err(error) => {
-                set_critique_status(doc, &error, true);
-                return;
-            }
+    let (source, selections) = match critique_request_context(doc, &tab, start, end, &content) {
+        Ok(context) => context,
+        Err(error) => {
+            set_critique_status(doc, &error, true);
+            return;
         }
     };
-    let role = CritiqueRole::ALL
-        .get(doc.critique_role.get())
-        .copied()
-        .unwrap_or(CritiqueRole::SkepticalReader);
-    let mut selections = round_selections(doc, tab.id);
-    selections.freeze = freeze;
-    let textart_instruction = selections.textart.clone().unwrap_or_default();
+    let role = current_critique_role(doc);
     let instruction = format!("Critique — {}", role.name());
     let config = crate::settings::Store::open().ai_config();
     let model = config.model.clone();
     let target = TabTarget::new(&tab);
     clear_critique_state(doc, &tab);
-    *tab.critique_request.borrow_mut() = Some(CritiqueRequestSnapshot {
+    *tab.critique_request.borrow_mut() = Some(critique::CritiqueRequestSnapshot {
         document: content.clone(),
         start,
         end,
+        role,
+        selections: selections.clone(),
+        model: model.clone(),
     });
     doc.inflight.set(true);
-    refresh_critique_controls(doc);
-    refresh_variant_busy_state(doc);
+    refresh_ai_controls(doc);
     set_critique_status(doc, "Asking the critic…", false);
     let inspector = begin_request_round(doc, &tab);
     let generation = tab.request_generation.get();
@@ -2588,15 +2617,8 @@ fn run_critique_request(doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<Critiq
     }));
     let tx = tx.clone();
     relm4::spawn(async move {
-        let outcome = ai::send_critique_with_inspector(
-            &config,
-            &selections,
-            role,
-            &textart_instruction,
-            &source,
-            inspector,
-        )
-        .await;
+        let outcome =
+            ai::send_critique_with_inspector(&config, &selections, role, &source, inspector).await;
         let _ = tx.send(CritiqueMsg {
             outcome,
             generation,
@@ -2628,7 +2650,7 @@ fn handle_critique_result(doc: &Rc<EditorDoc>, msg: CritiqueMsg) {
         doc.inflight.set(false);
         doc.propose_button.set_sensitive(true);
         refresh_current_instruct_bar_state(doc);
-        refresh_critique_controls(doc);
+        refresh_ai_controls(doc);
     }
     if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
         if current_round && current_target {
@@ -2644,17 +2666,33 @@ fn handle_critique_result(doc: &Rc<EditorDoc>, msg: CritiqueMsg) {
         eprintln!("[re-gestalt] editor: critique result for a closed tab");
         return;
     };
-    let snapshot_matches = {
-        let snapshot = tab.critique_request.borrow_mut().take();
-        snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.document == buffer_text(&tab.buffer)
-                && critique_source_range(&tab)
-                    .is_some_and(|(start, end, _)| start == snapshot.start && end == snapshot.end)
-        })
-    };
+    let snapshot = tab.critique_request.borrow().clone();
+    let snapshot_matches = snapshot.as_ref().is_some_and(|snapshot| {
+        let content = buffer_text(&tab.buffer);
+        if snapshot.document != content
+            || !critique_source_range(&tab)
+                .is_some_and(|(start, end, _)| start == snapshot.start && end == snapshot.end)
+        {
+            return false;
+        }
+        let current_role = current_critique_role(doc);
+        let current_model = crate::settings::Store::open().ai_config().model;
+        match critique_request_context(doc, &tab, snapshot.start, snapshot.end, &content) {
+            Ok((_, current_selections)) => snapshot.matches(
+                &content,
+                snapshot.start,
+                snapshot.end,
+                current_role,
+                &current_selections,
+                &current_model,
+            ),
+            Err(_) => false,
+        }
+    });
+    tab.critique_request.borrow_mut().take();
     if !snapshot_matches {
         if current_target {
-            set_critique_status(doc, "The source changed — try again", true);
+            set_critique_status(doc, "The request snapshot changed — try again", true);
         }
         return;
     }
@@ -3208,7 +3246,15 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
     // intent — the panel reveals itself so the bar is reachable.
     let doc_for_sel = doc.clone();
     let page_for_sel = tab.page.clone();
+    let tab_for_sel = tab.clone();
     tab.buffer.connect_has_selection_notify(move |buffer| {
+        if critique_state_present(&tab_for_sel) {
+            clear_critique_state(&doc_for_sel, &tab_for_sel);
+            let page_num = doc_for_sel.notebook.page_num(&tab_for_sel.page);
+            if page_num == doc_for_sel.notebook.current_page() {
+                set_critique_status(&doc_for_sel, "The selection changed — scan again", true);
+            }
+        }
         let has = buffer
             .selection_bounds()
             .is_some_and(|(s, e)| e.offset() > s.offset());
@@ -3335,7 +3381,7 @@ fn selected_variant_id(doc: &EditorDoc) -> Option<u64> {
 }
 
 fn refresh_variant_busy_state(doc: &EditorDoc) {
-    let busy = doc.inflight.get() || doc.plan_busy.get();
+    let busy = editor_ai_busy(doc);
     doc.variant_ui.generate.set_sensitive(!busy);
     doc.variant_ui
         .branch
@@ -4009,7 +4055,7 @@ fn refresh_intent_menu_state(doc: &EditorDoc, has_selection: bool) {
     let question = doc.question_toggle.is_active();
     doc.intent_button.set_visible(has_selection && !question);
     doc.intent_button
-        .set_sensitive(has_selection && !question && !doc.inflight.get());
+        .set_sensitive(has_selection && !question && !editor_ai_busy(doc));
 }
 
 fn refresh_instruct_bar_state(doc: &EditorDoc, has_selection: bool) {
@@ -4142,13 +4188,12 @@ fn tournament_source(tab: &Tab) -> Option<(usize, usize, String, history::Scope)
 
 fn refresh_tournament_controls(doc: &EditorDoc) {
     let session = doc.tournament_state.borrow().clone();
+    let busy = editor_ai_busy(doc);
     match session.as_ref() {
         Some(session) => doc
             .tournament_ui
-            .refresh_controls(Some(&session.tournament), doc.tournament_busy.get()),
-        None => doc
-            .tournament_ui
-            .refresh_controls(None, doc.tournament_busy.get()),
+            .refresh_controls(Some(&session.tournament), busy),
+        None => doc.tournament_ui.refresh_controls(None, busy),
     }
 }
 
@@ -4207,11 +4252,11 @@ fn clear_tournament(doc: &Rc<EditorDoc>) {
     }
     doc.tournament_state.borrow_mut().take();
     doc.tournament_ui.clear();
-    refresh_tournament_controls(doc);
+    refresh_ai_controls(doc);
 }
 
 fn start_tournament_generation(doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<TournamentMsg>) {
-    if doc.tournament_busy.get() || doc.inflight.get() || doc.plan_busy.get() {
+    if editor_ai_busy(doc) {
         return;
     }
     if doc.tournament_state.borrow().is_some() {
@@ -4239,7 +4284,7 @@ fn start_tournament_generation(doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender
         generation,
     }));
     doc.tournament_busy.set(true);
-    refresh_tournament_controls(doc);
+    refresh_ai_controls(doc);
     doc.tournament_ui
         .set_status("Generating distinct variants…", false);
     let tx = tx.clone();
@@ -4269,7 +4314,7 @@ fn start_tournament_recombination(
     doc: &Rc<EditorDoc>,
     tx: &std::sync::mpsc::Sender<TournamentMsg>,
 ) {
-    if doc.tournament_busy.get() || doc.inflight.get() || doc.plan_busy.get() {
+    if editor_ai_busy(doc) {
         return;
     }
     let session = doc.tournament_state.borrow().clone();
@@ -4292,7 +4337,7 @@ fn start_tournament_recombination(
         generation,
     }));
     doc.tournament_busy.set(true);
-    refresh_tournament_controls(doc);
+    refresh_ai_controls(doc);
     doc.tournament_ui
         .set_status("Recombining the best two variants…", false);
     let tx = tx.clone();
@@ -4335,7 +4380,7 @@ fn handle_tournament_result(doc: &Rc<EditorDoc>, msg: TournamentMsg) {
     finish_request_round(doc, &msg.target, msg.generation);
     if route.complete_round {
         doc.tournament_busy.set(false);
-        refresh_tournament_controls(doc);
+        refresh_ai_controls(doc);
     }
     if !route.complete_round || !route.land_on_current_tab {
         return;
@@ -5476,7 +5521,7 @@ fn occurrence_snippet(document: &str, offset: usize) -> String {
 
 /// Update only the controls whose sensitivity depends on the active round.
 fn refresh_plan_busy_controls(doc: &EditorDoc) {
-    let busy = doc.plan_busy.get();
+    let busy = editor_ai_busy(doc);
     let unique = doc
         .plan_edits
         .borrow()
@@ -7497,6 +7542,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         doc.inflight.set(false);
                         doc.propose_button.set_sensitive(true);
                         refresh_current_instruct_bar_state(&doc);
+                        refresh_ai_controls(&doc);
                         if current_target {
                             doc.instruct_preview.set_visible(false);
                         }
@@ -7625,6 +7671,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         doc.inflight.set(false);
                         doc.propose_button.set_sensitive(true);
                         refresh_current_instruct_bar_state(&doc);
+                        refresh_ai_controls(&doc);
                         if current_target {
                             doc.instruct_preview.set_visible(false);
                         }
@@ -7752,7 +7799,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         doc.inflight.set(false);
                         doc.propose_button.set_sensitive(true);
                         refresh_current_instruct_bar_state(&doc);
-                        refresh_variant_busy_state(&doc);
+                        refresh_ai_controls(&doc);
                     }
                     if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
                         if current_round && current_target {
@@ -7835,7 +7882,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         // Both paths use the same exact-request inspector and append nodes.
         let run_variants =
             move |doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<VariantMsg>, branch: bool| {
-                if doc.inflight.get() || doc.plan_busy.get() {
+                if editor_ai_busy(doc) {
                     return;
                 }
                 let Some(tab) = current_tab(doc) else {
@@ -7882,7 +7929,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 doc.inflight.set(true);
                 doc.propose_button.set_sensitive(false);
                 set_variant_status(doc, "Asking the AI\u{2026}", false);
-                refresh_variant_busy_state(doc);
+                refresh_ai_controls(doc);
                 let inspector = begin_request_round(doc, &tab);
                 let generation = tab.request_generation.get();
                 doc.instruct_round.set(Some(RequestRound {
@@ -8040,7 +8087,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                             tx: &std::sync::mpsc::Sender<ProposeMsg>,
                             chat_tx: &std::sync::mpsc::Sender<ChatMsg>,
                             contract_override: Option<usize>| {
-            if doc.inflight.get() || doc.plan_busy.get() || doc.tournament_busy.get() {
+            if editor_ai_busy(doc) {
                 return; // one round at a time across all editor AI flows
             }
             let instruction = doc.instruct_entry.text().trim().to_string();
@@ -8110,6 +8157,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 doc.inflight.set(true);
                 doc.propose_button.set_sensitive(false);
                 refresh_instruct_bar_state(doc, current_has_selection(doc));
+                refresh_ai_controls(doc);
                 set_instruct_status(doc, "Asking the AI\u{2026}", false);
                 doc.instruct_preview.clear();
                 doc.instruct_preview.set_visible(false);
@@ -8204,6 +8252,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             doc.inflight.set(true);
             doc.propose_button.set_sensitive(false);
             refresh_instruct_bar_state(doc, current_has_selection(doc));
+            refresh_ai_controls(doc);
             set_instruct_status(doc, "Asking the AI\u{2026}", false);
             doc.instruct_preview.clear();
             doc.instruct_preview.set_visible(false);
@@ -8376,8 +8425,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     finish_request_round(&doc, &target, generation);
                     if current_round {
                         doc.plan_busy.set(false);
-                        refresh_plan_busy_controls(&doc);
-                        refresh_variant_busy_state(&doc);
+                        refresh_ai_controls(&doc);
                         if current_target {
                             doc.plan_preview.set_visible(false);
                         }
@@ -8474,7 +8522,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
 
         let pdelta_for_run = pdelta_tx.clone();
         let run_plan = move |doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<PlanMsg>| {
-            if doc.plan_busy.get() || doc.inflight.get() || doc.tournament_busy.get() {
+            if editor_ai_busy(doc) {
                 return; // one round at a time across all editor AI flows
             }
             let instruction = doc.plan_input.text().trim().to_string();
@@ -8496,7 +8544,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             };
             doc.plan_busy.set(true);
             doc.plan_run.set_sensitive(false);
-            refresh_variant_busy_state(doc);
+            refresh_ai_controls(doc);
             set_plan_status(doc, "Asking the AI\u{2026}", false);
             doc.plan_preview.clear();
             doc.plan_preview.set_visible(false);

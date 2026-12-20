@@ -1178,6 +1178,12 @@ msgstr "Struktureller Lektor"
 msgid "Suggested replacement: {replacement}"
 msgstr "Vorgeschlagener Ersatz: {replacement}"
 
+msgid "The request snapshot changed — try again"
+msgstr "Der Request-Snapshot hat sich geändert — erneut versuchen"
+
+msgid "The selection changed — scan again"
+msgstr "Die Auswahl hat sich geändert — erneut scannen"
+
 msgid "The source changed — scan again"
 msgstr "Der Quelltext hat sich geändert — erneut scannen"
 
