@@ -138,13 +138,34 @@ impl ContextTags {
         text: &str,
         selection: TextSpan,
     ) -> Result<SelectionProjection, String> {
+        self.project_selection_impl(text, selection, true)
+    }
+
+    /// Project a read-only analysis selection. Unlike an edit, an analysis
+    /// does not splice the selection back into the document, so excluded
+    /// passages may be removed from the request instead of making the whole
+    /// analysis fail. The original range remains the identity of the capture.
+    pub fn project_analysis_selection(
+        &self,
+        text: &str,
+        selection: TextSpan,
+    ) -> Result<SelectionProjection, String> {
+        self.project_selection_impl(text, selection, false)
+    }
+
+    fn project_selection_impl(
+        &self,
+        text: &str,
+        selection: TextSpan,
+        reject_excluded: bool,
+    ) -> Result<SelectionProjection, String> {
         let char_len = text.chars().count();
         self.validate(char_len)?;
         if !selection.valid_for(char_len) {
             return Err("The edited selection is outside the document".to_string());
         }
         let excluded = normalize(&self.excluded)?;
-        if excluded.iter().any(|span| span.overlaps(&selection)) {
+        if reject_excluded && excluded.iter().any(|span| span.overlaps(&selection)) {
             return Err("The edited selection overlaps an excluded passage".to_string());
         }
 
@@ -323,6 +344,24 @@ mod tests {
         };
         assert!(
             tags.project_selection("aaXXbbSELECTcc", TextSpan::new(3, 8))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn analysis_selection_removes_exclusions_without_an_edit_fallback() {
+        let tags = ContextTags {
+            excluded: vec![TextSpan::new(6, 12)],
+            frozen: vec![],
+        };
+        let projected = tags
+            .project_analysis_selection("aaXXbbSELECTcc", TextSpan::new(4, 14))
+            .unwrap();
+        assert_eq!(projected.document, "aaXXbbcc");
+        assert_eq!(projected.selection, "bbcc");
+        assert_eq!((projected.start, projected.end), (4, 8));
+        assert!(
+            tags.project_selection("aaXXbbSELECTcc", TextSpan::new(4, 14))
                 .is_err()
         );
     }

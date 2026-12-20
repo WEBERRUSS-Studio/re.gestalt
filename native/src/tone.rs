@@ -234,6 +234,31 @@ impl ToneSourceSnapshot {
                 }
             }
         };
+        Self::capture_range(tab_id, document, start, end)
+    }
+
+    /// Capture an already projected analysis range. A collapsed projected
+    /// range is intentionally not interpreted as “whole document”: if all
+    /// selected text was excluded, the request must fail instead of broadening.
+    pub fn capture_projected(
+        tab_id: u64,
+        document: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<Self, String> {
+        Self::capture_range(tab_id, document, start, end)
+    }
+
+    fn capture_range(
+        tab_id: u64,
+        document: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<Self, String> {
+        let chars: Vec<char> = document.chars().collect();
+        if start > end || end > chars.len() {
+            return Err("The tone source range is outside the document".to_string());
+        }
         let source: String = chars[start..end].iter().collect();
         if source.trim().is_empty() {
             return Err("Tone detection requires non-empty source text".to_string());
@@ -320,6 +345,14 @@ mod tests {
         assert!(!state.accept_estimate(clearing_revision, ToneTarget::from_ui(1, 2)));
         assert_eq!(state.target, None);
         assert_eq!(state.approved_target, None);
+    }
+
+    #[test]
+    fn projected_empty_selection_never_becomes_a_whole_document_request() {
+        assert!(ToneSourceSnapshot::capture_projected(4, "visible", 2, 2).is_err());
+        let snapshot = ToneSourceSnapshot::capture_projected(4, "visible", 1, 4).unwrap();
+        assert_eq!(snapshot.source, "isi");
+        assert_eq!((snapshot.start, snapshot.end), (1, 4));
     }
 
     #[test]

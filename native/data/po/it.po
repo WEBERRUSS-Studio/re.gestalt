@@ -219,6 +219,9 @@ msgstr "Applica solo le modifiche accettate nella revisione dettagliata"
 msgid "Approved changes produce no document change"
 msgstr "Le modifiche approvate non producono alcuna modifica al documento"
 
+msgid "The approved subset violates a rule — nothing applied"
+msgstr "Il sottoinsieme approvato viola una regola — nessuna modifica applicata"
+
 msgid "Change {index}"
 msgstr "Modifica {index}"
 

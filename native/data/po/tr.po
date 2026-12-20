@@ -219,6 +219,9 @@ msgstr "Ayrıntılı incelemede kabul edilen değişiklikleri uygula"
 msgid "Approved changes produce no document change"
 msgstr "Onaylanan değişiklikler belge değişikliği oluşturmuyor"
 
+msgid "The approved subset violates a rule — nothing applied"
+msgstr "Onaylanan alt küme bir kuralı ihlal ediyor — hiçbir değişiklik uygulanmadı"
+
 msgid "Change {index}"
 msgstr "Değişiklik {index}"
 

@@ -5323,11 +5323,36 @@ fn build_variant_ui(doc: &Rc<EditorDoc>) {
 }
 
 fn tone_source_snapshot(tab: &Tab) -> Result<crate::tone::ToneSourceSnapshot, String> {
+    let document = buffer_text(&tab.buffer);
     let selection = tab
         .buffer
         .selection_bounds()
         .map(|(start, end)| (start.offset() as usize, end.offset() as usize));
-    crate::tone::ToneSourceSnapshot::capture(tab.id, &buffer_text(&tab.buffer), selection)
+    let raw = crate::tone::ToneSourceSnapshot::capture(tab.id, &document, selection)?;
+    let tags = context_tags_from_buffer(&tab.buffer);
+    let whole = raw.start == 0 && raw.end == document.chars().count();
+    let projected = if whole {
+        let projected = tags.project(&document)?;
+        let end = projected.text.chars().count();
+        crate::context::SelectionProjection {
+            selection: projected.text.clone(),
+            document: projected.text,
+            start: 0,
+            end,
+            freeze: projected.freeze,
+        }
+    } else {
+        tags.project_analysis_selection(
+            &document,
+            crate::context::TextSpan::new(raw.start, raw.end),
+        )?
+    };
+    crate::tone::ToneSourceSnapshot::capture_projected(
+        tab.id,
+        &projected.document,
+        projected.start,
+        projected.end,
+    )
 }
 
 fn analysis_selections(tab_id: u64) -> PromptSelections {
@@ -7592,7 +7617,15 @@ fn review_decision_msgid(decision: ChangeDecision) -> &'static str {
     }
 }
 
-fn refresh_diff_review_controls(doc: &EditorDoc, proposal: &PendingProposal) {
+fn approved_subset_can_write(report: Option<&contracts::ContractReport>) -> bool {
+    report.is_none_or(|report| !report.has_violations())
+}
+
+fn refresh_diff_review_controls(
+    doc: &EditorDoc,
+    proposal: &PendingProposal,
+    report: Option<&contracts::ContractReport>,
+) {
     let (accepted, rejected, pending) = proposal.review.counts();
     i18n::label_fmt(
         &doc.diff_review_status,
@@ -7606,8 +7639,9 @@ fn refresh_diff_review_controls(doc: &EditorDoc, proposal: &PendingProposal) {
     doc.diff_review_status
         .set_visible(!proposal.review.changes.is_empty());
     // Every Apply revalidates the exact approved subset before it writes. A
-    // recipe then replaces its adjacent reports with that subset's reports.
-    doc.diff_apply_approved.set_sensitive(accepted > 0);
+    // violated subset is never written silently; the report above stays visible.
+    doc.diff_apply_approved
+        .set_sensitive(accepted > 0 && approved_subset_can_write(report));
 }
 
 /// Change one decision without writing the source. Choosing the active
@@ -7714,6 +7748,37 @@ fn review_row(
     row
 }
 
+/// Revalidate the exact approved subset for both display and the write guard.
+/// Recipe follow-ups participate in the same report, so a partial apply cannot
+/// rely on the full proposal's stale validation result.
+fn approved_proposal_review(
+    doc: &Rc<EditorDoc>,
+    pending: &PendingProposal,
+) -> Result<diff_review::ApprovedReplacement, String> {
+    let mut approved =
+        pending
+            .review
+            .approved_with_contract_report(if pending.recipe.is_some() {
+                None
+            } else {
+                pending.contract.as_ref()
+            })?;
+    if let Some(recipe) = pending.recipe.as_ref() {
+        let session = validated_recipe_session(doc, pending)?
+            .ok_or_else(|| "The recipe approval state changed — try again".to_string())?;
+        let followups = recipes::proposal_followups(&session.recipe, session.run.step_index);
+        let (report, _reports) = recipes::validate_approved_subset(
+            pending.contract.as_ref(),
+            &pending.review.old,
+            &approved.text,
+            &followups,
+            &recipe.protected_passages,
+        )?;
+        approved.contract_report = report;
+    }
+    Ok(approved)
+}
+
 /// Paint the proposal's granular changes and its validation report. The
 /// original line/word hunks remain available in plan and recorded-turn views;
 /// this surface exposes the independent decisions needed for a partial apply.
@@ -7734,10 +7799,20 @@ fn render_diff(doc: &Rc<EditorDoc>, proposal: &PendingProposal) {
         empty.add_css_class("dim-label");
         doc.diff_rows.append(&empty);
     }
-    if let Some(report) = &proposal.proposal.contract_report {
+    let validation = approved_proposal_review(doc, proposal);
+    let report = if proposal.review.counts().0 > 0 {
+        validation
+            .as_ref()
+            .ok()
+            .and_then(|approved| approved.contract_report.clone())
+            .or_else(|| proposal.proposal.contract_report.clone())
+    } else {
+        proposal.proposal.contract_report.clone()
+    };
+    if let Some(report) = report.as_ref() {
         append_contract_report(&doc.diff_rows, report);
     }
-    refresh_diff_review_controls(doc, proposal);
+    refresh_diff_review_controls(doc, proposal, report.as_ref());
 }
 
 /// Record one resolved turn on a document's thread (UX-07): the
@@ -8127,61 +8202,34 @@ fn apply_approved_proposal(doc: &Rc<EditorDoc>) {
         set_instruct_status(doc, "No changes approved", true);
         return;
     }
-    let approved_review =
-        match pending
-            .review
-            .approved_with_contract_report(if pending.recipe.is_some() {
-                None
-            } else {
-                pending.contract.as_ref()
-            }) {
-            Ok(review) => review,
-            Err(error) => {
-                set_instruct_status(doc, &error, true);
-                return;
-            }
-        };
+    let approved_review = match approved_proposal_review(doc, &pending) {
+        Ok(review) => review,
+        Err(error) => {
+            set_instruct_status(doc, &error, true);
+            return;
+        }
+    };
     let approved = approved_review.text;
     if approved == pending.review.old {
         set_instruct_status(doc, "Approved changes produce no document change", false);
         return;
     }
-    // Validate the recipe approval identity before any buffer write, including
-    // a whole-subset Apply. The document and the recipe run must advance as one
-    // explicit user action; a stopped or replaced run cannot be advanced here.
-    let recipe_session = match validated_recipe_session(doc, &pending) {
-        Ok(session) => session,
-        Err(_) => {
-            set_instruct_status(doc, "The recipe approval state changed — try again", true);
-            return;
-        }
-    };
+    // The displayed report and this guard describe the same approved subset.
+    // A newly introduced violation is surfaced and refused before any write;
+    // unverified semantic intentions remain visible but are not called passes.
+    if !approved_subset_can_write(approved_review.contract_report.as_ref()) {
+        set_instruct_status(
+            doc,
+            "The approved subset violates a rule — nothing applied",
+            true,
+        );
+        return;
+    }
     let partial = approved_review.partial;
     let mut applied =
         partial.then(|| ai::proposal_from_replacement(&pending.review.old, approved.clone()));
-    if partial {
-        if let Some(recipe) = pending.recipe.as_ref() {
-            let session = recipe_session.as_ref().expect("validated above");
-            let followups = recipes::proposal_followups(&session.recipe, session.run.step_index);
-            let (report, _reports) = match recipes::validate_approved_subset(
-                pending.contract.as_ref(),
-                &pending.review.old,
-                &approved,
-                &followups,
-                &recipe.protected_passages,
-            ) {
-                Ok(result) => result,
-                Err(error) => {
-                    set_instruct_status(doc, &error, true);
-                    return;
-                }
-            };
-            if let Some(proposal) = applied.as_mut() {
-                proposal.contract_report = report;
-            }
-        } else if let Some(proposal) = applied.as_mut() {
-            proposal.contract_report = approved_review.contract_report.clone();
-        }
+    if partial && let Some(proposal) = applied.as_mut() {
+        proposal.contract_report = approved_review.contract_report.clone();
     }
 
     let root_content = buffer_text(&tab.buffer);
@@ -12186,6 +12234,15 @@ mod tests {
             rows.iter()
                 .any(|row| row.status == RuleStatus::IntentNotVerified)
         );
+    }
+
+    #[test]
+    fn approved_subset_write_guard_rejects_contract_violations() {
+        let contract = contracts::shorten_contract();
+        let report = contracts::validate(&contract, "Value 1 and more text.", "Value 2");
+        assert!(report.has_violations());
+        assert!(!approved_subset_can_write(Some(&report)));
+        assert!(approved_subset_can_write(None));
     }
 
     #[test]

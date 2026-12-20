@@ -915,6 +915,23 @@ mod tests {
     }
 
     #[test]
+    fn approved_subset_surfaces_a_new_protected_passage_violation() {
+        let mut protected = RecipeStep::protected_spans("protected");
+        protected.passages = vec!["SECRET".to_string()];
+        let followups = vec![protected];
+        let source = "SECRET A SECRET";
+        let full = "X A SECRET SECRET";
+        let (full_report, _) =
+            validate_approved_subset(None, source, full, &followups, &[]).unwrap();
+        assert!(!full_report.unwrap().has_violations());
+
+        let approved = "X A SECRET";
+        let (subset_report, _) =
+            validate_approved_subset(None, source, approved, &followups, &[]).unwrap();
+        assert!(subset_report.unwrap().has_violations());
+    }
+
+    #[test]
     fn protected_spans_use_character_safe_exact_strings() {
         let passages = vec!["Gr\u{fc}\u{df}e".to_string(), "42".to_string()];
         let report = validate_protected_passages(

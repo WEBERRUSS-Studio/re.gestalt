@@ -219,6 +219,9 @@ msgstr "Nur in der detaillierten Prüfung angenommene Änderungen anwenden"
 msgid "Approved changes produce no document change"
 msgstr "Angenommene Änderungen erzeugen keine Dokumentänderung"
 
+msgid "The approved subset violates a rule — nothing applied"
+msgstr "Die angenommene Teilmenge verletzt eine Regel — nichts angewendet"
+
 msgid "Change {index}"
 msgstr "Änderung {index}"
 
