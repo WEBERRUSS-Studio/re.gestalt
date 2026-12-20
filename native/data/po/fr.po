@@ -306,6 +306,12 @@ msgstr "Ouvrir l’éditeur"
 msgid "Rendered"
 msgstr "Rendu"
 
+msgid "Inline"
+msgstr "Inline"
+
+msgid "Switch to inline rendered editing"
+msgstr "Passer à l’édition inline rendue"
+
 msgid "Switch to the rendered view"
 msgstr "Passer à la vue rendue"
 

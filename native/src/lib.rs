@@ -39,6 +39,7 @@ pub mod editor;
 pub mod editor_win;
 pub mod history;
 pub mod i18n;
+pub mod inline_markdown;
 pub mod logger;
 pub mod presentation;
 pub mod profiles;
