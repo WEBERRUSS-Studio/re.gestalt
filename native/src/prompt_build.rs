@@ -67,11 +67,13 @@ pub struct PromptSelections {
     pub textart: Option<String>,
     /// Slot 4b — the tone instruction.
     pub tone: Option<String>,
+    /// Slot 4b-rhetoric — five bipolar dimensions translated into concrete
+    /// generation rules (AW-B08). `None` and neutral values are no-ops.
+    pub rhetorical: Option<crate::rhetoric::RhetoricalControls>,
     /// Slot 4c — the taboo words (negative constraints).
     pub taboo: Vec<TabooWord>,
-    /// Slot 4d — the freeze/anchor passages (kept verbatim). RESERVED
-    /// for the §2C wave (board row AW-B02): the slot ships as an empty
-    /// vec, tested as no-op (DEC-0058 §5).
+    /// Slot 4d — the freeze/anchor passages (kept verbatim). AW-B02 fills
+    /// this from validated editor tags; the default remains a no-op.
     pub freeze: Vec<String>,
     /// The sampling preset's parameters (AW-05, DEC-0059): `None` =
     /// `Default` = no overrides — the request body carries exactly the
@@ -129,6 +131,11 @@ pub fn instructions(sel: &PromptSelections) -> Vec<String> {
     if let Some(tone) = sel.tone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         out.push(format!("Tone: {tone}"));
     }
+    if let Some(controls) = &sel.rhetorical {
+        for rule in controls.instructions() {
+            out.push(format!("Rhetorical rule: {rule}"));
+        }
+    }
     for word in &sel.taboo {
         let w = word.word.trim();
         if w.is_empty() {
@@ -160,11 +167,12 @@ pub fn instructions(sel: &PromptSelections) -> Vec<String> {
         }
     }
     for passage in &sel.freeze {
-        let p = passage.trim();
-        if p.is_empty() {
+        if passage.is_empty() {
             continue;
         }
-        out.push(format!("Keep this passage verbatim: \"{p}\""));
+        // Freeze spans are source text, not a display label. Do not trim
+        // leading/trailing whitespace: every marked character is contractual.
+        out.push(format!("Keep this passage verbatim: \"{passage}\""));
     }
 
     out
@@ -217,6 +225,7 @@ mod tests {
             contract: Some(crate::contracts::shorten_contract()),
             textart: Some("GitHub documentation".to_string()),
             tone: Some("Diplomatic".to_string()),
+            rhetorical: None,
             taboo: vec![TabooWord {
                 word: "mission".to_string(),
                 reason: Some("reads top-down".to_string()),
@@ -312,11 +321,24 @@ mod tests {
             presentation_preset: Some(String::new()),
             tone: Some("Concise".to_string()),
             taboo: vec![TabooWord::default()],
-            freeze: vec!["  ".to_string()],
+            freeze: vec![String::new()],
             ..Default::default()
         };
         let ins = instructions(&sel);
         assert_eq!(ins, vec!["Tone: Concise".to_string()]);
+    }
+
+    #[test]
+    fn freeze_passages_keep_whitespace_and_unicode_verbatim() {
+        let passage = "  \u{df}\n";
+        let sel = PromptSelections {
+            freeze: vec![passage.to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            instructions(&sel),
+            vec![format!("Keep this passage verbatim: \"{passage}\"")]
+        );
     }
 
     #[test]
@@ -372,6 +394,26 @@ mod tests {
         let full = fallback_suffix(&full_sel()).unwrap();
         assert!(full.starts_with("\n[System instruction: Reasoning depth: "));
         assert!(full.contains("Keep this passage verbatim: \"The exact quote\"]"));
+    }
+
+    #[test]
+    fn rhetorical_rules_use_the_existing_control_block() {
+        let mut controls = crate::rhetoric::RhetoricalControls::default();
+        controls.set(crate::rhetoric::RhetoricalDimension::Directness, 100);
+        let sel = PromptSelections {
+            rhetorical: Some(controls),
+            ..Default::default()
+        };
+        let ins = instructions(&sel);
+        assert_eq!(ins.len(), 1);
+        assert!(ins[0].starts_with("Rhetorical rule: "));
+        assert!(ins[0].contains("direct"));
+
+        let neutral = PromptSelections {
+            rhetorical: Some(crate::rhetoric::RhetoricalControls::default()),
+            ..Default::default()
+        };
+        assert_eq!(compose_system("Base", &neutral), "Base");
     }
 
     #[test]

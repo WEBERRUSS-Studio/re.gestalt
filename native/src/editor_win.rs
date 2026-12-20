@@ -25,7 +25,7 @@
 #![allow(deprecated)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 // The lib target sees the raw crate names (the bin's adw/gtk come from
@@ -46,6 +46,12 @@ use crate::prompt_build::PromptSelections;
 use crate::recovery;
 use crate::render;
 use crate::thinking::{self, ThinkingDepth};
+use crate::tournament::{Scores, Tournament, VariantDraft};
+use crate::tournament_ui::TournamentUi;
+use crate::variants::{self, VariantMode};
+
+const CONTEXT_EXCLUDED_TAG: &str = "aw-context-excluded";
+const CONTEXT_FROZEN_TAG: &str = "aw-context-frozen";
 
 /// The shared editor instance (None until the first tray "Editor" opens
 /// it; then the SAME window is re-presented — hidden on close, never
@@ -62,6 +68,28 @@ struct ThinkingUiState {
     depth: ThinkingDepth,
     /// The index into `thinking::THINKING_PRESETS` (0 = "None").
     preset: usize,
+}
+
+struct ContextUi {
+    toggle: gtk::ToggleButton,
+    section: gtk::Box,
+    exclude: gtk::Button,
+    freeze: gtk::Button,
+    clear: gtk::Button,
+    status: gtk::Label,
+}
+
+impl ContextUi {
+    fn new() -> Self {
+        Self {
+            toggle: gtk::ToggleButton::new(),
+            section: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            exclude: gtk::Button::new(),
+            freeze: gtk::Button::new(),
+            clear: gtk::Button::new(),
+            status: gtk::Label::new(None),
+        }
+    }
 }
 
 impl ThinkingUiState {
@@ -149,12 +177,15 @@ fn round_selections(doc: &EditorDoc, tab_id: u64) -> PromptSelections {
         sel.presentation_preset = Some(preset.prompt.to_string());
     }
     crate::profiles::round_style(doc.textart.get(), doc.tone.get(), &mut sel);
+    let rhetorical = *doc.rhetorical.borrow();
+    sel.rhetorical = (!rhetorical.is_neutral()).then_some(rhetorical);
     sel
 }
 
 /// The stable identity of the tab that started a round. The numeric id is
 /// session-unique and never reused after a close; the history key is the
 /// fallback record destination when that tab has already been closed.
+#[derive(Clone)]
 struct TabTarget {
     id: u64,
     thread_key: String,
@@ -221,6 +252,61 @@ struct ChatMsg {
     target: TabTarget,
     instruction: String,
     model: String,
+    /// `/btw` answers stay transient unless the user explicitly opts in to
+    /// adding this answer to the persistent conversation.
+    ephemeral: bool,
+}
+
+/// A variant round keeps its source snapshot and parent identity with the
+/// result. The branch book is per tab, so a late answer cannot branch the
+/// document that happens to be visible when it arrives.
+struct VariantMsg {
+    outcome: Result<Vec<variants::GeneratedVariant>, String>,
+    generation: u64,
+    target: TabTarget,
+    instruction: String,
+    model: String,
+    mode: VariantMode,
+    parent_id: Option<u64>,
+    source_text: String,
+    /// The complete document snapshot, distinct from a selection source.
+    document_text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TournamentRequestKind {
+    Generate,
+    Recombine,
+}
+
+/// A tournament AI result carries its source snapshot and stable tab target.
+/// The snapshot is data for the panel only; it never writes the buffer.
+struct TournamentMsg {
+    kind: TournamentRequestKind,
+    outcome: Result<Vec<VariantDraft>, String>,
+    generation: u64,
+    target: TabTarget,
+    start: usize,
+    end: usize,
+    source: String,
+    /// Full document snapshot used for the graph root; `source` may be a
+    /// selection and must not be mistaken for the whole document.
+    document_text: String,
+    scope: history::Scope,
+}
+
+#[derive(Clone)]
+struct TournamentSession {
+    /// Distinct tournaments in one tab must not share r1v1/r2v1 node ids.
+    graph_session: String,
+    target: TabTarget,
+    start: usize,
+    end: usize,
+    source: String,
+    document_text: String,
+    scope: history::Scope,
+    tournament: Tournament,
+    scores: BTreeMap<String, Scores>,
 }
 
 /// The typing burst boundary for the snapshot stack: an edit
@@ -282,6 +368,11 @@ struct PendingProposal {
     instruction: String,
     model: String,
     thread_key: String,
+    scope: history::Scope,
+    /// Stable graph parents captured with the proposal. The document is not
+    /// changed until Accept; a rejected proposal therefore creates no
+    /// revision node.
+    graph_parents: Vec<String>,
 }
 
 /// The search state (search & replace): the query, the case flag, the
@@ -777,6 +868,9 @@ pub struct EditorDoc {
     /// The thinking controls' state (AW-04): the rounds read it when
     /// they build their `PromptSelections`.
     thinking: Rc<RefCell<ThinkingUiState>>,
+    /// The five bipolar rhetorical dimensions (AW-B08). Session state:
+    /// each round reads a copy when it builds its `PromptSelections`.
+    rhetorical: Rc<RefCell<crate::rhetoric::RhetoricalControls>>,
     /// The sampling preset index (AW-05): index into
     /// `sampling::SAMPLING_PRESETS` (0 = `Default` = no overrides).
     /// The rounds read it with the thinking state at send time.
@@ -817,6 +911,13 @@ pub struct EditorDoc {
     plan_busy: Rc<Cell<bool>>,
     /// Identity of the round owning `plan_busy`.
     plan_round: Rc<Cell<Option<RequestRound>>>,
+    // --- Variant Tournament (AW-B05): a window-level panel whose session
+    // belongs to the tab and source range captured when generation started.
+    tournament_toggle: gtk::ToggleButton,
+    tournament_ui: TournamentUi,
+    tournament_state: Rc<RefCell<Option<TournamentSession>>>,
+    tournament_busy: Rc<Cell<bool>>,
+    tournament_round: Rc<Cell<Option<RequestRound>>>,
     // --- The AI thread (UX-07, DEC-0057): one thread per document,
     // keyed by its history key. The cache is the in-session copy (no
     // re-read per round); the disk file is the durable record. ---
@@ -826,6 +927,9 @@ pub struct EditorDoc {
     /// Question turn (read-only chat) whatever the selection says —
     /// the scope router's override leg (DEC-0057 §4.2).
     question_toggle: gtk::ToggleButton,
+    /// AW-B02 context marks. The tags live on each tab's TextBuffer; this
+    /// shared panel only operates on the CURRENT tab.
+    context_ui: ContextUi,
     /// The thread section: the title row (+ Clear history), the turn
     /// list, and the re-show area.
     thread_section: gtk::Box,
@@ -841,6 +945,9 @@ pub struct EditorDoc {
     /// The answer re-show text (selectable — the user copies it; it is
     /// never applied to the document, DEC-0057 §7).
     thread_answer_text: gtk::TextView,
+    /// AW-B01: the Variants panel owns its widgets; each tab owns the actual
+    /// branch book below, so switching documents cannot mix branch histories.
+    variant_ui: VariantUi,
     // --- Search & replace (window-level like the AI surfaces: a tab
     // switch drops the state, the tags live per buffer) ---
     search_bar: gtk::Box,
@@ -889,6 +996,9 @@ struct Tab {
     /// Session-unique id for in-flight result routing and, for untitled
     /// tabs, the recovery key (a path tab's key comes from its path).
     id: u64,
+    /// A per-open-session identity prevents variant ids restarting at one
+    /// from colliding with persisted graph nodes from an earlier session.
+    graph_session: String,
     /// The latest prepared request body for this tab (AW-11). Keeping the
     /// snapshot here makes tab switches render this document's request,
     /// never the outgoing document's request.
@@ -899,6 +1009,13 @@ struct Tab {
     /// The decision channel and confirmation state for the current round.
     pending_request: RefCell<Option<PendingRequest>>,
     request_cancelled: Cell<bool>,
+    /// Immutable variant nodes and semantic stash for this document. These are
+    /// session branch history, not a second document buffer and not a proposal.
+    variant_book: RefCell<variants::VariantBook>,
+    selected_variant: Cell<Option<u64>>,
+    /// Unsaved text in the shared variant editor, keyed by its variant. It is
+    /// restored when returning to this tab instead of being lost on a switch.
+    variant_draft: RefCell<Option<(u64, String)>>,
 }
 
 /// The UI half of one inspector round. The AI task owns the matching
@@ -910,6 +1027,64 @@ struct PendingRequest {
     confirmed: bool,
     decision: tokio::sync::mpsc::Sender<ai::RequestDecision>,
     cancellation: ai::RequestCancellation,
+}
+
+/// Widgets for AW-B01. The branch book lives on `Tab`; this struct only owns
+/// the shared panel and remembers which variant is currently in its editable
+/// text view. That distinction prevents a list repaint from overwriting an
+/// unsaved manual edit.
+struct VariantUi {
+    toggle: gtk::ToggleButton,
+    section: gtk::Box,
+    notes: gtk::Entry,
+    dialectical: gtk::ToggleButton,
+    generate: gtk::Button,
+    branch: gtk::Button,
+    list: gtk::Box,
+    editor: gtk::TextView,
+    editor_scroll: gtk::ScrolledWindow,
+    save_edit: gtk::Button,
+    copy: gtk::Button,
+    discard: gtk::Button,
+    stash_fragment: gtk::Button,
+    stash_list: gtk::Box,
+    status: gtk::Label,
+    editor_variant: Cell<Option<(u64, u64)>>,
+}
+
+impl VariantUi {
+    fn new() -> Self {
+        let editor = gtk::TextView::new();
+        editor.set_editable(true);
+        editor.set_wrap_mode(gtk::WrapMode::WordChar);
+        editor.set_left_margin(8);
+        editor.set_right_margin(8);
+        editor.set_top_margin(6);
+        editor.set_bottom_margin(6);
+        let editor_scroll = gtk::ScrolledWindow::new();
+        editor_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        editor_scroll.set_min_content_height(100);
+        editor_scroll.set_max_content_height(240);
+        editor_scroll.set_child(Some(&editor));
+        Self {
+            toggle: gtk::ToggleButton::new(),
+            section: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            notes: gtk::Entry::new(),
+            dialectical: gtk::ToggleButton::new(),
+            generate: gtk::Button::new(),
+            branch: gtk::Button::new(),
+            list: gtk::Box::new(gtk::Orientation::Vertical, 2),
+            editor,
+            editor_scroll,
+            save_edit: gtk::Button::new(),
+            copy: gtk::Button::new(),
+            discard: gtk::Button::new(),
+            stash_fragment: gtk::Button::new(),
+            stash_list: gtk::Box::new(gtk::Orientation::Vertical, 4),
+            status: gtk::Label::new(None),
+            editor_variant: Cell::new(None),
+        }
+    }
 }
 
 /// The CURRENT tab (the notebook's page, the shared bars operate on it).
@@ -1363,6 +1538,180 @@ fn tab_history_key(tab: &Tab) -> String {
     history::history_key(tab.path.borrow().as_deref(), tab.id)
 }
 
+// ---------------------------------------------------------------------------
+// AW-B07 persistent document graph bridge
+// ---------------------------------------------------------------------------
+
+/// The graph document identity follows the same path/save-as pattern as the
+/// existing history and recovery keys. Untitled documents additionally carry
+/// the open-session id, so two untitled tabs never share a graph.
+fn tab_graph_document_key(tab: &Tab) -> String {
+    match tab.path.borrow().clone() {
+        Some(path) => format!("path:{path}"),
+        None => format!("untitled:{}:{}", tab.id, tab.graph_session),
+    }
+}
+
+fn graph_root_id_for_key(document_key: &str) -> String {
+    format!("document:{document_key}:root")
+}
+
+fn tab_graph_root_id(tab: &Tab) -> String {
+    graph_root_id_for_key(&tab_graph_document_key(tab))
+}
+
+/// The current accepted revision is the default parent for a new document
+/// revision or a new root variant. Alternative variant/synthesis nodes do not
+/// become the head merely because they were generated.
+fn graph_head_id(tab: &Tab, root_id: &str) -> String {
+    let document_key = tab_graph_document_key(tab);
+    crate::document_graph::load()
+        .ok()
+        .and_then(|store| {
+            store
+                .graph(&document_key)
+                .and_then(|graph| graph.latest_revision().map(|node| node.id.clone()))
+        })
+        .unwrap_or_else(|| root_id.to_string())
+}
+
+fn tab_variant_graph_id(tab: &Tab, variant_id: u64) -> String {
+    format!("variant:{}:{}:{}", tab.graph_session, tab.id, variant_id)
+}
+
+fn tab_tournament_graph_id(session: &TournamentSession, variant_id: &str) -> String {
+    format!(
+        "tournament:{}:{}:{}",
+        session.graph_session, session.target.id, variant_id
+    )
+}
+
+fn save_graph_node(
+    tab: &Tab,
+    id: &str,
+    parents: &[String],
+    title: &str,
+    content: &str,
+    kind: crate::document_graph::DocumentNodeKind,
+) -> Result<(), String> {
+    crate::document_graph::add_identified_node(
+        &tab_graph_document_key(tab),
+        id,
+        parents,
+        title,
+        content,
+        kind,
+    )
+    .map(|_| ())
+}
+
+/// The root is a real graph node, not an implicit parent. It is created on
+/// the first explicit variant/revision action and is idempotent thereafter.
+fn ensure_graph_root(tab: &Tab, root_content: &str) -> String {
+    let id = tab_graph_root_id(tab);
+    if let Err(error) = save_graph_node(
+        tab,
+        &id,
+        &[],
+        "Document root",
+        root_content,
+        crate::document_graph::DocumentNodeKind::Revision,
+    ) {
+        eprintln!("[re-gestalt] editor: document graph root: {error}");
+    }
+    id
+}
+
+fn record_variant_graph(
+    tab: &Tab,
+    variant_id: u64,
+    parent_id: Option<u64>,
+    title: &str,
+    content: &str,
+    root_content: &str,
+) {
+    let root = ensure_graph_root(tab, root_content);
+    let parent = parent_id
+        .map(|parent| tab_variant_graph_id(tab, parent))
+        .unwrap_or_else(|| graph_head_id(tab, &root));
+    let parents = vec![parent];
+    let id = tab_variant_graph_id(tab, variant_id);
+    if let Err(error) = save_graph_node(
+        tab,
+        &id,
+        &parents,
+        title,
+        content,
+        crate::document_graph::DocumentNodeKind::Variant,
+    ) {
+        eprintln!("[re-gestalt] editor: document graph variant: {error}");
+    }
+}
+
+/// Persist every tournament round after a validated state transition. The
+/// tournament's own parent ids become graph edges; a recombination with two
+/// parents is a synthesis rather than a linear revision.
+fn record_tournament_graph(doc: &Rc<EditorDoc>, tab_id: u64) {
+    let Some(tab) = tab_by_id(doc, tab_id) else {
+        return;
+    };
+    let Some(session) = doc.tournament_state.borrow().clone() else {
+        return;
+    };
+    let root = ensure_graph_root(&tab, &session.document_text);
+    let head = graph_head_id(&tab, &root);
+    for variant in session.tournament.rounds().iter().flatten() {
+        let parents = if variant.parents.is_empty() {
+            vec![head.clone()]
+        } else {
+            variant
+                .parents
+                .iter()
+                .map(|parent| tab_tournament_graph_id(&session, parent))
+                .collect()
+        };
+        let kind = if parents.len() > 1 {
+            crate::document_graph::DocumentNodeKind::Synthesis
+        } else {
+            crate::document_graph::DocumentNodeKind::Variant
+        };
+        let id = tab_tournament_graph_id(&session, &variant.id);
+        let title = format!("{} — {}", variant.name, variant.intended_effect);
+        if let Err(error) = save_graph_node(&tab, &id, &parents, &title, &variant.text, kind) {
+            eprintln!("[re-gestalt] editor: document graph tournament: {error}");
+        }
+    }
+}
+
+/// Record a revision only after the explicit accept/apply path has changed
+/// the buffer. `root_content` is the pre-change document; `content` is the
+/// resulting source text. No proposal or rejected result reaches this hook.
+fn record_graph_revision(
+    tab: &Tab,
+    parents: Vec<String>,
+    title: &str,
+    root_content: &str,
+    content: &str,
+) {
+    let root = ensure_graph_root(tab, root_content);
+    let parents = if parents.is_empty() {
+        vec![graph_head_id(tab, &root)]
+    } else {
+        parents
+    };
+    let id = format!("revision:{}:{}", tab.graph_session, uuid::Uuid::new_v4());
+    if let Err(error) = save_graph_node(
+        tab,
+        &id,
+        &parents,
+        title,
+        content,
+        crate::document_graph::DocumentNodeKind::Revision,
+    ) {
+        eprintln!("[re-gestalt] editor: document graph revision: {error}");
+    }
+}
+
 /// The recovery cleanup: the tab's snapshot goes when the document is
 /// saved or closed cleanly — the disk (or the user's discard) is the
 /// source of truth again.
@@ -1715,6 +2064,184 @@ fn context_around(content: &str, start: usize, end: usize) -> (String, String) {
     (before, after)
 }
 
+/// Compress a character mask into non-empty character spans. The mask is
+/// built from GTK's own tag state, so offsets follow subsequent buffer edits.
+fn spans_from_mask(marked: &[bool]) -> Vec<crate::context::TextSpan> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (index, marked) in marked.iter().copied().enumerate() {
+        match (start, marked) {
+            (None, true) => start = Some(index),
+            (Some(begin), false) => {
+                spans.push(crate::context::TextSpan::new(begin, index));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(begin) = start {
+        spans.push(crate::context::TextSpan::new(begin, marked.len()));
+    }
+    spans
+}
+
+/// Read only the two AW-B02 tags from the buffer. Other tag layers (search,
+/// Markdown) are deliberately ignored. `TextIter::tags` uses character
+/// offsets, matching `ContextTags` and the request projection.
+fn context_tags_from_buffer(buffer: &gtk::TextBuffer) -> crate::context::ContextTags {
+    let char_len = buffer_text(buffer).chars().count();
+    let mut excluded = vec![false; char_len];
+    let mut frozen = vec![false; char_len];
+    for index in 0..char_len {
+        let iter = buffer.iter_at_offset(index as i32);
+        for tag in iter.tags() {
+            match tag.name().as_deref() {
+                Some(CONTEXT_EXCLUDED_TAG) => excluded[index] = true,
+                Some(CONTEXT_FROZEN_TAG) => frozen[index] = true,
+                _ => {}
+            }
+        }
+    }
+    crate::context::ContextTags {
+        excluded: spans_from_mask(&excluded),
+        frozen: spans_from_mask(&frozen),
+    }
+}
+
+/// Create the two visual mark tags once per buffer. Their colors come from
+/// the current theme accent, like the existing search/markdown tag layers.
+fn ensure_context_tags(doc: &EditorDoc, tab: &Tab) {
+    let table = tab.buffer.tag_table();
+    let accent = search_accent(doc);
+    for (name, alpha, priority) in [
+        (CONTEXT_EXCLUDED_TAG, 0.18, 5),
+        (CONTEXT_FROZEN_TAG, 0.28, 6),
+    ] {
+        if table.lookup(name).is_none() {
+            let tag = gtk::TextTag::builder()
+                .name(name)
+                .background_rgba(&accent.with_alpha(alpha))
+                .build();
+            tag.set_priority(priority);
+            table.add(&tag);
+        }
+    }
+}
+
+fn clear_context_tags(tab: &Tab) {
+    let start = tab.buffer.start_iter();
+    let end = tab.buffer.end_iter();
+    tab.buffer
+        .remove_tag_by_name(CONTEXT_EXCLUDED_TAG, &start, &end);
+    tab.buffer
+        .remove_tag_by_name(CONTEXT_FROZEN_TAG, &start, &end);
+}
+
+fn set_context_status(doc: &EditorDoc, text: &str, error: bool) {
+    let status = &doc.context_ui.status;
+    status.set_text(text);
+    status.set_visible(!text.is_empty());
+    if error {
+        status.add_css_class("error");
+    } else {
+        status.remove_css_class("error");
+    }
+}
+
+/// Mark the current selection without touching the document text. Applying a
+/// mark replaces the other mark on that selection, so the two request modes
+/// cannot silently conflict.
+fn mark_context_selection(doc: &Rc<EditorDoc>, tab: &Tab, frozen: bool) {
+    let Some((start, end)) = tab.buffer.selection_bounds() else {
+        set_context_status(doc, &i18n::msg("Select text first"), true);
+        return;
+    };
+    if end.offset() <= start.offset() {
+        set_context_status(doc, &i18n::msg("Select text first"), true);
+        return;
+    }
+    ensure_context_tags(doc, tab);
+    tab.buffer
+        .remove_tag_by_name(CONTEXT_EXCLUDED_TAG, &start, &end);
+    tab.buffer
+        .remove_tag_by_name(CONTEXT_FROZEN_TAG, &start, &end);
+    let tag = if frozen {
+        CONTEXT_FROZEN_TAG
+    } else {
+        CONTEXT_EXCLUDED_TAG
+    };
+    tab.buffer.apply_tag_by_name(tag, &start, &end);
+    let message = if frozen {
+        i18n::msg("Marked as frozen in AI requests")
+    } else {
+        i18n::msg("Marked as excluded from AI context")
+    };
+    set_context_status(doc, &message, false);
+}
+
+/// Build the AW-B02 mark controls. All document writes remain in the existing
+/// explicit proposal/plan/insert paths; these tags only affect request text.
+fn build_context_ui(doc: &Rc<EditorDoc>) {
+    let ui = &doc.context_ui;
+    i18n::toggle(&ui.toggle, "Context");
+    i18n::tooltip(
+        &ui.toggle,
+        "Mark passages to exclude or freeze in AI requests",
+    );
+    i18n::button(&ui.exclude, "Exclude from context");
+    i18n::button(&ui.freeze, "Freeze passage");
+    i18n::button(&ui.clear, "Clear context marks");
+    ui.status.set_wrap(true);
+    ui.status.set_xalign(0.0);
+    ui.status.add_css_class("dim-label");
+    ui.section.set_margin_start(12);
+    ui.section.set_margin_end(12);
+    ui.section.set_margin_bottom(8);
+    ui.section.append(&ui.exclude);
+    ui.section.append(&ui.freeze);
+    ui.section.append(&ui.clear);
+    ui.section.append(&ui.status);
+    ui.section.set_visible(false);
+
+    {
+        let doc_for_exclude = doc.clone();
+        ui.exclude.connect_clicked(move |_| {
+            if let Some(tab) = current_tab(&doc_for_exclude) {
+                mark_context_selection(&doc_for_exclude, &tab, false);
+            }
+        });
+    }
+    {
+        let doc_for_freeze = doc.clone();
+        ui.freeze.connect_clicked(move |_| {
+            if let Some(tab) = current_tab(&doc_for_freeze) {
+                mark_context_selection(&doc_for_freeze, &tab, true);
+            }
+        });
+    }
+    {
+        let doc_for_clear = doc.clone();
+        ui.clear.connect_clicked(move |_| {
+            if let Some(tab) = current_tab(&doc_for_clear) {
+                clear_context_tags(&tab);
+                set_context_status(&doc_for_clear, &i18n::msg("Context marks cleared"), false);
+            }
+        });
+    }
+    {
+        let doc_for_toggle = doc.clone();
+        ui.toggle.connect_toggled(move |toggle| {
+            doc_for_toggle
+                .context_ui
+                .section
+                .set_visible(toggle.is_active());
+            if toggle.is_active() {
+                reveal_panel(&doc_for_toggle);
+            }
+        });
+    }
+}
+
 /// The window title: the file name (never the directory) + the dirty
 /// marker, "Untitled" without a target. Pure + unit-tested — the title is
 /// the dirty marker's visible surface.
@@ -1843,6 +2370,8 @@ fn set_document(doc: &EditorDoc, tab: &Tab, path: Option<String>, content: &str)
     }
     doc.applying.set(true);
     tab.buffer.set_text(content);
+    clear_context_tags(tab);
+    set_context_status(doc, "", false);
     doc.applying.set(false);
     *tab.path.borrow_mut() = path;
     tab.dirty.set(false);
@@ -1907,6 +2436,18 @@ fn present_save_as(doc: &Rc<EditorDoc>, content: String) {
                     // §5 — the thread follows the document, the stale
                     // file goes; the NR-43 precedent).
                     let old_history = tab_history_key(&tab);
+                    let old_graph = tab_graph_document_key(&tab);
+                    let old_graph_root = tab_graph_root_id(&tab);
+                    let new_graph = format!("path:{path}");
+                    let new_graph_root = graph_root_id_for_key(&new_graph);
+                    if let Err(error) = crate::document_graph::move_graph(
+                        &old_graph,
+                        &new_graph,
+                        &old_graph_root,
+                        &new_graph_root,
+                    ) {
+                        eprintln!("[re-gestalt] editor: document graph key move failed: {error}");
+                    }
                     *tab.path.borrow_mut() = Some(path);
                     if let Some(dir) = recovery::recovery_dir() {
                         recovery::delete_recovery(&dir, &old_key);
@@ -1997,11 +2538,15 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         dirty: Cell::new(false),
         snapshots: RefCell::new(SnapshotStack::default()),
         id,
+        graph_session: uuid::Uuid::new_v4().to_string(),
         proposal: Rc::new(RefCell::new(None)),
         request_snapshot: Rc::new(RefCell::new(None)),
         request_generation: Cell::new(0),
         pending_request: RefCell::new(None),
         request_cancelled: Cell::new(false),
+        variant_book: RefCell::new(variants::VariantBook::default()),
+        selected_variant: Cell::new(None),
+        variant_draft: RefCell::new(None),
         // One burst-length in the PAST: the first typed burst after the
         // load is always a boundary, so the loaded state stays reachable
         // (an immediate start of typing would otherwise fold into a
@@ -2045,6 +2590,14 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
             .placeholder
             .set_visible(buffer_text(&tab_for_changed.buffer).is_empty());
         let doc = &doc_for_changed;
+        if doc.tournament_state.borrow().is_some()
+            && current_tab(doc).is_some_and(|current| current.id == tab_for_changed.id)
+        {
+            // The captured source no longer describes the buffer. Invalidate
+            // the panel and any in-flight tournament request instead of
+            // letting a late result recreate a stale session.
+            clear_tournament(doc);
+        }
         if !doc.applying.get() {
             // UX-F3: the edit abandons THIS tab's pending proposal
             // (UX-07: the turn records as never answered — not a
@@ -2173,6 +2726,7 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         doc.tabs.borrow().len()
     );
     render_inspector_for_tab(doc, Some(&tab));
+    render_variant_ui(doc);
     tab
 }
 
@@ -2247,6 +2801,543 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
 struct IntentMenu {
     popover: gtk::Popover,
     actions: Vec<(usize, String, gtk::Button)>,
+}
+
+fn set_variant_status(doc: &EditorDoc, msgid: &str, error: bool) {
+    let status = &doc.variant_ui.status;
+    i18n::label(status, msgid);
+    status.set_visible(!msgid.is_empty());
+    status.remove_css_class("error");
+    if error {
+        status.add_css_class("error");
+    }
+}
+
+fn selected_variant_id(doc: &EditorDoc) -> Option<u64> {
+    current_tab(doc)?.selected_variant.get()
+}
+
+fn refresh_variant_busy_state(doc: &EditorDoc) {
+    let busy = doc.inflight.get() || doc.plan_busy.get();
+    doc.variant_ui.generate.set_sensitive(!busy);
+    doc.variant_ui
+        .branch
+        .set_sensitive(!busy && selected_variant_id(doc).is_some());
+}
+
+/// The selection is in GTK character offsets, just like the existing edit
+/// proposer. A collapsed or invalid selection is not a source.
+fn selected_buffer_text(tab: &Tab) -> Option<String> {
+    let (start, end) = tab.buffer.selection_bounds()?;
+    if end.offset() <= start.offset() {
+        return None;
+    }
+    let chars: Vec<char> = buffer_text(&tab.buffer).chars().collect();
+    let start = start.offset() as usize;
+    let end = end.offset() as usize;
+    if end > chars.len() {
+        return None;
+    }
+    Some(chars[start..end].iter().collect())
+}
+
+/// Preserve the shared editor's current text under its (tab, variant) key
+/// before a selection or tab switch changes what the view will display.
+fn preserve_variant_editor_draft(doc: &EditorDoc) {
+    let Some((tab_id, variant_id)) = doc.variant_ui.editor_variant.get() else {
+        return;
+    };
+    let text = buffer_text(&doc.variant_ui.editor.buffer());
+    if let Some(tab) = tab_by_id(doc, tab_id) {
+        *tab.variant_draft.borrow_mut() = Some((variant_id, text));
+    }
+}
+
+/// Paint the current tab's branch book. Rebuilding the list never resets the
+/// editable text when the same variant remains selected.
+fn render_variant_ui(doc: &Rc<EditorDoc>) {
+    let tab = current_tab(doc);
+    render_variant_ui_for_tab(doc, tab.as_deref());
+}
+
+fn render_variant_ui_for_tab(doc: &Rc<EditorDoc>, tab: Option<&Tab>) {
+    let Some(tab) = tab else {
+        return;
+    };
+    preserve_variant_editor_draft(doc);
+    let (variant_rows, stash_rows, selected_id) = {
+        let book = tab.variant_book.borrow();
+        (
+            book.variants().to_vec(),
+            book.stash().to_vec(),
+            tab.selected_variant.get(),
+        )
+    };
+    let selected_id = selected_id.filter(|id| variant_rows.iter().any(|variant| variant.id == *id));
+    tab.selected_variant.set(selected_id);
+
+    while let Some(child) = doc.variant_ui.list.first_child() {
+        doc.variant_ui.list.remove(&child);
+    }
+    if variant_rows.is_empty() {
+        let empty = gtk::Label::new(None);
+        i18n::label(&empty, "No variants yet");
+        empty.add_css_class("dim-label");
+        doc.variant_ui.list.append(&empty);
+    } else {
+        for variant in &variant_rows {
+            let row = gtk::Button::new();
+            row.set_halign(gtk::Align::Start);
+            row.add_css_class("flat");
+            let mut label = format!("#{} {}", variant.id, variant.label);
+            if let Some(pole) = variant.pole {
+                let pole = match pole {
+                    variants::Pole::Thesis => i18n::tr("Thesis"),
+                    variants::Pole::Antithesis => i18n::tr("Antithesis"),
+                };
+                label.push_str(&format!(" \u{00B7} {pole}"));
+            }
+            if variant.discarded {
+                label.push_str(&format!(" \u{00B7} {}", i18n::tr("discarded")));
+            }
+            row.set_label(&label);
+            if selected_id == Some(variant.id) {
+                row.add_css_class("suggested-action");
+            }
+            let doc_for_row = doc.clone();
+            let id = variant.id;
+            row.connect_clicked(move |_| {
+                if let Some(tab) = current_tab(&doc_for_row) {
+                    tab.selected_variant.set(Some(id));
+                }
+                render_variant_ui(&doc_for_row);
+            });
+            doc.variant_ui.list.append(&row);
+        }
+    }
+
+    let selected = selected_id.and_then(|id| {
+        variant_rows
+            .iter()
+            .find(|variant| variant.id == id)
+            .cloned()
+    });
+    let editor_key = selected_id.map(|id| (tab.id, id));
+    if doc.variant_ui.editor_variant.get() != editor_key {
+        let draft = tab.variant_draft.borrow().clone();
+        let text = draft
+            .filter(|(id, _)| Some(*id) == selected_id)
+            .map(|(_, text)| text)
+            .or_else(|| selected.as_ref().map(|variant| variant.text.clone()))
+            .unwrap_or_default();
+        // Set the key first: the editor's changed handler, if connected, must
+        // associate this programmatic load with the newly selected variant.
+        doc.variant_ui.editor_variant.set(editor_key);
+        doc.variant_ui.editor.buffer().set_text(&text);
+    }
+    let has_selection = selected_id.is_some();
+    doc.variant_ui.save_edit.set_sensitive(has_selection);
+    doc.variant_ui.copy.set_sensitive(has_selection);
+    doc.variant_ui.discard.set_sensitive(has_selection);
+    doc.variant_ui.stash_fragment.set_sensitive(has_selection);
+    refresh_variant_busy_state(doc);
+    // During switch-page the notebook still names the outgoing page; use the
+    // explicitly resolved tab for the branch button's selection state too.
+    let busy = doc.inflight.get() || doc.plan_busy.get();
+    doc.variant_ui
+        .branch
+        .set_sensitive(!busy && selected_id.is_some());
+
+    while let Some(child) = doc.variant_ui.stash_list.first_child() {
+        doc.variant_ui.stash_list.remove(&child);
+    }
+    if stash_rows.is_empty() {
+        let empty = gtk::Label::new(None);
+        i18n::label(&empty, "No stashed fragments");
+        empty.add_css_class("dim-label");
+        doc.variant_ui.stash_list.append(&empty);
+    } else {
+        for entry in stash_rows {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let text = gtk::Label::new(Some(&entry.text));
+            text.set_wrap(true);
+            text.set_xalign(0.0);
+            text.set_selectable(true);
+            text.set_hexpand(true);
+            row.append(&text);
+            let insert = gtk::Button::new();
+            i18n::button(&insert, "Insert at caret");
+            let doc_for_insert = doc.clone();
+            let tab_id = tab.id;
+            let entry_id = entry.id;
+            insert.connect_clicked(move |_| {
+                insert_stash_at_caret(&doc_for_insert, tab_id, entry_id);
+            });
+            row.append(&insert);
+            doc.variant_ui.stash_list.append(&row);
+        }
+    }
+}
+
+/// Build the collapsible Variants section. Generation buttons are connected
+/// with the AI channel in `open_editor`; editing, discard, copy and stash are
+/// local explicit acts and never touch the proposal slot.
+fn build_variant_ui(doc: &Rc<EditorDoc>) {
+    i18n::toggle(&doc.variant_ui.toggle, "Variants");
+    i18n::tooltip(
+        &doc.variant_ui.toggle,
+        "Generate, edit and branch non-destructive text variants",
+    );
+    i18n::placeholder(&doc.variant_ui.notes, "Notes or instruction (optional)");
+    doc.variant_ui.notes.set_hexpand(true);
+    i18n::toggle(
+        &doc.variant_ui.dialectical,
+        "Dialectical (thesis + antithesis)",
+    );
+    i18n::button(&doc.variant_ui.generate, "Generate variants");
+    i18n::button(&doc.variant_ui.branch, "Branch selected");
+    i18n::button(&doc.variant_ui.save_edit, "Save");
+    i18n::button(&doc.variant_ui.copy, "Copy");
+    i18n::button(&doc.variant_ui.discard, "Discard");
+    i18n::button(&doc.variant_ui.stash_fragment, "Stash selected fragment");
+    i18n::tooltip(
+        &doc.variant_ui.save_edit,
+        "Save the edited text as a new child; the parent remains unchanged",
+    );
+    i18n::tooltip(
+        &doc.variant_ui.copy,
+        "Copy the variant without changing the draft",
+    );
+    i18n::tooltip(
+        &doc.variant_ui.discard,
+        "Discard without deleting; fragments can be stashed",
+    );
+    i18n::tooltip(
+        &doc.variant_ui.stash_fragment,
+        "Discard the selected variant, then stash an exact selected fragment",
+    );
+
+    let ui = &doc.variant_ui;
+    ui.section.set_margin_start(12);
+    ui.section.set_margin_end(12);
+    ui.section.set_margin_bottom(8);
+    ui.section.append(&ui.notes);
+    ui.section.append(&ui.dialectical);
+    let generate_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    generate_row.append(&ui.generate);
+    generate_row.append(&ui.branch);
+    ui.section.append(&generate_row);
+
+    let list_scroll = gtk::ScrolledWindow::new();
+    list_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    list_scroll.set_max_content_height(160);
+    list_scroll.set_child(Some(&ui.list));
+    ui.section.append(&list_scroll);
+    ui.section.append(&ui.editor_scroll);
+    let edit_actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    edit_actions.append(&ui.save_edit);
+    edit_actions.append(&ui.copy);
+    edit_actions.append(&ui.discard);
+    ui.section.append(&edit_actions);
+
+    let stash_heading = gtk::Label::new(None);
+    i18n::label(&stash_heading, "Stash");
+    stash_heading.add_css_class("heading");
+    stash_heading.set_halign(gtk::Align::Start);
+    ui.section.append(&stash_heading);
+    ui.section.append(&ui.stash_fragment);
+    let stash_scroll = gtk::ScrolledWindow::new();
+    stash_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    stash_scroll.set_max_content_height(140);
+    stash_scroll.set_child(Some(&ui.stash_list));
+    ui.section.append(&stash_scroll);
+    ui.status.set_wrap(true);
+    ui.status.set_xalign(0.0);
+    ui.status.add_css_class("dim-label");
+    ui.section.append(&ui.status);
+    ui.section.set_visible(false);
+
+    {
+        let doc_for_toggle = doc.clone();
+        ui.toggle.connect_toggled(move |toggle| {
+            doc_for_toggle
+                .variant_ui
+                .section
+                .set_visible(toggle.is_active());
+            if toggle.is_active() {
+                reveal_panel(&doc_for_toggle);
+                render_variant_ui(&doc_for_toggle);
+            }
+        });
+    }
+    {
+        let doc_for_edit = doc.clone();
+        ui.editor.buffer().connect_changed(move |buffer| {
+            let Some((tab_id, variant_id)) = doc_for_edit.variant_ui.editor_variant.get() else {
+                return;
+            };
+            if let Some(tab) = tab_by_id(&doc_for_edit, tab_id) {
+                *tab.variant_draft.borrow_mut() = Some((variant_id, buffer_text(buffer)));
+            }
+        });
+    }
+    {
+        let doc_for_save = doc.clone();
+        ui.save_edit.connect_clicked(move |_| {
+            let Some(tab) = current_tab(&doc_for_save) else {
+                return;
+            };
+            let Some(parent_id) = tab.selected_variant.get() else {
+                return;
+            };
+            let text = buffer_text(&doc_for_save.variant_ui.editor.buffer());
+            let result =
+                tab.variant_book
+                    .borrow_mut()
+                    .edit_variant(parent_id, &text, "Edited variant");
+            match result {
+                Ok(id) => {
+                    record_variant_graph(
+                        &tab,
+                        id,
+                        Some(parent_id),
+                        "Edited variant",
+                        &text,
+                        &buffer_text(&tab.buffer),
+                    );
+                    tab.selected_variant.set(Some(id));
+                    render_variant_ui(&doc_for_save);
+                    set_variant_status(&doc_for_save, "Saved", false);
+                }
+                Err(error) => set_variant_status(&doc_for_save, &error, true),
+            }
+        });
+    }
+    {
+        let doc_for_copy = doc.clone();
+        ui.copy.connect_clicked(move |_| {
+            let text = buffer_text(&doc_for_copy.variant_ui.editor.buffer());
+            if text.trim().is_empty() {
+                return;
+            }
+            if let Some(display) = gtk::gdk::Display::default() {
+                display.clipboard().set_text(&text);
+                set_variant_status(&doc_for_copy, "Copied to clipboard", false);
+            }
+        });
+    }
+    {
+        let doc_for_discard = doc.clone();
+        ui.discard.connect_clicked(move |_| {
+            let Some(tab) = current_tab(&doc_for_discard) else {
+                return;
+            };
+            let Some(id) = tab.selected_variant.get() else {
+                return;
+            };
+            if tab.variant_book.borrow_mut().discard(id) {
+                render_variant_ui(&doc_for_discard);
+            }
+        });
+    }
+    {
+        let doc_for_stash = doc.clone();
+        ui.stash_fragment.connect_clicked(move |_| {
+            let Some(tab) = current_tab(&doc_for_stash) else {
+                return;
+            };
+            let Some(id) = tab.selected_variant.get() else {
+                return;
+            };
+            let buffer = doc_for_stash.variant_ui.editor.buffer();
+            let Some((start, end)) = buffer.selection_bounds() else {
+                set_variant_status(
+                    &doc_for_stash,
+                    "Select a fragment in the variant editor first.",
+                    true,
+                );
+                return;
+            };
+            let fragment = buffer.text(&start, &end, true).to_string();
+            let result = tab.variant_book.borrow_mut().stash_fragment(id, &fragment);
+            match result {
+                Ok(_) => {
+                    render_variant_ui(&doc_for_stash);
+                    set_variant_status(&doc_for_stash, "Stashed fragment", false);
+                }
+                Err(error) => set_variant_status(&doc_for_stash, &error, true),
+            }
+        });
+    }
+    render_variant_ui(doc);
+}
+
+/// The five bipolar rhetorical controls (AW-B08). The popover owns only
+/// widgets and the session values; `round_selections` remains the single
+/// route by which those values reach every editor request shape.
+fn build_rhetoric_ui(doc: &Rc<EditorDoc>) -> gtk::MenuButton {
+    use crate::rhetoric::{RhetoricalControls, RhetoricalDimension};
+
+    let button = gtk::MenuButton::new();
+    button.set_label(&i18n::msg("Rhetoric"));
+    i18n::tooltip(
+        &button,
+        "Rhetorical controls — five bipolar generation rules",
+    );
+    let popover = gtk::Popover::new();
+    popover.set_has_arrow(true);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    content.set_margin_top(10);
+    content.set_margin_bottom(10);
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+
+    let heading = gtk::Label::new(None);
+    i18n::label(&heading, "Rhetorical controls");
+    heading.add_css_class("heading");
+    heading.set_halign(gtk::Align::Start);
+    content.append(&heading);
+    let explanation = gtk::Label::new(None);
+    i18n::label(
+        &explanation,
+        "Each non-zero value becomes a generation rule; zero is neutral.",
+    );
+    explanation.set_wrap(true);
+    explanation.set_xalign(0.0);
+    explanation.add_css_class("dim-label");
+    content.append(&explanation);
+
+    // These call-site literals are extraction markers. The dimension and
+    // pole methods in the pure core provide the stable identifiers, while
+    // xgettext still sees every user-facing msgid in editor_win.rs.
+    let dimension_labels = [
+        i18n::msgid("Directness"),
+        i18n::msgid("Concreteness"),
+        i18n::msgid("Confidence"),
+        i18n::msgid("Emotionality"),
+        i18n::msgid("Cooperativeness"),
+    ];
+    let pole_labels = [
+        i18n::msgid("Indirect"),
+        i18n::msgid("Direct"),
+        i18n::msgid("Abstract"),
+        i18n::msgid("Concrete"),
+        i18n::msgid("Cautious"),
+        i18n::msgid("Assertive"),
+        i18n::msgid("Factual"),
+        i18n::msgid("Emotional"),
+        i18n::msgid("Confrontational"),
+        i18n::msgid("Cooperative"),
+    ];
+    let scales: Rc<RefCell<Vec<(RhetoricalDimension, gtk::Scale)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+
+    for (index, dimension) in RhetoricalDimension::ALL.into_iter().enumerate() {
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let title = gtk::Label::new(None);
+        i18n::label(&title, dimension_labels[index]);
+        title.set_halign(gtk::Align::Start);
+        title.set_hexpand(true);
+        title_row.append(&title);
+        let value = doc.rhetorical.borrow().value(dimension);
+        let value_label = gtk::Label::new(Some(&value.to_string()));
+        value_label.set_halign(gtk::Align::End);
+        title_row.append(&value_label);
+        row.append(&title_row);
+
+        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, -100.0, 100.0, 1.0);
+        scale.set_value(f64::from(value));
+        scale.set_draw_value(false);
+        scale.set_digits(0);
+        scale.set_hexpand(true);
+        i18n::tooltip(&scale, "Negative to positive rhetorical value");
+        {
+            let state = doc.rhetorical.clone();
+            let value_label = value_label.clone();
+            scale.connect_value_changed(move |scale| {
+                let value = scale.value() as i32;
+                state.borrow_mut().set(dimension, value);
+                value_label.set_text(&value.to_string());
+            });
+        }
+        row.append(&scale);
+
+        let poles = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let negative = gtk::Label::new(None);
+        i18n::label(&negative, pole_labels[index * 2]);
+        negative.set_xalign(0.0);
+        negative.set_hexpand(true);
+        poles.append(&negative);
+        let positive = gtk::Label::new(None);
+        i18n::label(&positive, pole_labels[index * 2 + 1]);
+        positive.set_xalign(1.0);
+        poles.append(&positive);
+        row.append(&poles);
+        content.append(&row);
+        scales.borrow_mut().push((dimension, scale));
+    }
+
+    let reset = gtk::Button::new();
+    i18n::button(&reset, "Reset rhetorical controls");
+    reset.set_halign(gtk::Align::End);
+    {
+        let state = doc.rhetorical.clone();
+        let scales = scales.clone();
+        reset.connect_clicked(move |_| {
+            for (_, scale) in scales.borrow().iter() {
+                scale.set_value(0.0);
+            }
+            *state.borrow_mut() = RhetoricalControls::default();
+        });
+    }
+    content.append(&reset);
+    popover.set_child(Some(&content));
+    button.set_popover(Some(&popover));
+    button
+}
+
+/// Insert a stashed fragment into the explicit current draft at its caret.
+/// The tab identity check mirrors the conversation Insert action: a stale row
+/// can never redirect text into a different document.
+fn insert_stash_at_caret(doc: &Rc<EditorDoc>, tab_id: u64, entry_id: u64) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    if tab.id != tab_id {
+        return;
+    }
+    let entry = tab.variant_book.borrow().stash_entry(entry_id).cloned();
+    let Some(entry) = entry else {
+        return;
+    };
+    let document = buffer_text(&tab.buffer);
+    let cursor = tab.buffer.cursor_position() as usize;
+    let insertion = match variants::stash_insertion(&document, cursor, &entry.text) {
+        Ok(insertion) => insertion,
+        Err(error) => {
+            set_variant_status(doc, &error, true);
+            return;
+        }
+    };
+    // Force one gate snapshot exactly like the existing conversation Insert
+    // action. The changed handler then marks dirty and abandons stale AI state.
+    *tab.last_edit.borrow_mut() = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_millis(
+            (TYPING_BURST_MS + 10) as u64,
+        ))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut caret = tab.buffer.iter_at_offset(tab.buffer.cursor_position());
+    tab.buffer.insert(&mut caret, &insertion);
+    tab.buffer.place_cursor(&caret);
+    record_graph_revision(
+        &tab,
+        Vec::new(),
+        "Stashed fragment",
+        &document,
+        &buffer_text(&tab.buffer),
+    );
+    set_variant_status(doc, "Inserted at caret", false);
 }
 
 /// Build the AW-11 read-only pre-send inspector. The toggle lives in the AI
@@ -2407,6 +3498,7 @@ fn refresh_instruct_bar_state(doc: &EditorDoc, has_selection: bool) {
     let question = doc.question_toggle.is_active();
     doc.instruct_bar.set_visible(question || has_selection);
     refresh_intent_menu_state(doc, has_selection);
+    refresh_variant_busy_state(doc);
 }
 
 fn refresh_current_instruct_bar_state(doc: &EditorDoc) {
@@ -2502,6 +3594,379 @@ fn set_instruct_status(doc: &EditorDoc, msgid: &str, error: bool) {
     if error {
         doc.instruct_status.add_css_class("error");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Variant Tournament (AW-B05) — editor controller
+// ---------------------------------------------------------------------------
+
+fn tournament_source(tab: &Tab) -> Option<(usize, usize, String, history::Scope)> {
+    let content = buffer_text(&tab.buffer);
+    let chars: Vec<char> = content.chars().collect();
+    if let Some((start, end)) = tab.buffer.selection_bounds()
+        && end.offset() > start.offset()
+        && end.offset() as usize <= chars.len()
+    {
+        let start = start.offset() as usize;
+        let end = end.offset() as usize;
+        return Some((
+            start,
+            end,
+            chars[start..end].iter().collect(),
+            history::Scope::Selection,
+        ));
+    }
+    if chars.is_empty() {
+        return None;
+    }
+    Some((0, chars.len(), content, history::Scope::Document))
+}
+
+fn refresh_tournament_controls(doc: &EditorDoc) {
+    let session = doc.tournament_state.borrow().clone();
+    match session.as_ref() {
+        Some(session) => doc
+            .tournament_ui
+            .refresh_controls(Some(&session.tournament), doc.tournament_busy.get()),
+        None => doc
+            .tournament_ui
+            .refresh_controls(None, doc.tournament_busy.get()),
+    }
+}
+
+fn render_tournament(doc: &Rc<EditorDoc>) {
+    let session = doc.tournament_state.borrow().clone();
+    if let Some(session) = session {
+        let scope = match session.scope {
+            history::Scope::Selection => i18n::msg("Selection"),
+            history::Scope::Document => i18n::msg("Whole document"),
+            history::Scope::Question => i18n::msg("Question"),
+        };
+        doc.tournament_ui
+            .set_source(&scope, session.source.chars().count());
+        doc.tournament_ui
+            .render(&session.tournament, &session.scores);
+    } else {
+        doc.tournament_ui.clear();
+    }
+    refresh_tournament_controls(doc);
+}
+
+fn invalidate_tournament_comparison(doc: &Rc<EditorDoc>) {
+    let had_ranking = {
+        let mut state = doc.tournament_state.borrow_mut();
+        let Some(session) = state.as_mut() else {
+            return;
+        };
+        if session.tournament.continuation().is_some() {
+            return;
+        }
+        let had_ranking = session.tournament.ranking().is_some();
+        session.tournament.invalidate_ranking();
+        had_ranking
+    };
+    if had_ranking {
+        doc.tournament_ui
+            .set_status("Scores or weights changed — compare again", false);
+        doc.tournament_ui.set_continuation_enabled(false);
+        refresh_tournament_controls(doc);
+    }
+}
+
+fn clear_tournament(doc: &Rc<EditorDoc>) {
+    let round = doc.tournament_round.get();
+    doc.tournament_round.set(None);
+    doc.tournament_busy.set(false);
+    if let Some(round) = round
+        && let Some(tab) = tab_by_id(doc, round.tab_id)
+        && tab
+            .pending_request
+            .borrow()
+            .as_ref()
+            .is_some_and(|pending| pending.generation == round.generation)
+    {
+        cancel_pending_request(doc, &tab);
+    }
+    doc.tournament_state.borrow_mut().take();
+    doc.tournament_ui.clear();
+    refresh_tournament_controls(doc);
+}
+
+fn start_tournament_generation(doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<TournamentMsg>) {
+    if doc.tournament_busy.get() || doc.inflight.get() || doc.plan_busy.get() {
+        return;
+    }
+    if doc.tournament_state.borrow().is_some() {
+        return;
+    }
+    if let Err(error) = doc.tournament_ui.weights() {
+        doc.tournament_ui.set_error(&error);
+        return;
+    }
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let Some((start, end, source, scope)) = tournament_source(&tab) else {
+        doc.tournament_ui.set_status("Add source text first", true);
+        return;
+    };
+    let document_text = buffer_text(&tab.buffer);
+    let target = TabTarget::new(&tab);
+    let config = crate::settings::Store::open().ai_config();
+    let selections = round_selections(doc, tab.id);
+    let inspector = begin_request_round(doc, &tab);
+    let generation = tab.request_generation.get();
+    doc.tournament_round.set(Some(RequestRound {
+        tab_id: tab.id,
+        generation,
+    }));
+    doc.tournament_busy.set(true);
+    refresh_tournament_controls(doc);
+    doc.tournament_ui
+        .set_status("Generating distinct variants…", false);
+    let tx = tx.clone();
+    relm4::spawn(async move {
+        let outcome = ai::generate_tournament_variants_with_inspector(
+            &config,
+            &selections,
+            &source,
+            inspector,
+        )
+        .await;
+        let _ = tx.send(TournamentMsg {
+            kind: TournamentRequestKind::Generate,
+            outcome,
+            generation,
+            target,
+            start,
+            end,
+            source,
+            document_text,
+            scope,
+        });
+    });
+}
+
+fn start_tournament_recombination(
+    doc: &Rc<EditorDoc>,
+    tx: &std::sync::mpsc::Sender<TournamentMsg>,
+) {
+    if doc.tournament_busy.get() || doc.inflight.get() || doc.plan_busy.get() {
+        return;
+    }
+    let session = doc.tournament_state.borrow().clone();
+    let Some(session) = session else {
+        return;
+    };
+    let finalists = session.tournament.finalist_variants();
+    if finalists.len() != 2 || !tab_target_is_current(doc, &session.target) {
+        return;
+    }
+    let Some(tab) = current_target_tab(doc, &session.target) else {
+        return;
+    };
+    let config = crate::settings::Store::open().ai_config();
+    let selections = round_selections(doc, tab.id);
+    let inspector = begin_request_round(doc, &tab);
+    let generation = tab.request_generation.get();
+    doc.tournament_round.set(Some(RequestRound {
+        tab_id: tab.id,
+        generation,
+    }));
+    doc.tournament_busy.set(true);
+    refresh_tournament_controls(doc);
+    doc.tournament_ui
+        .set_status("Recombining the best two variants…", false);
+    let tx = tx.clone();
+    let source = session.source.clone();
+    let document_text = session.document_text.clone();
+    let target = session.target.clone();
+    let start = session.start;
+    let end = session.end;
+    let scope = session.scope;
+    relm4::spawn(async move {
+        let outcome = ai::recombine_tournament_variants_with_inspector(
+            &config,
+            &selections,
+            &source,
+            &finalists,
+            inspector,
+        )
+        .await;
+        let _ = tx.send(TournamentMsg {
+            kind: TournamentRequestKind::Recombine,
+            outcome,
+            generation,
+            target,
+            start,
+            end,
+            source,
+            document_text,
+            scope,
+        });
+    });
+}
+
+fn handle_tournament_result(doc: &Rc<EditorDoc>, msg: TournamentMsg) {
+    let route = route_request_result(
+        &doc.tournament_round,
+        &msg.target,
+        msg.generation,
+        current_tab(doc).map(|tab| tab.id),
+    );
+    finish_request_round(doc, &msg.target, msg.generation);
+    if route.complete_round {
+        doc.tournament_busy.set(false);
+        refresh_tournament_controls(doc);
+    }
+    if !route.complete_round || !route.land_on_current_tab {
+        return;
+    }
+    if matches!(&msg.outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
+        doc.tournament_ui
+            .set_status("Request cancelled before sending.", false);
+        return;
+    }
+
+    match msg.kind {
+        TournamentRequestKind::Generate => {
+            let drafts = match msg.outcome {
+                Ok(drafts) => drafts,
+                Err(error) => {
+                    doc.tournament_ui.set_error(&error);
+                    return;
+                }
+            };
+            let mut tournament = match Tournament::new(&msg.source) {
+                Ok(tournament) => tournament,
+                Err(error) => {
+                    doc.tournament_ui.set_error(&error);
+                    return;
+                }
+            };
+            if let Err(error) = tournament.add_initial_round(drafts) {
+                doc.tournament_ui.set_error(&error);
+                return;
+            }
+            let tournament_target_id = msg.target.id;
+            *doc.tournament_state.borrow_mut() = Some(TournamentSession {
+                graph_session: uuid::Uuid::new_v4().to_string(),
+                target: msg.target,
+                start: msg.start,
+                end: msg.end,
+                source: msg.source,
+                document_text: msg.document_text,
+                scope: msg.scope,
+                tournament,
+                scores: BTreeMap::new(),
+            });
+            record_tournament_graph(doc, tournament_target_id);
+            render_tournament(doc);
+            doc.tournament_ui.set_status(
+                "Variants generated — score each criterion, then compare",
+                false,
+            );
+        }
+        TournamentRequestKind::Recombine => {
+            let drafts = match msg.outcome {
+                Ok(drafts) => drafts,
+                Err(error) => {
+                    doc.tournament_ui.set_error(&error);
+                    return;
+                }
+            };
+            let result = {
+                let mut state = doc.tournament_state.borrow_mut();
+                let Some(session) = state.as_mut() else {
+                    return;
+                };
+                if session.target.id != msg.target.id || session.source != msg.source {
+                    return;
+                }
+                session.tournament.recombine(drafts).map(|_| {
+                    session.scores.clear();
+                })
+            };
+            if let Err(error) = result {
+                doc.tournament_ui.set_error(&error);
+                return;
+            }
+            record_tournament_graph(doc, msg.target.id);
+            render_tournament(doc);
+            doc.tournament_ui.set_status(
+                "Round two generated — score, compare, then choose a variant",
+                false,
+            );
+        }
+    }
+}
+
+fn choose_tournament_variant(doc: &Rc<EditorDoc>, id: String) {
+    let session = doc.tournament_state.borrow().clone();
+    let Some(session) = session else {
+        return;
+    };
+    if !tab_target_is_current(doc, &session.target) {
+        doc.tournament_ui
+            .set_status("Return to the tournament's source tab first", true);
+        return;
+    }
+    let Some(tab) = current_target_tab(doc, &session.target) else {
+        return;
+    };
+    let content = buffer_text(&tab.buffer);
+    let chars: Vec<char> = content.chars().collect();
+    if session.start > session.end
+        || session.end > chars.len()
+        || chars[session.start..session.end].iter().collect::<String>() != session.source
+    {
+        doc.tournament_ui.set_status(
+            "The source changed — start a new tournament instead of applying this variant",
+            true,
+        );
+        return;
+    }
+    let chosen = {
+        let mut state = doc.tournament_state.borrow_mut();
+        let Some(session) = state.as_mut() else {
+            return;
+        };
+        match session.tournament.choose_continuation(&id) {
+            Ok(chosen) => chosen,
+            Err(error) => {
+                doc.tournament_ui.set_error(&error);
+                return;
+            }
+        }
+    };
+    let proposal = ai::proposal_from_replacement(&session.source, chosen.text.clone());
+    let model = crate::settings::Store::open().ai_config().model;
+    let instruction = format!(
+        "Variant tournament — {} — {}",
+        chosen.name, chosen.intended_effect
+    );
+    if let Some(old) = tab.proposal.borrow_mut().take() {
+        record_pending(doc, &old, Outcome::Unanswered);
+    }
+    let pending = PendingProposal {
+        proposal,
+        start: session.start,
+        end: session.end,
+        instruction,
+        model,
+        thread_key: tab_history_key(&tab),
+        scope: session.scope,
+        graph_parents: vec![tab_tournament_graph_id(&session, &chosen.id)],
+    };
+    *tab.proposal.borrow_mut() = Some(pending.clone());
+    render_diff(doc, &pending);
+    doc.diff_panel.set_visible(true);
+    refresh_panel_signal(doc);
+    render_tournament(doc);
+    doc.tournament_ui.set_status(
+        "Variant selected — review the proposal, then Accept or Reject",
+        false,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3213,11 +4678,7 @@ fn record_turn(doc: &Rc<EditorDoc>, key: &str, turn: history::Turn) {
 /// closed tab — UX-F3: a switch no longer abandons; the proposal is
 /// the tab's and rides it).
 fn record_pending(doc: &Rc<EditorDoc>, pending: &PendingProposal, outcome: Outcome) {
-    let mut turn = history::pending_turn(
-        history::Scope::Selection,
-        &pending.instruction,
-        &pending.model,
-    );
+    let mut turn = history::pending_turn(pending.scope, &pending.instruction, &pending.model);
     history::set_proposal(
         &mut turn,
         pending.proposal.clone(),
@@ -3370,6 +4831,7 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
     let Some(pending) = tab.proposal.borrow().clone() else {
         return;
     };
+    let root_content = buffer_text(&tab.buffer);
     if pending.end > tab.buffer.end_iter().offset() as usize {
         eprintln!("[re-gestalt] editor: proposal range is stale — dropped, not spliced");
         drop_proposal(doc, &tab, Outcome::Unanswered);
@@ -3394,6 +4856,13 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
     eprintln!(
         "[re-gestalt] editor: proposal accepted ({} characters replaced)",
         pending.proposal.replacement.chars().count()
+    );
+    record_graph_revision(
+        &tab,
+        pending.graph_parents.clone(),
+        &pending.instruction,
+        &root_content,
+        &buffer_text(&tab.buffer),
     );
     drop_proposal(doc, &tab, Outcome::Accepted);
 }
@@ -4078,6 +5547,34 @@ fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn, tab_id: u64) {
     doc.thread_detail.set_visible(true);
 }
 
+/// Show a /btw answer without recording it. The only persistence action is
+/// the explicitly labelled button; until that click, neither the thread cache
+/// nor its disk file receives the question or answer.
+fn show_transient_answer(doc: &Rc<EditorDoc>, turn: &history::Turn, target: &TabTarget) {
+    show_turn_detail(doc, turn, target.id);
+    let add = gtk::Button::new();
+    i18n::button(&add, "Add answer to context");
+    i18n::tooltip(
+        &add,
+        "Persist this answer in the conversation only after your explicit click",
+    );
+    let doc_for_add = doc.clone();
+    let turn_for_add = turn.clone();
+    let key = target.thread_key.clone();
+    add.connect_clicked(move |button| {
+        let Some(answer) = turn_for_add.answer.as_deref() else {
+            return;
+        };
+        if crate::side_channel::persist_answer(answer, true).is_none() {
+            return;
+        }
+        record_turn(&doc_for_add, &key, turn_for_add.clone());
+        button.set_sensitive(false);
+        set_instruct_status(&doc_for_add, &i18n::msg("Added answer to context"), false);
+    });
+    doc.thread_detail.append(&add);
+}
+
 /// Programmatic document rewrite (plan applies): the applying guard keeps
 /// the changed handler from dropping the plan/proposal this very apply
 /// owns; dirty + title + placeholder still sync.
@@ -4089,6 +5586,12 @@ fn write_document_text(doc: &EditorDoc, text: &str) {
         tab.buffer.set_text(text);
     }
     doc.applying.set(false);
+}
+
+fn record_plan_revision(doc: &EditorDoc, root_content: &str, content: &str) {
+    if let Some(tab) = current_tab(doc) {
+        record_graph_revision(&tab, Vec::new(), "Plan edit", root_content, content);
+    }
 }
 
 /// The burst boundary for typed text. The buffer's INSERT and
@@ -4212,6 +5715,7 @@ fn accept_plan_edit(doc: &Rc<EditorDoc>, index: usize) {
         }
     };
     write_document_text(doc, &next);
+    record_plan_revision(doc, &document, &next);
     // UX-07: applying a plan's edit IS the plan's acceptance — the
     // thread's latest plan turn records it.
     record_plan_applied(doc);
@@ -4265,6 +5769,7 @@ fn accept_plan_edit_at(doc: &Rc<EditorDoc>, index: usize, occurrence: usize) {
         }
     };
     write_document_text(doc, &next);
+    record_plan_revision(doc, &document, &next);
     // UX-07: applying a plan's edit IS the plan's acceptance — the
     // thread's latest plan turn records it.
     record_plan_applied(doc);
@@ -4307,6 +5812,7 @@ fn apply_all_unique(doc: &Rc<EditorDoc>) {
         Some(text) => text,
         None => return,
     };
+    let root_content = text.clone();
     for edit in &unique {
         let resolved = ai::resolve_anchor(&text, edit);
         text = match ai::apply_resolved(&text, &resolved) {
@@ -4329,6 +5835,7 @@ fn apply_all_unique(doc: &Rc<EditorDoc>) {
         ai::resolve_plan(&text, &rest)
     };
     write_document_text(doc, &text);
+    record_plan_revision(doc, &root_content, &text);
     // UX-07: the batch applied — the thread's latest plan turn
     // records the acceptance.
     record_plan_applied(doc);
@@ -4426,6 +5933,15 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             "Question mode — ask about the document instead of editing (read-only)",
         );
 
+        // AW-B05 opens a separate, non-destructive tournament surface in the
+        // same AI sidebar. Its toggle is independent of Question mode.
+        let tournament_toggle = gtk::ToggleButton::new();
+        i18n::toggle(&tournament_toggle, "Tournament");
+        i18n::tooltip(
+            &tournament_toggle,
+            "Generate, compare, recombine and explicitly choose a variant",
+        );
+
         // Snapshots cross from reqwest tasks to the GTK main context over
         // this editor-owned channel. Each round clones the sender; there is
         // no process-global request registry.
@@ -4477,14 +5993,21 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             plan_edits: Rc::new(RefCell::new(Vec::new())),
             plan_busy: Rc::new(Cell::new(false)),
             plan_round: Rc::new(Cell::new(None)),
+            tournament_toggle: tournament_toggle.clone(),
+            tournament_ui: TournamentUi::new(),
+            tournament_state: Rc::new(RefCell::new(None)),
+            tournament_busy: Rc::new(Cell::new(false)),
+            tournament_round: Rc::new(Cell::new(None)),
             threads: RefCell::new(HashMap::new()),
             question_toggle: question_toggle.clone(),
+            context_ui: ContextUi::new(),
             thread_section: gtk::Box::new(gtk::Orientation::Vertical, 6),
             thread_list: gtk::Box::new(gtk::Orientation::Vertical, 2),
             thread_empty: gtk::Label::new(None),
             thread_clear: gtk::Button::new(),
             thread_detail: gtk::Box::new(gtk::Orientation::Vertical, 6),
             thread_answer_text: gtk::TextView::new(),
+            variant_ui: VariantUi::new(),
             search_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
             search_entry: gtk::Entry::new(),
             replace_entry: gtk::Entry::new(),
@@ -4498,6 +6021,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             autosave_scheduled: Rc::new(Cell::new(false)),
             recovery_offered: Rc::new(Cell::new(false)),
             thinking: Rc::new(RefCell::new(ThinkingUiState::default())),
+            rhetorical: Rc::new(RefCell::new(crate::rhetoric::RhetoricalControls::default())),
             sampling: Rc::new(Cell::new(0)),
             presentation: Rc::new(Cell::new(0)),
             textart: Rc::new(Cell::new(0)),
@@ -4507,6 +6031,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         });
 
         build_inspector_ui(&doc);
+        build_context_ui(&doc);
+        build_variant_ui(&doc);
 
         // The struct-built action buttons carry their translated,
         // registered labels right after construction.
@@ -4577,6 +6103,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         header.pack_end(&close_button);
         header.pack_end(&toggle_button);
         header.pack_end(&plan_toggle);
+        header.pack_end(&tournament_toggle);
         header.pack_end(&panel_toggle);
 
         // The model selector (UX-01; audit F01/F10): the editor shows
@@ -5144,6 +6671,12 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         contract_button.set_popover(Some(&contract_popover));
         header.pack_end(&contract_button);
 
+        // AW-B08 reads the five session values in round_selections for edit,
+        // plan, chat, variant and tournament rounds. The assistant transport
+        // keeps its existing selections and is intentionally not changed.
+        let rhetoric_button = build_rhetoric_ui(&doc);
+        header.pack_end(&rhetoric_button);
+
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
 
@@ -5182,10 +6715,14 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         let header_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         header_spacer.set_hexpand(true);
         panel_header.append(&header_spacer);
+        panel_header.append(&doc.variant_ui.toggle);
         panel_header.append(&doc.question_toggle);
+        panel_header.append(&doc.context_ui.toggle);
         panel_header.append(&doc.inspector_toggle);
         panel.append(&panel_header);
         panel.append(&doc.inspector_panel);
+        panel.append(&doc.context_ui.section);
+        panel.append(&doc.variant_ui.section);
         let intent_menu = build_instruct_bar(&doc);
         panel.append(&doc.instruct_bar);
         let (accept_button, reject_button) = build_diff_panel(&doc);
@@ -5198,7 +6735,20 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         // The AI thread (UX-08, DEC-0057): the conversation lives in
         // the panel — the turn list, the re-show area, Clear history.
         build_thread_ui(&doc);
+        let tournament_on_change: Rc<dyn Fn()> = Rc::new({
+            let doc = doc.clone();
+            move || invalidate_tournament_comparison(&doc)
+        });
+        let tournament_on_continue: Rc<dyn Fn(String)> = Rc::new({
+            let doc = doc.clone();
+            move |id| choose_tournament_variant(&doc, id)
+        });
+        doc.tournament_ui
+            .set_handlers(tournament_on_change, tournament_on_continue);
         panel.append(&doc.thread_section);
+        // AW-B05 lives beside the conversation; it is hidden until its header
+        // toggle is used and never writes the document while rendering.
+        panel.append(&doc.tournament_ui.panel);
 
         // The split view: sidebar = the AI panel (right), content = the
         // document. pin-sidebar (measured): the toggle fully owns
@@ -5241,6 +6791,16 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             let doc_t = doc.clone();
             doc.panel_toggle.connect_toggled(move |toggle| {
                 doc_t.split.set_show_sidebar(toggle.is_active());
+            });
+        }
+        {
+            let doc_t = doc.clone();
+            doc.tournament_toggle.connect_toggled(move |toggle| {
+                doc_t.tournament_ui.panel.set_visible(toggle.is_active());
+                if toggle.is_active() {
+                    reveal_panel(&doc_t);
+                    render_tournament(&doc_t);
+                }
             });
         }
         {
@@ -5463,6 +7023,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                                 instruction,
                                 model,
                                 thread_key,
+                                scope: history::Scope::Selection,
+                                // Resolve the current accepted head at Accept;
+                                // a proposal alone must not create graph nodes.
+                                graph_parents: Vec::new(),
                             };
                             eprintln!(
                                 "[re-gestalt] editor: proposal for offsets {start}..{end} ({} hunks)",
@@ -5523,6 +7087,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         target,
                         instruction,
                         model,
+                        ephemeral,
                     } = msg;
                     let route = route_request_result(
                         &doc.instruct_round,
@@ -5552,7 +7117,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         continue;
                     }
                     if !current_round || !current_target {
-                        record_unlanded_chat(&doc, &target, &instruction, &model, outcome);
+                        if !ephemeral {
+                            record_unlanded_chat(&doc, &target, &instruction, &model, outcome);
+                        }
                         continue;
                     }
                     let Some(tab) = current_target_tab(&doc, &target) else {
@@ -5564,7 +7131,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         // still happened against ITS document — the
                         // answer arrived but was never seen
                         // (Unanswered); an error records as errored.
-                        record_unlanded_chat(&doc, &target, &instruction, &model, outcome);
+                        if !ephemeral {
+                            record_unlanded_chat(&doc, &target, &instruction, &model, outcome);
+                        }
                         continue;
                     };
                     let mut turn =
@@ -5575,12 +7144,24 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                             // Copy is the user's act; applying never
                             // happens, DEC-0057 §7).
                             history::set_answer(&mut turn, answer);
+                            if ephemeral {
+                                set_instruct_status(
+                                    &doc,
+                                    &i18n::msg("Ephemeral /btw answer \u{2014} not saved"),
+                                    false,
+                                );
+                                show_transient_answer(&doc, &turn, &target);
+                                continue;
+                            }
                             set_instruct_status(&doc, "", false);
                         }
                         Err(e) => {
                             let text = e.clone();
                             eprintln!("[re-gestalt] editor: chat failed: {text}");
                             set_instruct_status(&doc, &text, true);
+                            if ephemeral {
+                                continue;
+                            }
                             history::set_error(&mut turn, &e);
                         }
                     }
@@ -5592,6 +7173,287 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     record_turn(&doc, &key, turn);
                 }
                 gtk::glib::ControlFlow::Continue
+            });
+        }
+
+        // AW-B01 variant rounds use the same inspector and stable tab/round
+        // routing as the other editor requests. The variant book is the branch
+        // history; the ordinary AI thread remains reserved for edit/chat turns.
+        let (variant_tx, variant_rx) = std::sync::mpsc::channel::<VariantMsg>();
+        {
+            let doc = doc.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                while let Ok(msg) = variant_rx.try_recv() {
+                    let VariantMsg {
+                        outcome,
+                        generation,
+                        target,
+                        instruction,
+                        model,
+                        mode,
+                        parent_id,
+                        source_text,
+                        document_text,
+                    } = msg;
+                    let route = route_request_result(
+                        &doc.instruct_round,
+                        &target,
+                        generation,
+                        current_tab(&doc).map(|tab| tab.id),
+                    );
+                    let current_round = route.complete_round;
+                    let current_target = route.land_on_current_tab;
+                    finish_request_round(&doc, &target, generation);
+                    if current_round {
+                        doc.inflight.set(false);
+                        doc.propose_button.set_sensitive(true);
+                        refresh_current_instruct_bar_state(&doc);
+                        refresh_variant_busy_state(&doc);
+                    }
+                    if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
+                        if current_round && current_target {
+                            set_variant_status(&doc, "Request cancelled before sending.", false);
+                        }
+                        continue;
+                    }
+                    if !current_round {
+                        continue;
+                    }
+                    let Some(tab) = tab_by_id(&doc, target.id) else {
+                        eprintln!("[re-gestalt] editor: variant result for a closed tab");
+                        continue;
+                    };
+                    match outcome {
+                        Ok(generated) => {
+                            let count = generated.len();
+                            let graph_round: Vec<(String, String)> = generated
+                                .iter()
+                                .map(|item| (item.label.clone(), item.text.clone()))
+                                .collect();
+                            let result = tab.variant_book.borrow_mut().add_generated(
+                                parent_id,
+                                &source_text,
+                                mode,
+                                generated,
+                            );
+                            match result {
+                                Ok(ids) => {
+                                    for (id, (label, text)) in ids.iter().copied().zip(graph_round)
+                                    {
+                                        record_variant_graph(
+                                            &tab,
+                                            id,
+                                            parent_id,
+                                            &label,
+                                            &text,
+                                            &document_text,
+                                        );
+                                    }
+                                    tab.selected_variant.set(ids.first().copied());
+                                    if current_target {
+                                        render_variant_ui(&doc);
+                                        set_variant_status(&doc, "Variants generated", false);
+                                    }
+                                    eprintln!(
+                                        "[re-gestalt] editor: generated {} variant(s) for tab {}",
+                                        count, target.id
+                                    );
+                                }
+                                Err(error) => {
+                                    if current_target {
+                                        set_variant_status(&doc, &error, true);
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if current_target {
+                                set_variant_status(&doc, &error, true);
+                            }
+                            // A failed variant round is meta-history, not a
+                            // document edit and never a proposal.
+                            let mut turn = history::pending_turn(
+                                history::Scope::Question,
+                                &instruction,
+                                &model,
+                            );
+                            history::set_error(&mut turn, &error);
+                            record_turn(&doc, &tab_history_key(&tab), turn);
+                        }
+                    }
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        }
+
+        // Generate a root round from the selection (or whole document), or a
+        // sub-variant round from the selected variant's current editable text.
+        // Both paths use the same exact-request inspector and append nodes.
+        let run_variants =
+            move |doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<VariantMsg>, branch: bool| {
+                if doc.inflight.get() || doc.plan_busy.get() {
+                    return;
+                }
+                let Some(tab) = current_tab(doc) else {
+                    return;
+                };
+                let mode = if doc.variant_ui.dialectical.is_active() {
+                    VariantMode::Dialectical
+                } else {
+                    VariantMode::Distinct
+                };
+                let notes = doc.variant_ui.notes.text().trim().to_string();
+                let document = buffer_text(&tab.buffer);
+                let document_text = document.clone();
+                let (parent_id, source) = if branch {
+                    let Some(parent_id) = tab.selected_variant.get() else {
+                        set_variant_status(doc, "Select a variant to branch.", true);
+                        return;
+                    };
+                    let source = buffer_text(&doc.variant_ui.editor.buffer());
+                    if source.trim().is_empty() {
+                        set_variant_status(doc, "The selected variant is empty.", true);
+                        return;
+                    }
+                    (Some(parent_id), source)
+                } else {
+                    let selection = selected_buffer_text(&tab);
+                    let source = variants::source_from_selection(selection.as_deref(), &document)
+                        .to_string();
+                    if source.trim().is_empty() && notes.is_empty() {
+                        set_variant_status(doc, "Notes or source text required.", true);
+                        return;
+                    }
+                    (None, source)
+                };
+                let target = TabTarget::new(&tab);
+                let config = crate::settings::Store::open().ai_config();
+                let model = config.model.clone();
+                let instruction = if notes.is_empty() {
+                    "Generate variants".to_string()
+                } else {
+                    notes.clone()
+                };
+                let selections = round_selections(doc, tab.id);
+                doc.inflight.set(true);
+                doc.propose_button.set_sensitive(false);
+                set_variant_status(doc, "Asking the AI\u{2026}", false);
+                refresh_variant_busy_state(doc);
+                let inspector = begin_request_round(doc, &tab);
+                let generation = tab.request_generation.get();
+                doc.instruct_round.set(Some(RequestRound {
+                    tab_id: tab.id,
+                    generation,
+                }));
+                let tx = tx.clone();
+                relm4::spawn(async move {
+                    let outcome = ai::generate_variants_with_inspector(
+                        &config,
+                        &selections,
+                        &source,
+                        &notes,
+                        mode,
+                        inspector,
+                    )
+                    .await;
+                    let _ = tx.send(VariantMsg {
+                        outcome,
+                        generation,
+                        target,
+                        instruction,
+                        model,
+                        mode,
+                        parent_id,
+                        source_text: source,
+                        document_text,
+                    });
+                });
+            };
+        {
+            let doc_for_generate = doc.clone();
+            let tx_for_generate = variant_tx.clone();
+            doc.variant_ui.generate.connect_clicked(move |_| {
+                run_variants(&doc_for_generate, &tx_for_generate, false);
+            });
+        }
+        {
+            let doc_for_branch = doc.clone();
+            let tx_for_branch = variant_tx.clone();
+            doc.variant_ui.branch.connect_clicked(move |_| {
+                run_variants(&doc_for_branch, &tx_for_branch, true);
+            });
+        }
+
+        // AW-B05 uses the same cross-thread bridge as the other editor AI
+        // flows. Only the main context touches the Rc widgets and session.
+        let (tournament_tx, tournament_rx) = std::sync::mpsc::channel::<TournamentMsg>();
+        {
+            let doc = doc.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                while let Ok(msg) = tournament_rx.try_recv() {
+                    handle_tournament_result(&doc, msg);
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        }
+        {
+            let doc = doc.clone();
+            let tx = tournament_tx.clone();
+            let generate = doc.tournament_ui.generate.clone();
+            generate.connect_clicked(move |_| {
+                start_tournament_generation(&doc, &tx);
+            });
+        }
+        {
+            let doc = doc.clone();
+            let compare = doc.tournament_ui.compare.clone();
+            compare.connect_clicked(move |_| {
+                let session = doc.tournament_state.borrow().clone();
+                let Some(mut session) = session else {
+                    return;
+                };
+                let weights = match doc.tournament_ui.weights() {
+                    Ok(weights) => weights,
+                    Err(error) => {
+                        doc.tournament_ui.set_error(&error);
+                        return;
+                    }
+                };
+                let scores = match doc.tournament_ui.read_scores(&session.tournament) {
+                    Ok(scores) => scores,
+                    Err(error) => {
+                        doc.tournament_ui.set_error(&error);
+                        return;
+                    }
+                };
+                if let Err(error) = session.tournament.compare(weights, &scores) {
+                    doc.tournament_ui.set_error(&error);
+                    return;
+                }
+                session.scores = scores;
+                *doc.tournament_state.borrow_mut() = Some(session);
+                render_tournament(&doc);
+                let round = doc
+                    .tournament_state
+                    .borrow()
+                    .as_ref()
+                    .map(|session| session.tournament.current_round_number())
+                    .unwrap_or(0);
+                if round == 1 {
+                    doc.tournament_ui
+                        .set_status("Ranked — recombine the best two for round two", false);
+                } else {
+                    doc.tournament_ui
+                        .set_status("Ranked — explicitly choose which variant continues", false);
+                }
+            });
+        }
+        {
+            let doc = doc.clone();
+            let tx = tournament_tx.clone();
+            let recombine = doc.tournament_ui.recombine.clone();
+            recombine.connect_clicked(move |_| {
+                start_tournament_recombination(&doc, &tx);
             });
         }
 
@@ -5634,8 +7496,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                             tx: &std::sync::mpsc::Sender<ProposeMsg>,
                             chat_tx: &std::sync::mpsc::Sender<ChatMsg>,
                             contract_override: Option<usize>| {
-            if doc.inflight.get() {
-                return; // one round at a time (the `proposing` guard)
+            if doc.inflight.get() || doc.plan_busy.get() || doc.tournament_busy.get() {
+                return; // one round at a time across all editor AI flows
             }
             let instruction = doc.instruct_entry.text().trim().to_string();
             if instruction.is_empty() {
@@ -5657,25 +7519,50 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 .selection_bounds()
                 .map(|(s, e)| (s.offset(), e.offset()));
             let chars: Vec<char> = buffer_text(&tab.buffer).chars().collect();
+            let content: String = chars.iter().collect();
+            let tags = context_tags_from_buffer(&tab.buffer);
+            let ephemeral_question = crate::side_channel::parse_btw(&instruction, &content);
+            let ephemeral = ephemeral_question.is_some();
 
-            if doc.question_toggle.is_active() {
+            if doc.question_toggle.is_active() || ephemeral {
                 // --- The Question round (UX-08): the chat call — free
                 // text, never JSON, never applied to the document
                 // (DEC-0057 §7). The context: the selection (the
                 // question is ABOUT it) or the whole document; the
                 // thread history rides along (the multi-turn value).
-                let context = match instruct_gate(sel_offsets) {
+                let (context, freeze) = match instruct_gate(sel_offsets) {
                     Some((s, e)) if e <= chars.len() => {
-                        let selection: String = chars[s..e].iter().collect();
-                        let content: String = chars.iter().collect();
-                        let (before, after) = context_around(&content, s, e);
-                        chat_context(Some((&selection, &before, &after)), "")
+                        match tags.project_selection(&content, crate::context::TextSpan::new(s, e))
+                        {
+                            Ok(projected) => {
+                                let (before, after) = context_around(
+                                    &projected.document,
+                                    projected.start,
+                                    projected.end,
+                                );
+                                (
+                                    chat_context(Some((&projected.selection, &before, &after)), ""),
+                                    projected.freeze,
+                                )
+                            }
+                            Err(error) => {
+                                set_instruct_status(doc, &error, true);
+                                return;
+                            }
+                        }
                     }
-                    _ => {
-                        let content: String = chars.iter().collect();
-                        chat_context(None, &content)
-                    }
+                    _ => match tags.project(&content) {
+                        Ok(projected) => (chat_context(None, &projected.text), projected.freeze),
+                        Err(error) => {
+                            set_instruct_status(doc, &error, true);
+                            return;
+                        }
+                    },
                 };
+                let ephemeral_question = ephemeral_question.map(|mut question| {
+                    question.context = context.clone();
+                    question
+                });
                 doc.inflight.set(true);
                 doc.propose_button.set_sensitive(false);
                 refresh_instruct_bar_state(doc, current_has_selection(doc));
@@ -5687,18 +7574,25 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 // key the round still fails honestly in the status line.
                 let config = crate::settings::Store::open().ai_config();
                 let model = config.model.clone();
-                // The thread history for the chat round (the lazy disk
-                // load — the restart re-offers the conversation).
-                let key = tab_history_key(&tab);
-                let history_lines = {
-                    let dir = history::history_dir();
-                    let mut threads = doc.threads.borrow_mut();
-                    let thread = threads.entry(key.clone()).or_insert_with(|| {
-                        dir.as_ref()
-                            .and_then(|d| history::read_history(d, &key))
-                            .unwrap_or_default()
-                    });
-                    history::history_context(&thread.turns)
+                // Ordinary questions use the persistent thread. A /btw
+                // question deliberately uses an empty history and never
+                // reads or writes that thread unless the user later opts in.
+                let (round_instruction, history_lines) = if let Some(question) = ephemeral_question
+                {
+                    (question.question, Vec::new())
+                } else {
+                    let key = tab_history_key(&tab);
+                    let history_lines = {
+                        let dir = history::history_dir();
+                        let mut threads = doc.threads.borrow_mut();
+                        let thread = threads.entry(key.clone()).or_insert_with(|| {
+                            dir.as_ref()
+                                .and_then(|d| history::read_history(d, &key))
+                                .unwrap_or_default()
+                        });
+                        history::history_context(&thread.turns)
+                    };
+                    (instruction.clone(), history_lines)
                 };
                 let chat_tx = chat_tx.clone();
                 // Stream the answer live into the preview (the UX-04
@@ -5706,7 +7600,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 let delta_tx = idelta_for_propose.clone();
                 // The thinking controls (AW-04): the round reads the
                 // state at send time (owned — no borrow across await).
-                let selections = round_selections(doc, tab.id);
+                let mut selections = round_selections(doc, tab.id);
+                selections.freeze = freeze;
                 let inspector = begin_request_round(doc, &tab);
                 let generation = tab.request_generation.get();
                 doc.instruct_round.set(Some(RequestRound {
@@ -5719,7 +7614,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         &selections,
                         &history_lines,
                         &context,
-                        &instruction,
+                        &round_instruction,
                         Some(delta_tx),
                         inspector,
                     )
@@ -5728,8 +7623,9 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         outcome,
                         generation,
                         target,
-                        instruction,
+                        instruction: round_instruction,
                         model,
+                        ephemeral,
                     });
                 });
                 return;
@@ -5749,9 +7645,18 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             if sel_end > chars.len() {
                 return; // the buffer moved under us — drop, never guess
             }
-            let selection: String = chars[sel_start..sel_end].iter().collect();
-            let content: String = chars.iter().collect();
-            let (before, after) = context_around(&content, sel_start, sel_end);
+            let projected = match tags
+                .project_selection(&content, crate::context::TextSpan::new(sel_start, sel_end))
+            {
+                Ok(projected) => projected,
+                Err(error) => {
+                    set_instruct_status(doc, &error, true);
+                    return;
+                }
+            };
+            let selection = projected.selection.clone();
+            let (before, after) =
+                context_around(&projected.document, projected.start, projected.end);
             doc.inflight.set(true);
             doc.propose_button.set_sensitive(false);
             refresh_instruct_bar_state(doc, current_has_selection(doc));
@@ -5768,6 +7673,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // contract belongs to this targeted edit round only; plan and
             // question rounds do not silently inherit an unvalidated one.
             let mut selections = round_selections(doc, tab.id);
+            selections.freeze = projected.freeze;
             let budget = contracts::change_budget_at(doc.budget.get());
             let contract_index = contract_override.unwrap_or(doc.contract.get());
             selections.contract =
@@ -5927,6 +7833,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     if current_round {
                         doc.plan_busy.set(false);
                         refresh_plan_busy_controls(&doc);
+                        refresh_variant_busy_state(&doc);
                         if current_target {
                             doc.plan_preview.set_visible(false);
                         }
@@ -6023,8 +7930,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
 
         let pdelta_for_run = pdelta_tx.clone();
         let run_plan = move |doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<PlanMsg>| {
-            if doc.plan_busy.get() {
-                return; // one plan round at a time (the planBusy guard)
+            if doc.plan_busy.get() || doc.inflight.get() || doc.tournament_busy.get() {
+                return; // one round at a time across all editor AI flows
             }
             let instruction = doc.plan_input.text().trim().to_string();
             if instruction.is_empty() {
@@ -6036,8 +7943,16 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             };
             let target = TabTarget::new(&tab);
             let document = buffer_text(&tab.buffer);
+            let projected = match context_tags_from_buffer(&tab.buffer).project(&document) {
+                Ok(projected) => projected,
+                Err(error) => {
+                    set_plan_status(doc, &error, true);
+                    return;
+                }
+            };
             doc.plan_busy.set(true);
             doc.plan_run.set_sensitive(false);
+            refresh_variant_busy_state(doc);
             set_plan_status(doc, "Asking the AI\u{2026}", false);
             doc.plan_preview.clear();
             doc.plan_preview.set_visible(false);
@@ -6050,7 +7965,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             let delta_tx = pdelta_for_run.clone();
             // The thinking controls (AW-04): the round reads the state
             // at send time (owned — no borrow across await).
-            let selections = round_selections(doc, tab.id);
+            let mut selections = round_selections(doc, tab.id);
+            selections.freeze = projected.freeze.clone();
             let inspector = begin_request_round(doc, &tab);
             let generation = tab.request_generation.get();
             doc.plan_round.set(Some(RequestRound {
@@ -6058,9 +7974,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 generation,
             }));
             relm4::spawn(async move {
-                let outcome = ai::propose_plan_stream_with_inspector(
+                let outcome = ai::propose_plan_stream_with_inspector_and_projection(
                     &config,
                     &selections,
+                    &projected,
                     &document,
                     &instruction,
                     Some(delta_tx),
@@ -6146,8 +8063,13 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 doc.plan_edits.borrow_mut().clear();
                 render_plan(doc);
             }
+            if doc.tournament_state.borrow().is_some() || doc.tournament_busy.get() {
+                clear_tournament(doc);
+                doc.tournament_toggle.set_active(false);
+            }
             set_instruct_status(doc, "", false);
             let incoming_tab = tab_for_page(doc, page);
+            set_context_status(doc, "", false);
             let incoming_has_selection = incoming_tab.as_ref().is_some_and(|tab| {
                 tab.buffer
                     .selection_bounds()
@@ -6200,6 +8122,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // AW-11 follows the same incoming-page identity rule: the
             // inspector shows this tab's current prepared request, if any.
             render_inspector_for_tab(doc, incoming_tab.as_deref());
+            // AW-B01 branch books and the editable variant view follow the
+            // incoming document, never the outgoing tab's selection. Inside
+            // switch-page `current_page()` still names the outgoing page.
+            render_variant_ui_for_tab(doc, incoming_tab.as_deref());
         });
 
         // The first tab: the window always shows at least one document
@@ -6633,6 +8559,19 @@ mod tests {
         // end < start is not a valid span (defensive — the buffer never
         // yields one, but the gate pins the contract).
         assert_eq!(instruct_gate(Some((7, 2))), None);
+    }
+
+    #[test]
+    fn context_masks_compress_into_character_spans() {
+        let spans = spans_from_mask(&[false, true, true, false, true]);
+        assert_eq!(
+            spans,
+            vec![
+                crate::context::TextSpan::new(1, 3),
+                crate::context::TextSpan::new(4, 5),
+            ]
+        );
+        assert!(spans_from_mask(&[false, false]).is_empty());
     }
 
     #[test]

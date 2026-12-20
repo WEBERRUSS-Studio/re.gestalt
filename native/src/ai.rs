@@ -26,10 +26,13 @@ use futures_util::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::context::RequestProjection;
 use crate::contracts::{self, ContractReport};
 use crate::prompt_build::{self, PromptSelections};
 use crate::sampling::{self, SamplingParams};
 use crate::thinking;
+use crate::tournament::{self, VariantDraft};
+use crate::variants;
 
 /// Overall timeout for a chat-completion request (connect + response).
 /// Without this, a hanging API endpoint would block the send button
@@ -1567,6 +1570,30 @@ pub async fn send_chat_with_inspector(
     Ok(strip_thinking_tags(&raw))
 }
 
+/// Generate a validated set of independent variants. This deliberately uses
+/// the same `chat_raw_with_inspector` transport as chat/edit/plan: the inspector
+/// snapshot is the exact serialized body sent after confirmation, including a
+/// non-streaming fallback attempt.
+pub async fn generate_variants_with_inspector(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    source: &str,
+    notes: &str,
+    mode: variants::VariantMode,
+    inspector: Option<RequestInspector>,
+) -> Result<Vec<variants::GeneratedVariant>, String> {
+    let messages: Vec<ChatMessage> = variants::messages(sel, source, notes, mode)
+        .into_iter()
+        .map(|(role, content)| ChatMessage { role, content })
+        .collect();
+    // Variants are a structured, non-streaming contract. Streaming JSON would
+    // expose half-written alternatives and make the inspector retry contract
+    // needlessly difficult to reason about.
+    let raw = chat_raw_with_inspector(config, sel, messages, None, inspector).await?;
+    let raw = strip_thinking_tags(&raw);
+    variants::parse_generated(&raw, mode)
+}
+
 /// The edit contract's messages (PURE — the assembly the tests pin):
 /// the edit system prompt COMPOSED with the writing controls (DEC-0058),
 /// then the context/selection/instruction user block.
@@ -1607,6 +1634,17 @@ fn edit_proposal(sel: &PromptSelections, selection: &str, replacement: String) -
         replacement,
         diff,
         contract_report,
+    }
+}
+
+/// Turn an explicitly chosen variant into the same reviewable proposal shape
+/// as an AI edit. No contract is silently inherited from another flow, and
+/// the caller still has to Accept before the buffer changes.
+pub fn proposal_from_replacement(selection: &str, replacement: String) -> EditProposal {
+    EditProposal {
+        diff: diff_selection(selection, &replacement),
+        replacement,
+        contract_report: None,
     }
 }
 
@@ -1890,6 +1928,86 @@ pub fn resolve_plan(document: &str, edits: &[PlannedEdit]) -> Vec<ResolvedEdit> 
         .collect()
 }
 
+fn byte_offset_at_char(text: &str, char_index: usize) -> Option<usize> {
+    if char_index == text.chars().count() {
+        return Some(text.len());
+    }
+    text.char_indices()
+        .nth(char_index)
+        .map(|(byte_index, _)| byte_index)
+}
+
+fn unclear_projected_edit(edit: &PlannedEdit, status: &str) -> ResolvedEdit {
+    ResolvedEdit {
+        edit: edit.clone(),
+        status: status.to_string(),
+        range: None,
+        occurrences: None,
+        diff: diff_selection(&edit.old, &edit.new),
+    }
+}
+
+/// Resolve a model edit against a filtered request and the original source
+/// together. Filtering can join text across an excluded gap, so resolving only
+/// against the source is not sufficient. A unique edit must have one `old`
+/// occurrence in each snapshot and those occurrences must map to the same
+/// source range. The old-only anchor is intentional: later applies re-resolve
+/// against the current source document, not against a stale filtered snapshot.
+fn resolve_projected_plan(
+    projection: &RequestProjection,
+    source: &str,
+    edits: &[PlannedEdit],
+) -> Vec<ResolvedEdit> {
+    if projection.text == source {
+        return resolve_plan(source, edits);
+    }
+    edits
+        .iter()
+        .map(|edit| {
+            let request_hits = find_occurrences(&projection.text, &edit.old);
+            let source_hits = find_occurrences(source, &edit.old);
+            if request_hits.len() != 1 || source_hits.len() != 1 {
+                let status = if request_hits.len() > 1 || source_hits.len() > 1 {
+                    "ambiguous"
+                } else {
+                    "missing"
+                };
+                return unclear_projected_edit(edit, status);
+            }
+            let request_start = request_hits[0];
+            let request_end = request_start + edit.old.len();
+            let Some((source_start_char, source_end_char)) =
+                projection.source_char_range(&projection.text, request_start, request_end)
+            else {
+                return unclear_projected_edit(edit, "missing");
+            };
+            let (Some(source_start), Some(source_end)) = (
+                byte_offset_at_char(source, source_start_char),
+                byte_offset_at_char(source, source_end_char),
+            ) else {
+                return unclear_projected_edit(edit, "missing");
+            };
+            if source_start != source_hits[0]
+                || source_end != source_hits[0] + edit.old.len()
+                || source.get(source_start..source_end) != Some(edit.old.as_str())
+            {
+                return unclear_projected_edit(edit, "missing");
+            }
+            let normalized = PlannedEdit {
+                context_before: String::new(),
+                context_after: String::new(),
+                ..edit.clone()
+            };
+            let resolved = resolve_anchor(source, &normalized);
+            if resolved.status == "unique" && resolved.range == Some([source_start, source_end]) {
+                resolved
+            } else {
+                unclear_projected_edit(edit, "ambiguous")
+            }
+        })
+        .collect()
+}
+
 /// Splices a unique edit into the document. `Err` codes for the two
 /// unclear states — the caller (UI) must ask, never guess.
 pub fn apply_resolved(document: &str, resolved: &ResolvedEdit) -> Result<String, String> {
@@ -1960,14 +2078,62 @@ pub async fn propose_plan_stream_with_inspector(
     delta_tx: Option<std::sync::mpsc::Sender<String>>,
     inspector: Option<RequestInspector>,
 ) -> Result<Vec<ResolvedEdit>, String> {
+    let projection = crate::context::ContextTags::default().project(document)?;
+    propose_plan_stream_impl(
+        config,
+        sel,
+        &projection,
+        document,
+        instruction,
+        delta_tx,
+        inspector,
+    )
+    .await
+}
+
+/// Plan transport with separate request and apply snapshots. AW-B02 sends a
+/// filtered request document but only accepts an anchor when its occurrence
+/// maps to the same unique occurrence in the original document. The returned
+/// edit uses an old-only anchor so the editor's later apply-time re-resolution
+/// cannot silently target a different occurrence.
+pub async fn propose_plan_stream_with_inspector_and_projection(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    projection: &RequestProjection,
+    source_document: &str,
+    instruction: &str,
+    delta_tx: Option<std::sync::mpsc::Sender<String>>,
+    inspector: Option<RequestInspector>,
+) -> Result<Vec<ResolvedEdit>, String> {
+    propose_plan_stream_impl(
+        config,
+        sel,
+        projection,
+        source_document,
+        instruction,
+        delta_tx,
+        inspector,
+    )
+    .await
+}
+
+async fn propose_plan_stream_impl(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    projection: &RequestProjection,
+    source_document: &str,
+    instruction: &str,
+    delta_tx: Option<std::sync::mpsc::Sender<String>>,
+    inspector: Option<RequestInspector>,
+) -> Result<Vec<ResolvedEdit>, String> {
     let started = std::time::Instant::now();
 
-    let messages = plan_messages(sel, document, instruction);
+    let messages = plan_messages(sel, &projection.text, instruction);
 
     let raw = chat_raw_with_inspector(config, sel, messages, delta_tx.as_ref(), inspector).await?;
 
     let edits = extract_edits(&raw)?;
-    let resolved = resolve_plan(document, &edits);
+    let resolved = resolve_projected_plan(projection, source_document, &edits);
     eprintln!(
         "[re-gestalt] ai: plan proposal ok: {} edits, {:?} in {:?}",
         resolved.len(),
@@ -1975,6 +2141,192 @@ pub async fn propose_plan_stream_with_inspector(
         started.elapsed()
     );
     Ok(resolved)
+}
+
+// ---------------------------------------------------------------------------
+// Variant Tournament (AW-B05): generation and recombination contracts.
+// ---------------------------------------------------------------------------
+//
+// These are chat calls with a JSON contract, not document writes. The pure
+// tournament model owns scoring and the two-round state machine; the UI owns
+// the user's scores and explicit continuation choice.
+
+const VARIANT_SYSTEM_PROMPT: &str = "\
+You are a Markdown writing assistant. Create several clearly different \
+variants of the supplied source text. Reply with ONE JSON object and nothing \
+else: {\"variants\":[{\"name\":\"...\",\"intended_effect\":\"...\",\"text\":\"...\"}]}. \
+Rules:
+- Return at least two variants, with different structures, approaches, or \
+  tones; do not merely change a few words.
+- Give every variant a short memorable name and a concrete intended effect.
+- Preserve the source's factual meaning and Markdown style.
+- Reply with the JSON object only: no prose, code fences, or explanations.";
+
+const RECOMBINATION_SYSTEM_PROMPT: &str = "\
+You are a Markdown writing assistant. Recombine the two supplied finalist \
+variants into two new, clearly different candidates. Reply with ONE JSON \
+object and nothing else: {\"variants\":[{\"name\":\"...\",\"intended_effect\":\"...\",\"text\":\"...\"}]}. \
+Rules:
+- Return exactly two variants: one synthesis of the finalists and one \
+  contrasting alternative that tests a different strength.
+- Give every variant a short memorable name and a concrete intended effect.
+- Preserve the source's factual meaning and Markdown style; do not copy either \
+  parent verbatim.
+- Reply with the JSON object only: no prose, code fences, or explanations.";
+
+pub const INVALID_TOURNAMENT_RESPONSE: &str = "invalid_tournament_response";
+
+/// Extract the `variants` array using the same fenced/whole/brace-scan ladder
+/// as the edit and plan contracts. Every item must contain all three string
+/// fields; malformed or empty responses are explicit errors, never guesses.
+fn extract_variant_drafts(raw: &str) -> Result<Vec<VariantDraft>, String> {
+    let cleaned = strip_thinking_tags(raw);
+    for candidate in json_candidates(&cleaned) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&candidate) else {
+            continue;
+        };
+        let Some(array) = value.get("variants").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut drafts = Vec::with_capacity(array.len());
+        let mut well_formed = !array.is_empty();
+        for item in array {
+            let Some(object) = item.as_object() else {
+                well_formed = false;
+                break;
+            };
+            let field = |name: &str| {
+                object
+                    .get(name)
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            };
+            let (Some(name), Some(intended_effect), Some(text)) =
+                (field("name"), field("intended_effect"), field("text"))
+            else {
+                well_formed = false;
+                break;
+            };
+            drafts.push(VariantDraft {
+                name,
+                intended_effect,
+                text,
+            });
+        }
+        if well_formed && drafts.len() >= 2 {
+            return Ok(drafts);
+        }
+    }
+    Err(INVALID_TOURNAMENT_RESPONSE.to_string())
+}
+
+fn generation_messages(sel: &PromptSelections, source: &str) -> Vec<ChatMessage> {
+    vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: prompt_build::compose_system(VARIANT_SYSTEM_PROMPT, sel),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: format!(
+                "Source text:\n---\n{source}\n---\n\nCreate the variants and reply with the JSON object only."
+            ),
+        },
+    ]
+}
+
+fn recombination_messages(
+    sel: &PromptSelections,
+    source: &str,
+    finalists: &[tournament::Variant],
+) -> Vec<ChatMessage> {
+    let finalists = finalists
+        .iter()
+        .enumerate()
+        .map(|(index, variant)| {
+            format!(
+                "{}. Name: {}\nIntended effect: {}\nText:\n---\n{}\n---",
+                index + 1,
+                variant.name,
+                variant.intended_effect,
+                variant.text
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: prompt_build::compose_system(RECOMBINATION_SYSTEM_PROMPT, sel),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: format!(
+                "Source text:\n---\n{source}\n---\n\nFinalists:\n{finalists}\n\nRecombine them and reply with the JSON object only."
+            ),
+        },
+    ]
+}
+
+pub async fn generate_tournament_variants(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    source: &str,
+) -> Result<Vec<VariantDraft>, String> {
+    generate_tournament_variants_with_inspector(config, sel, source, None).await
+}
+
+pub async fn generate_tournament_variants_with_inspector(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    source: &str,
+    inspector: Option<RequestInspector>,
+) -> Result<Vec<VariantDraft>, String> {
+    let raw = chat_raw_with_inspector(
+        config,
+        sel,
+        generation_messages(sel, source),
+        None,
+        inspector,
+    )
+    .await?;
+    extract_variant_drafts(&raw)
+}
+
+pub async fn recombine_tournament_variants(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    source: &str,
+    finalists: &[tournament::Variant],
+) -> Result<Vec<VariantDraft>, String> {
+    recombine_tournament_variants_with_inspector(config, sel, source, finalists, None).await
+}
+
+pub async fn recombine_tournament_variants_with_inspector(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    source: &str,
+    finalists: &[tournament::Variant],
+    inspector: Option<RequestInspector>,
+) -> Result<Vec<VariantDraft>, String> {
+    if finalists.len() != 2 {
+        return Err(tournament::INVALID_TOURNAMENT.to_string());
+    }
+    let raw = chat_raw_with_inspector(
+        config,
+        sel,
+        recombination_messages(sel, source, finalists),
+        None,
+        inspector,
+    )
+    .await?;
+    let drafts = extract_variant_drafts(&raw)?;
+    if drafts.len() != 2 {
+        return Err(INVALID_TOURNAMENT_RESPONSE.to_string());
+    }
+    Ok(drafts)
 }
 
 /// Fetches the available models from the /v1/models endpoint (the model
@@ -2021,13 +2373,16 @@ pub async fn fetch_models(config: &AIConfig) -> Result<Vec<String>, String> {
 mod tests {
     use super::{
         AIConfig, CHAT_SYSTEM_PROMPT, ChatRequest, ChatResponse, EDIT_SYSTEM_PROMPT, EditRound,
-        INVALID_EDIT_RESPONSE, PLAN_SYSTEM_PROMPT, PromptOptions, PromptSelections,
-        REQUEST_CANCELLED, RequestAttempt, RequestCancellation, RequestDecision, RequestInspector,
-        RequestSnapshot, StreamAccumulator, StreamOptions, build_api_url, chat_messages,
-        diff_selection, edit_messages, edit_proposal, extract_replacement, plan_messages,
-        post_request_body, propose_edit_stream_with_inspector, propose_plan_stream_with_inspector,
-        raw_content_of, sampling, sampling_body, sanitize_ai_params, send_chat_with_inspector,
-        send_prompt_with_inspector, serialize_request, strip_thinking_tags, thinking, word_spans,
+        INVALID_EDIT_RESPONSE, INVALID_TOURNAMENT_RESPONSE, PLAN_SYSTEM_PROMPT, PromptOptions,
+        PromptSelections, RECOMBINATION_SYSTEM_PROMPT, REQUEST_CANCELLED, RequestAttempt,
+        RequestCancellation, RequestDecision, RequestInspector, RequestSnapshot, StreamAccumulator,
+        StreamOptions, VARIANT_SYSTEM_PROMPT, build_api_url, chat_messages, diff_selection,
+        edit_messages, edit_proposal, extract_replacement, extract_variant_drafts,
+        generation_messages, plan_messages, post_request_body, proposal_from_replacement,
+        propose_edit_stream_with_inspector, propose_plan_stream_with_inspector, raw_content_of,
+        recombination_messages, sampling, sampling_body, sanitize_ai_params,
+        send_chat_with_inspector, send_prompt_with_inspector, serialize_request,
+        strip_thinking_tags, thinking, word_spans,
     };
     use crate::prompt_build;
     use crate::thinking::ThinkingDepth;
@@ -3514,6 +3869,73 @@ mod tests {
         assert_editor_fallback(EditorRound::Plan).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn projected_plan_uses_filtered_request_but_original_apply_snapshot() {
+        let (endpoint, bodies, server) = serve_http(vec![editor_success(EditorRound::Plan)]);
+        let source = "old SECRET document";
+        let projection = crate::context::ContextTags {
+            excluded: vec![crate::context::TextSpan::new(4, 11)],
+            frozen: Vec::new(),
+        }
+        .project(source)
+        .unwrap();
+        let result = super::propose_plan_stream_with_inspector_and_projection(
+            &test_config(endpoint),
+            &PromptSelections::default(),
+            &projection,
+            source,
+            "instruction",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let wire = bodies.recv_timeout(Duration::from_secs(3)).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+        let user = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "user")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(user.contains("old document"));
+        assert!(!user.contains("SECRET"));
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].status, "unique");
+        assert_eq!(result[0].edit.old, "old");
+        assert_eq!(result[0].range, Some([0, 3]));
+        let reapplied = super::resolve_anchor(source, &result[0].edit);
+        assert_eq!(reapplied.status, "unique");
+        assert_eq!(
+            super::apply_resolved(source, &reapplied).unwrap(),
+            "new SECRET document"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn projected_plan_rejects_an_anchor_created_by_joining_excluded_text() {
+        let source = "aXb";
+        let projection = crate::context::ContextTags {
+            excluded: vec![crate::context::TextSpan::new(1, 2)],
+            frozen: Vec::new(),
+        }
+        .project(source)
+        .unwrap();
+        let edits = vec![PlannedEdit {
+            context_before: String::new(),
+            old: "ab".to_string(),
+            new: "changed".to_string(),
+            context_after: String::new(),
+        }];
+        let resolved = super::resolve_projected_plan(&projection, source, &edits);
+        assert_eq!(resolved[0].status, "missing");
+        assert_eq!(resolved[0].range, None);
+    }
+
     /// f32 values serialize through f64 (0.7f32 → 0.699999988…): the
     /// table's decimal values are compared within float tolerance,
     /// never exactly.
@@ -3602,6 +4024,70 @@ mod tests {
             serde_json::json!({ "enable_thinking": true })
         );
         assert_eq!(body["reasoning_budget"], 8192);
+    }
+
+    #[test]
+    fn tournament_extractor_accepts_fenced_variants_and_rejects_missing_fields() {
+        let raw = "```json\n{\"variants\":[{\"name\":\"A\",\"intended_effect\":\"clear\",\"text\":\"one\"},{\"name\":\"B\",\"intended_effect\":\"bold\",\"text\":\"two\"}]}\n```";
+        let drafts = extract_variant_drafts(raw).unwrap();
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0].name, "A");
+        assert_eq!(drafts[1].text, "two");
+        let malformed = "{\"variants\":[{\"name\":\"A\",\"text\":\"one\"},{\"name\":\"B\",\"intended_effect\":\"bold\",\"text\":\"two\"}]}";
+        assert_eq!(
+            extract_variant_drafts(malformed),
+            Err(INVALID_TOURNAMENT_RESPONSE.to_string())
+        );
+    }
+
+    #[test]
+    fn tournament_prompts_compose_controls_and_name_both_finalists() {
+        let sel = PromptSelections {
+            tone: Some("Concise".to_string()),
+            ..Default::default()
+        };
+        let generated = generation_messages(&sel, "source");
+        assert!(generated[0].content.starts_with(VARIANT_SYSTEM_PROMPT));
+        assert!(generated[0].content.contains("Tone: Concise"));
+        assert!(generated[1].content.contains("source"));
+
+        let finalists = vec![
+            crate::tournament::Variant {
+                id: "r1v1".to_string(),
+                name: "Clear".to_string(),
+                intended_effect: "easy to scan".to_string(),
+                text: "clear text".to_string(),
+                round: 1,
+                parents: vec![],
+            },
+            crate::tournament::Variant {
+                id: "r1v2".to_string(),
+                name: "Bold".to_string(),
+                intended_effect: "decisive tone".to_string(),
+                text: "bold text".to_string(),
+                round: 1,
+                parents: vec![],
+            },
+        ];
+        let recombined = recombination_messages(&sel, "source", &finalists);
+        assert!(
+            recombined[0]
+                .content
+                .starts_with(RECOMBINATION_SYSTEM_PROMPT)
+        );
+        assert!(recombined[1].content.contains("Clear"));
+        assert!(recombined[1].content.contains("easy to scan"));
+        assert!(recombined[1].content.contains("Bold"));
+        assert!(recombined[1].content.contains("decisive tone"));
+    }
+
+    #[test]
+    fn chosen_variant_becomes_a_reviewable_proposal_without_a_contract() {
+        let proposal = proposal_from_replacement("old text", "new text".to_string());
+        assert_eq!(proposal.replacement, "new text");
+        assert!(proposal.contract_report.is_none());
+        assert!(proposal.diff.iter().any(|hunk| hunk.kind == "removed"));
+        assert!(proposal.diff.iter().any(|hunk| hunk.kind == "added"));
     }
 
     #[test]

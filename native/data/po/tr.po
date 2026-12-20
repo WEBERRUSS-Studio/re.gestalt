@@ -918,3 +918,179 @@ msgstr "İstek gönderildi. Sağlayıcı bekleniyor…"
 msgid "Request cancelled before sending."
 msgstr "Gönderilmeden önce istek iptal edildi."
 
+msgid "Add answer to context"
+msgstr "Yanıtı bağlama ekle"
+
+msgid "Added answer to context"
+msgstr "Yanıt bağlama eklendi"
+
+msgid "Clear context marks"
+msgstr "Bağlam işaretlerini temizle"
+
+msgid "Context"
+msgstr "Bağlam"
+
+msgid "Context marks cleared"
+msgstr "Bağlam işaretleri temizlendi"
+
+msgid "Ephemeral /btw answer — not saved"
+msgstr "Geçici /btw yanıtı — kaydedilmedi"
+
+msgid "Exclude from context"
+msgstr "Bağlamdan çıkar"
+
+msgid "Freeze passage"
+msgstr "Paragrafı dondur"
+
+msgid "Mark passages to exclude or freeze in AI requests"
+msgstr "Yapay zeka isteklerinde çıkarılacak veya dondurulacak paragrafları işaretle"
+
+msgid "Persist this answer in the conversation only after your explicit click"
+msgstr "Bu yanıtı yalnızca açık tıklamanızdan sonra konuşmaya kaydet"
+
+msgid "Select text first"
+msgstr "Önce metin seç"
+
+msgid "Marked as frozen in AI requests"
+msgstr "Yapay zeka isteklerinde dondurulmuş olarak işaretlendi"
+
+msgid "Marked as excluded from AI context"
+msgstr "Yapay zeka bağlamından çıkarılmış olarak işaretlendi"
+msgid "Variants"
+msgstr "Varyantlar"
+
+msgid "Generate, edit and branch non-destructive text variants"
+msgstr "Özgünü üzerine yazmadan varyant oluştur, düzenle ve dallandır"
+
+msgid "Notes or instruction (optional)"
+msgstr "Notlar veya talimat (isteğe bağlı)"
+
+msgid "Dialectical (thesis + antithesis)"
+msgstr "Diyalektik (tez + anti-tez)"
+
+msgid "Generate variants"
+msgstr "Varyantlar oluştur"
+
+msgid "Branch selected"
+msgstr "Seçili varyanttan dallan"
+
+msgid "Stash selected fragment"
+msgstr "Seçili parçayı sakla"
+
+msgid "No variants yet"
+msgstr "Henüz varyant yok"
+
+msgid "Stash"
+msgstr "Saklama"
+
+msgid "No stashed fragments"
+msgstr "Saklanan parça yok"
+
+msgid "Antithesis"
+msgstr "Antitez"
+
+msgid "Copy the variant without changing the draft"
+msgstr "Varyantı taslağı değiştirmeden kopyala"
+
+msgid "Discard the selected variant, then stash an exact selected fragment"
+msgstr "Seçili varyantı bırak ve tam seçili parçayı sakla"
+
+msgid "Discard without deleting; fragments can be stashed"
+msgstr "Silmeden bırak; parçalar saklanabilir"
+
+msgid "Notes or source text required."
+msgstr "Notlar veya kaynak metin gerekli."
+
+msgid "Save the edited text as a new child; the parent remains unchanged"
+msgstr "Düzenlenmiş metni yeni alt düğüm olarak kaydet; üst düğüm değişmez"
+
+msgid "Select a fragment in the variant editor first."
+msgstr "Önce varyant düzenleyicisinde bir parça seç."
+
+msgid "Select a variant to branch."
+msgstr "Dallanmak için bir varyant seç."
+
+msgid "Stashed fragment"
+msgstr "Parça saklandı"
+
+msgid "The selected variant is empty."
+msgstr "Seçili varyant boş."
+
+msgid "Thesis"
+msgstr "Tez"
+
+msgid "Variants generated"
+msgstr "Varyantlar oluşturuldu"
+
+msgid "discarded"
+msgstr "bırakıldı"
+
+msgid "Tournament"
+msgstr "Turnuva"
+
+msgid "Generate, compare, recombine and explicitly choose a variant"
+msgstr "Varyantları üret, karşılaştır, yeniden birleştir ve açıkça seç"
+
+msgid "Rhetoric"
+msgstr "Retorik"
+
+msgid "Rhetorical controls — five bipolar generation rules"
+msgstr "Retorik kontrolleri — beş bipolar üretim kuralı"
+
+msgid "Rhetorical controls"
+msgstr "Retorik kontrolleri"
+
+msgid "Each non-zero value becomes a generation rule; zero is neutral."
+msgstr "Sıfırdan farklı her değer bir üretim kuralına dönüşür; sıfır nötrdür."
+
+msgid "Directness"
+msgstr "Doğrudanlık"
+
+msgid "Concreteness"
+msgstr "Somutluk"
+
+msgid "Confidence"
+msgstr "Özgüven"
+
+msgid "Emotionality"
+msgstr "Duygusallık"
+
+msgid "Cooperativeness"
+msgstr "İşbirlikçilik"
+
+msgid "Indirect"
+msgstr "Dolaylı"
+
+msgid "Direct"
+msgstr "Doğrudan"
+
+msgid "Abstract"
+msgstr "Soyut"
+
+msgid "Concrete"
+msgstr "Somut"
+
+msgid "Cautious"
+msgstr "İhtiyatlı"
+
+msgid "Assertive"
+msgstr "Kesin"
+
+msgid "Factual"
+msgstr "Gerçekçi"
+
+msgid "Emotional"
+msgstr "Duygusal"
+
+msgid "Confrontational"
+msgstr "Yüzleştirici"
+
+msgid "Cooperative"
+msgstr "İşbirlikçi"
+
+msgid "Negative to positive rhetorical value"
+msgstr "Retorik değeri negatiften pozitife"
+
+msgid "Reset rhetorical controls"
+msgstr "Retorik kontrollerini sıfırla"
+

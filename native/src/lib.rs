@@ -30,7 +30,9 @@
 pub mod ai;
 pub mod autostart;
 pub mod capture;
+pub mod context;
 pub mod contracts;
+pub mod document_graph;
 pub mod editor;
 pub mod editor_win;
 pub mod history;
@@ -42,10 +44,15 @@ pub mod prompt_build;
 pub mod prompts;
 pub mod recovery;
 pub mod render;
+pub mod rhetoric;
 pub mod sampling;
 pub mod settings;
 pub mod settings_win;
+pub mod side_channel;
 pub mod thinking;
+pub mod tournament;
+pub mod tournament_ui;
+pub mod variants;
 
 use std::path::PathBuf;
 

@@ -918,3 +918,179 @@ msgstr "Richiesta inviata. In attesa del provider…"
 msgid "Request cancelled before sending."
 msgstr "Richiesta annullata prima dell’invio."
 
+msgid "Add answer to context"
+msgstr "Aggiungi risposta al contesto"
+
+msgid "Added answer to context"
+msgstr "Risposta aggiunta al contesto"
+
+msgid "Clear context marks"
+msgstr "Cancella segni del contesto"
+
+msgid "Context"
+msgstr "Contesto"
+
+msgid "Context marks cleared"
+msgstr "Segni del contesto cancellati"
+
+msgid "Ephemeral /btw answer — not saved"
+msgstr "Risposta effimera /btw — non salvata"
+
+msgid "Exclude from context"
+msgstr "Escludi dal contesto"
+
+msgid "Freeze passage"
+msgstr "Blocca passaggio"
+
+msgid "Mark passages to exclude or freeze in AI requests"
+msgstr "Segna i passaggi da escludere o bloccare nelle richieste AI"
+
+msgid "Persist this answer in the conversation only after your explicit click"
+msgstr "Salva questa risposta nella conversazione solo dopo il tuo clic esplicito"
+
+msgid "Select text first"
+msgstr "Seleziona prima il testo"
+
+msgid "Marked as frozen in AI requests"
+msgstr "Marcato come bloccato nelle richieste AI"
+
+msgid "Marked as excluded from AI context"
+msgstr "Marcato come escluso dal contesto AI"
+msgid "Variants"
+msgstr "Varianti"
+
+msgid "Generate, edit and branch non-destructive text variants"
+msgstr "Genera, modifica e dirama varianti senza sovrascrivere l’originale"
+
+msgid "Notes or instruction (optional)"
+msgstr "Note o istruzione (facoltativo)"
+
+msgid "Dialectical (thesis + antithesis)"
+msgstr "Dialettico (tesi + antitesi)"
+
+msgid "Generate variants"
+msgstr "Genera varianti"
+
+msgid "Branch selected"
+msgstr "Dirama la variante selezionata"
+
+msgid "Stash selected fragment"
+msgstr "Salva il frammento selezionato"
+
+msgid "No variants yet"
+msgstr "Nessuna variante"
+
+msgid "Stash"
+msgstr "Memoria"
+
+msgid "No stashed fragments"
+msgstr "Nessun frammento salvato"
+
+msgid "Antithesis"
+msgstr "Antitesi"
+
+msgid "Copy the variant without changing the draft"
+msgstr "Copia la variante senza modificare la bozza"
+
+msgid "Discard the selected variant, then stash an exact selected fragment"
+msgstr "Scarta la variante selezionata e salva un frammento selezionato esatto"
+
+msgid "Discard without deleting; fragments can be stashed"
+msgstr "Scarta senza eliminare; i frammenti possono essere salvati"
+
+msgid "Notes or source text required."
+msgstr "Richiesti note o testo sorgente."
+
+msgid "Save the edited text as a new child; the parent remains unchanged"
+msgstr "Salva il testo modificato come nuovo figlio; il genitore resta invariato"
+
+msgid "Select a fragment in the variant editor first."
+msgstr "Seleziona prima un frammento nell’editor delle varianti."
+
+msgid "Select a variant to branch."
+msgstr "Seleziona una variante da diramare."
+
+msgid "Stashed fragment"
+msgstr "Frammento salvato"
+
+msgid "The selected variant is empty."
+msgstr "La variante selezionata è vuota."
+
+msgid "Thesis"
+msgstr "Tesi"
+
+msgid "Variants generated"
+msgstr "Varianti generate"
+
+msgid "discarded"
+msgstr "scartata"
+
+msgid "Tournament"
+msgstr "Torneo"
+
+msgid "Generate, compare, recombine and explicitly choose a variant"
+msgstr "Generare, confrontare, ricombinare e scegliere esplicitamente una variante"
+
+msgid "Rhetoric"
+msgstr "Retorica"
+
+msgid "Rhetorical controls — five bipolar generation rules"
+msgstr "Controlli retorici — cinque regole di generazione bipolari"
+
+msgid "Rhetorical controls"
+msgstr "Controlli retorici"
+
+msgid "Each non-zero value becomes a generation rule; zero is neutral."
+msgstr "Ogni valore diversa da zero diventa una regola di generazione; zero è neutrale."
+
+msgid "Directness"
+msgstr "Direzionalità"
+
+msgid "Concreteness"
+msgstr "Concretitudine"
+
+msgid "Confidence"
+msgstr "Fiducia"
+
+msgid "Emotionality"
+msgstr "Emotionalità"
+
+msgid "Cooperativeness"
+msgstr "Cooperatività"
+
+msgid "Indirect"
+msgstr "Indiretto"
+
+msgid "Direct"
+msgstr "Diretto"
+
+msgid "Abstract"
+msgstr "Astratto"
+
+msgid "Concrete"
+msgstr "Concreto"
+
+msgid "Cautious"
+msgstr "Cauteloso"
+
+msgid "Assertive"
+msgstr "Assertivo"
+
+msgid "Factual"
+msgstr "Fattuale"
+
+msgid "Emotional"
+msgstr "Emotivo"
+
+msgid "Confrontational"
+msgstr "Confrontazionale"
+
+msgid "Cooperative"
+msgstr "Cooperativo"
+
+msgid "Negative to positive rhetorical value"
+msgstr "Valore retorico da negativo a positivo"
+
+msgid "Reset rhetorical controls"
+msgstr "Reimposta controlli retorici"
+

@@ -918,3 +918,179 @@ msgstr "Requête envoyée. En attente du fournisseur…"
 msgid "Request cancelled before sending."
 msgstr "Requête annulée avant l’envoi."
 
+msgid "Add answer to context"
+msgstr "Ajouter la réponse au contexte"
+
+msgid "Added answer to context"
+msgstr "Réponse ajoutée au contexte"
+
+msgid "Clear context marks"
+msgstr "Effacer les marques de contexte"
+
+msgid "Context"
+msgstr "Contexte"
+
+msgid "Context marks cleared"
+msgstr "Marques de contexte effacées"
+
+msgid "Ephemeral /btw answer — not saved"
+msgstr "Réponse /btw éphémère — non enregistrée"
+
+msgid "Exclude from context"
+msgstr "Exclure du contexte"
+
+msgid "Freeze passage"
+msgstr "Geler le passage"
+
+msgid "Mark passages to exclude or freeze in AI requests"
+msgstr "Marquer les passages à exclure ou geler dans les requêtes IA"
+
+msgid "Persist this answer in the conversation only after your explicit click"
+msgstr "Enregistrer cette réponse dans la conversation uniquement après votre clic explicite"
+
+msgid "Select text first"
+msgstr "Sélectionnez d’abord du texte"
+
+msgid "Marked as frozen in AI requests"
+msgstr "Marqué comme gelé dans les requêtes IA"
+
+msgid "Marked as excluded from AI context"
+msgstr "Marqué comme exclu du contexte IA"
+msgid "Variants"
+msgstr "Variantes"
+
+msgid "Generate, edit and branch non-destructive text variants"
+msgstr "Générer, modifier et dériver des variantes sans écraser l’original"
+
+msgid "Notes or instruction (optional)"
+msgstr "Notes ou instruction (facultatif)"
+
+msgid "Dialectical (thesis + antithesis)"
+msgstr "Dialectique (thèse + antithèse)"
+
+msgid "Generate variants"
+msgstr "Générer des variantes"
+
+msgid "Branch selected"
+msgstr "Dériver la variante sélectionnée"
+
+msgid "Stash selected fragment"
+msgstr "Mémoriser le fragment sélectionné"
+
+msgid "No variants yet"
+msgstr "Aucune variante pour le moment"
+
+msgid "Stash"
+msgstr "Mémoria"
+
+msgid "No stashed fragments"
+msgstr "Aucun fragment mémorisé"
+
+msgid "Antithesis"
+msgstr "Antithèse"
+
+msgid "Copy the variant without changing the draft"
+msgstr "Copier la variante sans modifier le brouillon"
+
+msgid "Discard the selected variant, then stash an exact selected fragment"
+msgstr "Rejeter la variante sélectionnée, puis mémoriser un fragment sélectionné exact"
+
+msgid "Discard without deleting; fragments can be stashed"
+msgstr "Rejeter sans supprimer ; les fragments peuvent être mémorisés"
+
+msgid "Notes or source text required."
+msgstr "Notes ou texte source requis."
+
+msgid "Save the edited text as a new child; the parent remains unchanged"
+msgstr "Enregistrer le texte modifié comme nouvel enfant ; le parent reste inchangé"
+
+msgid "Select a fragment in the variant editor first."
+msgstr "Sélectionnez d’abord un fragment dans l’éditeur de variantes."
+
+msgid "Select a variant to branch."
+msgstr "Sélectionnez une variante à dériver."
+
+msgid "Stashed fragment"
+msgstr "Fragment mémorisé"
+
+msgid "The selected variant is empty."
+msgstr "La variante sélectionnée est vide."
+
+msgid "Thesis"
+msgstr "Thèse"
+
+msgid "Variants generated"
+msgstr "Variantes générées"
+
+msgid "discarded"
+msgstr "rejetée"
+
+msgid "Tournament"
+msgstr "Tournoi"
+
+msgid "Generate, compare, recombine and explicitly choose a variant"
+msgstr "Générer, comparer, recombiner et choisir explicitement une variante"
+
+msgid "Rhetoric"
+msgstr "Rhétorique"
+
+msgid "Rhetorical controls — five bipolar generation rules"
+msgstr "Contrôles rhétoriques — cinq règles de génération bipolaires"
+
+msgid "Rhetorical controls"
+msgstr "Contrôles rhétoriques"
+
+msgid "Each non-zero value becomes a generation rule; zero is neutral."
+msgstr "Chaque valeur non nulle devient une règle de génération ; zéro est neutre."
+
+msgid "Directness"
+msgstr "Directivité"
+
+msgid "Concreteness"
+msgstr "Concrétisation"
+
+msgid "Confidence"
+msgstr "Confiance"
+
+msgid "Emotionality"
+msgstr "Émotionnalité"
+
+msgid "Cooperativeness"
+msgstr "Coopérativité"
+
+msgid "Indirect"
+msgstr "Indirect"
+
+msgid "Direct"
+msgstr "Direct"
+
+msgid "Abstract"
+msgstr "Abstrait"
+
+msgid "Concrete"
+msgstr "Concret"
+
+msgid "Cautious"
+msgstr "Prudent"
+
+msgid "Assertive"
+msgstr "Affirmé"
+
+msgid "Factual"
+msgstr "Factuel"
+
+msgid "Emotional"
+msgstr "Émotionnel"
+
+msgid "Confrontational"
+msgstr "Confrontationnel"
+
+msgid "Cooperative"
+msgstr "Cooperatif"
+
+msgid "Negative to positive rhetorical value"
+msgstr "Valeur rhétorique de négatif à positif"
+
+msgid "Reset rhetorical controls"
+msgstr "Réinitialiser les contrôles rhétoriques"
+
