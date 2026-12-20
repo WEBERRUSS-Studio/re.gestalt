@@ -1617,3 +1617,15 @@ msgstr "Diese Ergebnisse gehören zur Zielrevision, nicht zu einer neuen Rollbac
 
 msgid "Insertion produced no document change"
 msgstr "Die Einfügung verändert das Dokument nicht"
+
+msgid "The source document is no longer open"
+msgstr "Das Quelldokument ist nicht mehr geöffnet"
+
+msgid "The source document identity changed before Save As completed"
+msgstr "Die Dokumentidentität der Quelle hat sich geändert, bevor Speichern unter abgeschlossen wurde"
+
+msgid "The destination is already open in another tab"
+msgstr "Das Ziel ist bereits in einem anderen Tab geöffnet"
+
+msgid "A document graph already exists for the destination"
+msgstr "Für das Ziel existiert bereits ein Dokumentgraph"

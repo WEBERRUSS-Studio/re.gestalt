@@ -1617,3 +1617,15 @@ msgstr "Ces résultats appartiennent à la revision cible, pas à une nouvelle v
 
 msgid "Insertion produced no document change"
 msgstr "L’insertion ne modifie pas le document"
+
+msgid "The source document is no longer open"
+msgstr "Le document source n’est plus ouvert"
+
+msgid "The source document identity changed before Save As completed"
+msgstr "L’identité du document source a changé avant la fin d’Enregistrer sous"
+
+msgid "The destination is already open in another tab"
+msgstr "La destination est déjà ouverte dans un autre onglet"
+
+msgid "A document graph already exists for the destination"
+msgstr "Un graphe de document existe déjà pour la destination"

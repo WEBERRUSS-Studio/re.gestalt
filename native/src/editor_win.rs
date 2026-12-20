@@ -2041,6 +2041,19 @@ fn open_target(paths: &[Option<String>], path: &str, current_blank: bool) -> Ope
     }
 }
 
+/// Save-As must not give two open tabs the same persistent graph identity,
+/// even when the destination tab has not created a graph yet. The source tab
+/// may keep its own identity when Save-As targets the same path.
+fn save_as_destination_conflict(
+    open_documents: &[(u64, String)],
+    source_tab_id: u64,
+    destination_key: &str,
+) -> bool {
+    open_documents
+        .iter()
+        .any(|(tab_id, document_key)| *tab_id != source_tab_id && document_key == destination_key)
+}
+
 /// Bookkeeping for the recent list (NR-42): prepend (dedupe), cap at
 /// RECENT_CAP, write through. A store failure never fails the open —
 /// the list is a convenience, the document is the product.
@@ -4576,6 +4589,7 @@ fn set_document(
         // reason into this load.
         *doc.rationale_ui.selected.borrow_mut() = None;
         clear_rationale_inputs(doc);
+        clear_shared_instruction_inputs(doc);
     }
     *tab.path.borrow_mut() = path;
     tab.dirty.set(false);
@@ -4607,17 +4621,26 @@ fn sync_graph_stale_after_load(tab: &Tab) {
     tab.graph_stale.set(stale);
 }
 
+/// Update one tab after a successful write. Save-As resolves its source tab
+/// by id: the visible tab may have changed while the native chooser was open.
+fn mark_saved_for_tab(doc: &Rc<EditorDoc>, tab: &Tab) {
+    tab.dirty.set(false);
+    apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), false);
+    // NR-43: saved = the disk is the source of truth again — the
+    // tab's recovery snapshot goes.
+    clear_recovery(tab);
+    update_title(doc);
+    doc.toast.add_toast(adw::Toast::new(&i18n::tr("Saved")));
+}
+
 /// Update title + tab label + dirty after a successful write.
 fn mark_saved(doc: &Rc<EditorDoc>) {
     if let Some(tab) = current_tab(doc) {
-        tab.dirty.set(false);
-        apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), false);
-        // NR-43: saved = the disk is the source of truth again — the
-        // tab's recovery snapshot goes.
-        clear_recovery(&tab);
+        mark_saved_for_tab(doc, &tab);
+    } else {
+        update_title(doc);
+        doc.toast.add_toast(adw::Toast::new(&i18n::tr("Saved")));
     }
-    update_title(doc);
-    doc.toast.add_toast(adw::Toast::new(&i18n::tr("Saved")));
 }
 
 /// Save to the remembered target, or route through save-as without one
@@ -4648,15 +4671,82 @@ fn save_document(doc: &Rc<EditorDoc>) {
 /// The save-as chooser: remember the picked path as the new target (the
 /// save-target-memory contract — later Ctrl+S goes there silently).
 fn present_save_as(doc: &Rc<EditorDoc>, content: String) {
-    let default_name = current_tab(doc)
-        .and_then(|t| t.path.borrow().clone())
+    let Some(source_tab) = current_tab(doc) else {
+        return;
+    };
+    let source_tab_id = source_tab.id;
+    let source_graph = tab_graph_document_key(&source_tab);
+    let default_name = source_tab
+        .path
+        .borrow()
+        .clone()
         .map(|p| p.rsplit('/').next().unwrap_or("untitled.md").to_string())
         .unwrap_or_else(|| "untitled.md".to_string());
+    let doc_for_validation = doc.clone();
+    let validation_graph = source_graph.clone();
+    let result_graph = source_graph.clone();
     let doc_for_result = doc.clone();
-    editor::present_save_chooser(&doc.window, &default_name, &content, move |outcome| {
-        match outcome {
-            Ok(Some(path)) => {
-                if let Some(tab) = current_tab(&doc_for_result) {
+    editor::present_save_chooser(
+        &doc.window,
+        &default_name,
+        &content,
+        move |path| {
+            let destination_key = format!("path:{path}");
+            let Some(source) = tab_by_id(&doc_for_validation, source_tab_id) else {
+                return Err(i18n::msgid("The source document is no longer open").to_string());
+            };
+            if tab_graph_document_key(&source) != validation_graph {
+                return Err(i18n::msgid(
+                    "The source document identity changed before Save As completed",
+                )
+                .to_string());
+            }
+            let open_documents = doc_for_validation
+                .tabs
+                .borrow()
+                .iter()
+                .map(|tab| (tab.id, tab_graph_document_key(tab)))
+                .collect::<Vec<_>>();
+            if save_as_destination_conflict(&open_documents, source_tab_id, &destination_key) {
+                return Err(
+                    i18n::msgid("The destination is already open in another tab").to_string(),
+                );
+            }
+            if validation_graph != destination_key {
+                let store = crate::document_graph::load()?;
+                if store.graph(&destination_key).is_some() {
+                    return Err(
+                        i18n::msgid("A document graph already exists for the destination")
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(())
+        },
+        move |outcome| {
+            match outcome {
+                Ok(Some(path)) => {
+                    // The chooser is asynchronous. Resolve the original source
+                    // tab by id rather than whatever tab happens to be current
+                    // now, and never move another document's graph.
+                    let Some(tab) = tab_by_id(&doc_for_result, source_tab_id) else {
+                        present_error(
+                            &doc_for_result.window,
+                            "Could not save",
+                            i18n::msgid("The source document is no longer open"),
+                        );
+                        return;
+                    };
+                    if tab_graph_document_key(&tab) != result_graph {
+                        present_error(
+                            &doc_for_result.window,
+                            "Could not save",
+                            i18n::msgid(
+                                "The source document identity changed before Save As completed",
+                            ),
+                        );
+                        return;
+                    }
                     // NR-43: the save-as moves the tab's recovery key
                     // (untitled → path) — the old snapshot is stale now.
                     let old_key = tab_recovery_key(&tab);
@@ -4683,8 +4773,11 @@ fn present_save_as(doc: &Rc<EditorDoc>, content: String) {
                         tab.graph_stale.set(true);
                         tab.dirty.set(true);
                         apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), true);
-                        update_title(&doc_for_result);
-                        refresh_rationale_controls(&doc_for_result);
+                        if current_tab(&doc_for_result).is_some_and(|current| current.id == tab.id)
+                        {
+                            update_title(&doc_for_result);
+                            refresh_rationale_controls_for_tab(&doc_for_result, Some(&tab));
+                        }
                         present_error(&doc_for_result.window, "Could not save", &error);
                         return;
                     }
@@ -4706,14 +4799,16 @@ fn present_save_as(doc: &Rc<EditorDoc>, content: String) {
                                 .insert(new_history, thread);
                         }
                     }
+                    mark_saved_for_tab(&doc_for_result, &tab);
+                    if current_tab(&doc_for_result).is_some_and(|current| current.id == tab.id) {
+                        render_rationale(&doc_for_result);
+                    }
                 }
-                mark_saved(&doc_for_result);
-                render_rationale(&doc_for_result);
+                Ok(None) => {} // the user stepped back — the document stays as it is
+                Err(e) => present_error(&doc_for_result.window, "Could not save", &e),
             }
-            Ok(None) => {} // the user stepped back — the document stays as it is
-            Err(e) => present_error(&doc_for_result.window, "Could not save", &e),
-        }
-    });
+        },
+    );
 }
 
 /// The current tab's text (the shared bars always operate on the
@@ -8868,6 +8963,14 @@ fn clear_rationale_inputs(doc: &EditorDoc) {
     clear_rationale_status(doc);
 }
 
+/// The instruction entries are shared window widgets, not per-document
+/// state. A replacement load or tab switch must not carry a Ledger prefill (or
+/// any other outgoing document's instruction) into the incoming document.
+fn clear_shared_instruction_inputs(doc: &EditorDoc) {
+    doc.instruct_entry.set_text("");
+    doc.plan_input.set_text("");
+}
+
 fn set_rationale_error(doc: &EditorDoc, error: &str) {
     let status = &doc.rationale_ui.status;
     status.set_text(error);
@@ -12873,6 +12976,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 doc.tournament_toggle.set_active(false);
             }
             set_instruct_status(doc, "", false);
+            clear_shared_instruction_inputs(doc);
             let incoming_tab = tab_for_page(doc, page);
             doc.tone_preview_state
                 .borrow_mut()
@@ -13682,6 +13786,19 @@ mod tests {
             open_target(&paths, "/c.md", false),
             OpenTarget::New
         ));
+    }
+
+    #[test]
+    fn save_as_rejects_an_open_destination_identity_without_requiring_a_graph() {
+        let open = vec![
+            (1_u64, "path:/a.md".to_string()),
+            (2_u64, "path:/b.md".to_string()),
+        ];
+        // The destination tab may have no persisted graph yet; its open-tab
+        // identity is still enough to reject the Save-As before the write.
+        assert!(save_as_destination_conflict(&open, 1, "path:/b.md"));
+        assert!(!save_as_destination_conflict(&open, 1, "path:/a.md"));
+        assert!(!save_as_destination_conflict(&open, 1, "path:/c.md"));
     }
 
     #[test]

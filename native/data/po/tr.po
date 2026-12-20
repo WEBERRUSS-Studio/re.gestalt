@@ -1617,3 +1617,15 @@ msgstr "Bu sonuçlar hedef revizyona aittir, yeni bir geri alma doğrulamasına 
 
 msgid "Insertion produced no document change"
 msgstr "Ekleme işlemi belgeyi değiştirmedi"
+
+msgid "The source document is no longer open"
+msgstr "Kaynak belge artık açık değil"
+
+msgid "The source document identity changed before Save As completed"
+msgstr "Kaynak belgenin kimliği, Farklı Kaydet işlemi tamamlanmadan önce değişti"
+
+msgid "The destination is already open in another tab"
+msgstr "Hedef zaten başka bir sekmede açık"
+
+msgid "A document graph already exists for the destination"
+msgstr "Hedef için zaten bir belge grafiği mevcut"
