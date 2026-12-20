@@ -43,6 +43,7 @@ use crate::diff_review::{self, ChangeDecision};
 use crate::editor;
 use crate::history::{self, Outcome};
 use crate::i18n;
+use crate::inline_markdown;
 use crate::profiles;
 use crate::prompt_build::PromptSelections;
 use crate::recovery;
@@ -54,6 +55,7 @@ use crate::variants::{self, VariantMode};
 
 const CONTEXT_EXCLUDED_TAG: &str = "aw-context-excluded";
 const CONTEXT_FROZEN_TAG: &str = "aw-context-frozen";
+const INLINE_MARKER_TAG: &str = "re-gestalt-md-inline-marker";
 const CRITIQUE_TAGS: [FindingKind; 4] = [
     FindingKind::UnsupportedClaim,
     FindingKind::Cliche,
@@ -862,6 +864,25 @@ fn recent_add(recent: &[String], path: &str, cap: usize) -> Vec<String> {
     out
 }
 
+/// The three document presentations. Inline and Source share the very same
+/// TextBuffer; Rendered is the existing static preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorView {
+    Source,
+    Rendered,
+    Inline,
+}
+
+impl EditorView {
+    fn next(self) -> Self {
+        match self {
+            Self::Source => Self::Rendered,
+            Self::Rendered => Self::Inline,
+            Self::Inline => Self::Source,
+        }
+    }
+}
+
 /// The live document behind the editor window — a TAB HOST:
 /// each open document is a `Tab` (its own buffer + save state) in a
 /// GtkNotebook inside the source page — one window, many documents.
@@ -872,6 +893,7 @@ pub struct EditorDoc {
     /// touching the buffer (the toggle only switches the surface).
     stack: gtk::Stack,
     rendered: gtk::Box,
+    view_mode: Rc<Cell<EditorView>>,
     /// The document tabs: the notebook page order is the `tabs`
     /// order (add/remove always touch both).
     notebook: gtk::Notebook,
@@ -5021,10 +5043,31 @@ fn ensure_md_tags(doc: &EditorDoc, tab: &Tab) {
     }
 }
 
+fn ensure_inline_tag(tab: &Tab) {
+    let table = tab.buffer.tag_table();
+    if table.lookup(INLINE_MARKER_TAG).is_some() {
+        return;
+    }
+    let tag = gtk::TextTag::builder().name(INLINE_MARKER_TAG).build();
+    tag.set_invisible(true);
+    // Keep syntax hiding above search and format tags; the underlying text
+    // and all other tag ranges remain intact.
+    tag.set_priority(100);
+    table.add(&tag);
+}
+
+fn clear_inline_tags(tab: &Tab) {
+    let start = tab.buffer.start_iter();
+    let end = tab.buffer.end_iter();
+    tab.buffer
+        .remove_tag_by_name(INLINE_MARKER_TAG, &start, &end);
+}
+
 /// Re-run the markdown parse over the buffer and repaint the format
 /// layer: remove every format tag, then apply the current spans. The
 /// tags live per buffer — a closed tab takes them with it, a tab switch
-/// keeps them where they belong.
+/// keeps them where they belong. Inline mode adds only invisible syntax
+/// tags; it never changes the source text.
 fn retag_markdown(doc: &Rc<EditorDoc>, tab: &Tab) {
     ensure_md_tags(doc, tab);
     let start = tab.buffer.start_iter();
@@ -5033,10 +5076,27 @@ fn retag_markdown(doc: &Rc<EditorDoc>, tab: &Tab) {
         tab.buffer
             .remove_tag_by_name(md_tag_name(kind), &start, &end);
     }
-    for (s, e, kind) in markdown_spans(&buffer_text(&tab.buffer)) {
+    let source = buffer_text(&tab.buffer);
+    for (s, e, kind) in markdown_spans(&source) {
         let ts = tab.buffer.iter_at_offset(s as i32);
         let te = tab.buffer.iter_at_offset(e as i32);
         tab.buffer.apply_tag_by_name(md_tag_name(kind), &ts, &te);
+    }
+    ensure_inline_tag(tab);
+    clear_inline_tags(tab);
+    if doc.view_mode.get() == EditorView::Inline {
+        for (s, e) in inline_markdown::hidden_spans(&source) {
+            let ts = tab.buffer.iter_at_offset(s as i32);
+            let te = tab.buffer.iter_at_offset(e as i32);
+            tab.buffer.apply_tag_by_name(INLINE_MARKER_TAG, &ts, &te);
+        }
+    }
+}
+
+fn refresh_markdown(doc: &Rc<EditorDoc>) {
+    let tabs = doc.tabs.borrow().clone();
+    for tab in tabs {
+        retag_markdown(doc, &tab);
     }
 }
 
@@ -6789,6 +6849,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             toast: adw::ToastOverlay::new(),
             stack,
             rendered,
+            view_mode: Rc::new(Cell::new(EditorView::Source)),
             notebook,
             tabs: Rc::new(RefCell::new(Vec::new())),
             undo_button: undo_button.clone(),
@@ -7740,44 +7801,56 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         toolbar.set_content(Some(&doc.split));
         window.set_content(Some(&toolbar));
 
-        // The view toggle: switching to Rendered rebuilds the
-        // widget tree from the current buffer; switching back shows the
-        // untouched source. The button label states the NEXT view.
-        let toggle_for_handler = toggle_button.clone();
+        // The view toggle cycles Source → Rendered → Inline → Source. The
+        // button label states the NEXT view. Inline reuses the source
+        // TextBuffer and only adds invisible syntax tags; Rendered remains
+        // the static widget-tree preview.
         let doc_for_toggle = doc.clone();
         toggle_button.connect_clicked(move |button| {
-            let current = doc_for_toggle
-                .stack
-                .visible_child_name()
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "source".to_string());
-            if current == "source" {
-                let source = match current_text(&doc_for_toggle) {
-                    Some(source) => source,
-                    None => return,
-                };
-                let blocks = render::parse_markdown(&source);
-                let fresh = render::build_rendered(&blocks);
-                // Drop the previous rendered tree first (a rebuild must
-                // not append onto the old one — the toggle is idempotent).
-                while let Some(old) = doc_for_toggle.rendered.first_child() {
-                    doc_for_toggle.rendered.remove(&old);
+            let next = doc_for_toggle.view_mode.get().next();
+            match next {
+                EditorView::Source | EditorView::Inline => {
+                    doc_for_toggle.stack.set_visible_child_name("source");
                 }
-                while let Some(child) = fresh.first_child() {
-                    fresh.remove(&child);
-                    doc_for_toggle.rendered.append(&child);
+                EditorView::Rendered => {
+                    let source = match current_text(&doc_for_toggle) {
+                        Some(source) => source,
+                        None => return,
+                    };
+                    let blocks = render::parse_markdown(&source);
+                    let fresh = render::build_rendered(&blocks);
+                    while let Some(old) = doc_for_toggle.rendered.first_child() {
+                        doc_for_toggle.rendered.remove(&old);
+                    }
+                    while let Some(child) = fresh.first_child() {
+                        fresh.remove(&child);
+                        doc_for_toggle.rendered.append(&child);
+                    }
+                    doc_for_toggle.stack.set_visible_child_name("rendered");
+                    eprintln!(
+                        "[re-gestalt] editor: rendered view ({} blocks)",
+                        blocks.len()
+                    );
                 }
-                doc_for_toggle.stack.set_visible_child_name("rendered");
-                i18n::button(button, "Source");
-                i18n::tooltip(button, "Switch back to the source editor");
-                eprintln!(
-                    "[re-gestalt] editor: rendered view ({} blocks)",
-                    blocks.len()
-                );
-            } else {
-                doc_for_toggle.stack.set_visible_child_name("source");
-                i18n::button(&toggle_for_handler, "Rendered");
-                i18n::tooltip(&toggle_for_handler, "Switch to the rendered view");
+            }
+            doc_for_toggle.view_mode.set(next);
+            refresh_markdown(&doc_for_toggle);
+            // Keep each msgid as a literal at the i18n call: build.rs's
+            // xgettext pass extracts these calls, not values returned by a
+            // helper. The button always names the NEXT view.
+            match next {
+                EditorView::Rendered => {
+                    i18n::button(button, "Rendered");
+                    i18n::tooltip(button, "Switch to the rendered view");
+                }
+                EditorView::Inline => {
+                    i18n::button(button, "Inline");
+                    i18n::tooltip(button, "Switch to inline rendered editing");
+                }
+                EditorView::Source => {
+                    i18n::button(button, "Source");
+                    i18n::tooltip(button, "Switch back to the source editor");
+                }
             }
         });
 

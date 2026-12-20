@@ -306,6 +306,12 @@ msgstr "Editörü aç"
 msgid "Rendered"
 msgstr "İşlenmiş"
 
+msgid "Inline"
+msgstr "Satır içi"
+
+msgid "Switch to inline rendered editing"
+msgstr "Satır içi işlenmiş düzenlemeye geç"
+
 msgid "Switch to the rendered view"
 msgstr "İşlenmiş görünüme geç"
 
