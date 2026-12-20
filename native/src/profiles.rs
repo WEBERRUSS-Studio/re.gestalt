@@ -296,6 +296,34 @@ fn add_taboo_in(
     Ok(new_id)
 }
 
+/// Explicitly adds a tone suggestion to the durable tone list. This function
+/// is called only by the reverse-styleguide suggestion's Apply button; model
+/// output and preview rendering never call it.
+fn add_tone_profile_in(path: &Path, instruction: &str) -> Result<String, String> {
+    let instruction = instruction.trim();
+    if instruction.is_empty() {
+        return Err("A tone suggestion cannot be empty".to_string());
+    }
+    let _guard = styles_lock();
+    let mut store = load_store_from(path);
+    let new_id = Uuid::new_v4().to_string();
+    let sort_order = store
+        .tone
+        .iter()
+        .map(|profile| profile.sort_order)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    store.tone.push(ToneProfile {
+        id: new_id.clone(),
+        name: i18n::msgid("Suggested tone").to_string(),
+        instruction: instruction.to_string(),
+        sort_order,
+    });
+    save_store_to(path, &store)?;
+    Ok(new_id)
+}
+
 /// Removes a taboo entry by id and saves atomically. Returns whether
 /// anything was removed.
 fn remove_taboo_in(path: &Path, id: &str) -> Result<bool, String> {
@@ -387,6 +415,11 @@ pub fn add_taboo(word: &str, reason: &str, replacement: &str) -> Result<String, 
 pub fn remove_taboo(id: &str) -> Result<bool, String> {
     let path = styles_path().ok_or("No config dir resolvable")?;
     remove_taboo_in(&path, id)
+}
+
+pub fn add_tone_profile(instruction: &str) -> Result<String, String> {
+    let path = styles_path().ok_or("No config dir resolvable")?;
+    add_tone_profile_in(&path, instruction)
 }
 
 #[cfg(test)]
@@ -492,6 +525,21 @@ mod tests {
         assert!(remove_taboo_in(&path, &id).unwrap());
         assert!(!remove_taboo_in(&path, &id).unwrap());
         assert_eq!(list_taboo_in(&path).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn tone_suggestion_requires_an_explicit_nonempty_instruction() {
+        let path = scratch("tone-suggestion");
+        let id = add_tone_profile_in(&path, "Use concrete examples.").unwrap();
+        let list = list_tone_in(&path).unwrap();
+        assert_eq!(list.len(), 5);
+        assert!(
+            list.iter()
+                .any(|profile| profile.id == id && profile.instruction == "Use concrete examples.")
+        );
+        assert!(add_tone_profile_in(&path, "  ").is_err());
+        assert_eq!(list_tone_in(&path).unwrap().len(), 5);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

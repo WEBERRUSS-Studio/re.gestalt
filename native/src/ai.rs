@@ -468,7 +468,7 @@ struct ApiError {
 /// loaded it from the settings file (`load_config(app)`); the native
 /// settings→config bridge lands later — until then callers construct this
 /// struct (the settings dialog will own it).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AIConfig {
     pub api_endpoint: String,
     pub api_key: String,
@@ -540,7 +540,7 @@ fn build_api_url(endpoint: &str, path: &str) -> String {
 /// the response ends with `<thinking>…` (no closing tag) — without this the
 /// raw reasoning would leak into the user's document. The regex is compiled
 /// once (static) — previously it was re-compiled on every call.
-fn strip_thinking_tags(input: &str) -> String {
+pub(crate) fn strip_thinking_tags(input: &str) -> String {
     static THINKING_RE: OnceLock<Regex> = OnceLock::new();
     let re = THINKING_RE.get_or_init(|| {
         Regex::new(r"(?s)<thinking>.*?(?:</thinking>|$)")
@@ -1088,7 +1088,7 @@ fn extract_replacement(raw: &str) -> Result<String, String> {
 /// (```…``` / ```json …```), the whole text, then brace-scanned objects.
 /// The brace scan is string-aware (a `{` inside a JSON string literal does
 /// not open an object) and returns objects at brace depth 0 of each span.
-fn json_candidates(text: &str) -> Vec<String> {
+pub(crate) fn json_candidates(text: &str) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
 
     // Fenced blocks — the shape most models fall into out of habit.
@@ -1587,6 +1587,68 @@ pub async fn send_critique_with_inspector(
         .collect();
     let raw = chat_raw_with_inspector(config, sel, messages, None, inspector).await?;
     Ok(strip_thinking_tags(&raw))
+}
+
+/// Analysis requests must not inherit the editor's writing controls. Keep
+/// only the transport correlation id so the inspector can route the attempt;
+/// tone and reverse-styleguide analysis are independent of transformation,
+/// style, sampling and thinking state.
+fn neutral_analysis_selections(sel: &PromptSelections) -> PromptSelections {
+    PromptSelections {
+        request_tab_id: sel.request_tab_id,
+        ..PromptSelections::default()
+    }
+}
+
+/// Estimate the two tone-radar coordinates through the shared transport.
+/// Detection uses neutral writing controls so an active target cannot steer
+/// its own estimate. The structured response is validated before it reaches
+/// the UI; it remains a model estimate, not a verified measurement.
+pub async fn detect_tone_with_inspector(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    source: &str,
+    inspector: Option<RequestInspector>,
+) -> Result<crate::tone::ToneEstimate, String> {
+    if source.trim().is_empty() {
+        return Err("Tone detection requires non-empty source text".to_string());
+    }
+    let detection_selections = neutral_analysis_selections(sel);
+    let messages: Vec<ChatMessage> = crate::tone::messages(source)
+        .into_iter()
+        .map(|(role, content)| ChatMessage { role, content })
+        .collect();
+    let raw =
+        chat_raw_with_inspector(config, &detection_selections, messages, None, inspector).await?;
+    crate::tone::parse_estimate(&strip_thinking_tags(&raw))
+}
+
+pub async fn detect_tone(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    source: &str,
+) -> Result<crate::tone::ToneEstimate, String> {
+    detect_tone_with_inspector(config, sel, source, None).await
+}
+
+/// Reverse-styleguide extraction uses its own explicit before/after pair.
+/// It never reuses EditRound's surrounding-context fields and never writes a
+/// profile; the editor presents the validated suggestions for approval.
+pub async fn suggest_styleguide_with_inspector(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    before: &str,
+    after: &str,
+    inspector: Option<RequestInspector>,
+) -> Result<Vec<crate::styleguide::StyleguideRule>, String> {
+    let messages: Vec<ChatMessage> = crate::styleguide::messages(before, after)?
+        .into_iter()
+        .map(|(role, content)| ChatMessage { role, content })
+        .collect();
+    let request_selections = neutral_analysis_selections(sel);
+    let raw =
+        chat_raw_with_inspector(config, &request_selections, messages, None, inspector).await?;
+    crate::styleguide::parse_suggestions(&raw)
 }
 
 /// Generate a validated set of independent variants. This deliberately uses
@@ -2405,6 +2467,29 @@ mod tests {
     };
     use crate::prompt_build;
     use crate::thinking::ThinkingDepth;
+
+    #[test]
+    fn analysis_requests_keep_only_transport_correlation() {
+        let selections = PromptSelections {
+            request_tab_id: Some(42),
+            thinking_enabled: true,
+            thinking_preset: Some("Think carefully".to_string()),
+            presentation_preset: Some("Be concise".to_string()),
+            textart: Some("Report".to_string()),
+            tone: Some("Diplomatic".to_string()),
+            freeze: vec!["protected".to_string()],
+            sampling: crate::sampling::SAMPLING_PRESETS[1],
+            ..PromptSelections::default()
+        };
+        let neutral = super::neutral_analysis_selections(&selections);
+        assert_eq!(
+            neutral,
+            PromptSelections {
+                request_tab_id: Some(42),
+                ..PromptSelections::default()
+            }
+        );
+    }
 
     #[test]
     fn endpoint_with_v1_does_not_duplicate_prefix() {

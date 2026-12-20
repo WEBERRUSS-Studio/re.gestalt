@@ -283,6 +283,131 @@ fn gsettings_store() -> Option<gio::Settings> {
     ))
 }
 
+/// Open GSettings without materializing a schema or running a migration.
+/// Headless callers use this only for reads; if no read-only schema/backend
+/// is available they must fail rather than silently using JSON or defaults.
+fn gsettings_store_read_only() -> Option<gio::Settings> {
+    let source = if let Some(dir) = schema_cache_dir()
+        && dir.join("gschemas.compiled").exists()
+    {
+        gio::SettingsSchemaSource::from_directory(&dir, None, false).ok()?
+    } else {
+        gio::SettingsSchemaSource::default()?
+    };
+    let schema = source.lookup(SCHEMA_ID, true)?;
+    Some(gio::Settings::new_full(
+        &schema,
+        None::<&gio::SettingsBackend>,
+        None,
+    ))
+}
+
+/// Validate the provider values at the headless trust boundary. The GUI's
+/// lenient fallback remains in `Store::ai_config`; this function is deliberately
+/// stricter so a command cannot accidentally send to a default provider.
+pub fn validate_headless_ai_config(config: &crate::ai::AIConfig) -> Result<(), String> {
+    let endpoint = config.api_endpoint.trim();
+    let url = reqwest::Url::parse(endpoint)
+        .map_err(|_| "Headless mode requires a valid HTTP(S) API endpoint".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("Headless mode requires a valid HTTP(S) API endpoint".to_string());
+    }
+    if config.model.trim().is_empty() {
+        return Err("Headless mode requires a model".to_string());
+    }
+    if !config.temperature.is_finite() || !(0.0..=2.0).contains(&config.temperature) {
+        return Err("Headless mode requires a finite temperature from 0 through 2".to_string());
+    }
+    if config.max_tokens == 0 {
+        return Err("Headless mode requires a positive max-tokens value".to_string());
+    }
+    let host = url.host_str().expect("host checked above");
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or(false);
+    if config.api_key.trim().is_empty() && !loopback {
+        return Err("Headless mode requires an API key for a remote endpoint".to_string());
+    }
+    Ok(())
+}
+
+fn strict_json_ai_config_at(path: &Path) -> Result<crate::ai::AIConfig, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|error| format!("Cannot read headless settings {}: {error}", path.display()))?;
+    let map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&content)
+        .map_err(|error| format!("Cannot parse headless settings {}: {error}", path.display()))?;
+    let required_string = |key: &str| {
+        map.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("Headless settings require string key {key}"))
+    };
+    let temperature_value = map
+        .get(keys::TEMPERATURE)
+        .ok_or_else(|| format!("Headless settings require key {}", keys::TEMPERATURE))?;
+    let temperature = match temperature_value {
+        serde_json::Value::Number(number) => number.as_f64(),
+        serde_json::Value::String(value) => value.parse::<f64>().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        format!(
+            "Headless settings key {} must be numeric",
+            keys::TEMPERATURE
+        )
+    })?;
+    let max_tokens_value = map
+        .get(keys::MAX_TOKENS)
+        .ok_or_else(|| format!("Headless settings require key {}", keys::MAX_TOKENS))?;
+    let max_tokens = match max_tokens_value {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(value) => value.parse::<u64>().ok(),
+        _ => None,
+    }
+    .and_then(|value| u32::try_from(value).ok())
+    .ok_or_else(|| {
+        format!(
+            "Headless settings key {} must be an unsigned integer",
+            keys::MAX_TOKENS
+        )
+    })?;
+    let config = crate::ai::AIConfig {
+        api_endpoint: required_string(keys::API_ENDPOINT)?,
+        api_key: required_string(keys::API_KEY)?,
+        model: required_string(keys::MODEL)?,
+        temperature: temperature as f32,
+        max_tokens,
+    };
+    validate_headless_ai_config(&config)?;
+    Ok(config)
+}
+
+/// Read the effective provider configuration without any settings writes.
+/// GSettings is preferred when its schema is already readable; otherwise the
+/// complete JSON store is required. Missing or damaged values are errors.
+pub fn headless_ai_config() -> Result<crate::ai::AIConfig, String> {
+    if let Some(settings) = gsettings_store_read_only() {
+        let config = crate::ai::AIConfig {
+            api_endpoint: settings.string(keys::API_ENDPOINT).to_string(),
+            api_key: settings.string(keys::API_KEY).to_string(),
+            model: settings.string(keys::MODEL).to_string(),
+            temperature: settings.double(keys::TEMPERATURE) as f32,
+            max_tokens: settings.uint(keys::MAX_TOKENS),
+        };
+        return validate_headless_ai_config(&config)
+            .map(|()| config)
+            .map_err(|error| format!("Invalid GSettings for headless mode: {error}"));
+    }
+    let path = crate::config_dir()
+        .map(|dir| dir.join("settings.json"))
+        .ok_or_else(|| "No config dir resolvable for headless mode".to_string())?;
+    strict_json_ai_config_at(&path)
+}
+
 /// Carry the interim store's first-run completion into dconf — exactly
 /// once per value (only written while dconf still says false).
 fn migrate_first_run_from_json(settings: &gio::Settings) {
@@ -485,6 +610,71 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["model"], "m");
         assert_eq!(v["first_run_completed"], serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn headless_json_configuration_is_strict_and_read_only() {
+        let dir = scratch("headless-strict");
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"api-endpoint":"http://127.0.0.1:1/v1","api-key":"","model":"local","temperature":0.2,"max-tokens":128}"#,
+        )
+        .unwrap();
+        let config = strict_json_ai_config_at(&path).unwrap();
+        assert_eq!(config.model, "local");
+        assert_eq!(config.max_tokens, 128);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        std::fs::write(&path, r#"{"model":"local"}"#).unwrap();
+        assert!(strict_json_ai_config_at(&path).is_err());
+        std::fs::write(&path, "not json").unwrap();
+        assert!(strict_json_ai_config_at(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn headless_validation_rejects_remote_defaults_and_bad_numbers() {
+        let mut config = crate::ai::AIConfig::default();
+        assert!(validate_headless_ai_config(&config).is_err());
+        config.api_endpoint = "http://127.0.0.1:1/v1".to_string();
+        config.temperature = f32::NAN;
+        assert!(validate_headless_ai_config(&config).is_err());
+        config.temperature = 0.7;
+        config.max_tokens = 0;
+        assert!(validate_headless_ai_config(&config).is_err());
+    }
+
+    #[test]
+    fn headless_loopback_check_uses_the_parsed_host_not_a_prefix() {
+        let mut config = crate::ai::AIConfig {
+            api_endpoint: "http://127.0.0.1:1/v1".to_string(),
+            api_key: String::new(),
+            model: "local".to_string(),
+            temperature: 0.7,
+            max_tokens: 128,
+        };
+        assert!(validate_headless_ai_config(&config).is_ok());
+        config.api_endpoint = "http://[::1]:1/v1".to_string();
+        assert!(validate_headless_ai_config(&config).is_ok());
+        config.api_endpoint = "http://localhost:1/v1".to_string();
+        assert!(validate_headless_ai_config(&config).is_ok());
+
+        for endpoint in [
+            "http://127.0.0.1.evil.example/v1",
+            "http://localhost.evil.example/v1",
+            "http://[::1].evil.example/v1",
+            "https://example.com/v1",
+        ] {
+            config.api_endpoint = endpoint.to_string();
+            assert!(
+                validate_headless_ai_config(&config).is_err(),
+                "{endpoint} must not bypass the remote API-key requirement"
+            );
+        }
+        config.api_endpoint = "not a URL".to_string();
+        assert!(validate_headless_ai_config(&config).is_err());
     }
 
     #[test]

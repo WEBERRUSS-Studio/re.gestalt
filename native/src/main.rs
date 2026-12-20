@@ -223,6 +223,19 @@ fn model_options(selected: &str, available: &[String]) -> Vec<String> {
     options
 }
 
+/// Resolve the assistant's question step without losing the model explicitly
+/// selected in its header. The per-step override wins; otherwise the selected
+/// global model remains the fallback even if a store write failed.
+fn assistant_request_config(
+    config: &AIConfig,
+    selected_model: &str,
+    routing: &re_gestalt::model_routing::ModelRouting,
+) -> AIConfig {
+    let mut config = config.clone();
+    config.model = selected_model.to_string();
+    routing.resolve(config, re_gestalt::model_routing::WorkflowStep::Question)
+}
+
 /// The live output rate: ≈4 chars per token, time-to-first-byte
 /// included in the perceived rate. Below 50 ms the rate is not yet
 /// meaningful (the guard) — 0 means "not shown".
@@ -612,6 +625,20 @@ impl SimpleComponent for App {
                 // next trigger resets it (the capture is the complete
                 // transaction — never repeated on send).
                 let text = self.captured_text.clone().unwrap_or_default();
+                let config = match re_gestalt::model_routing::load() {
+                    Ok(routing) => {
+                        assistant_request_config(&self.ai_config, &self.selected_model, &routing)
+                    }
+                    Err(error) => {
+                        eprintln!("[re-gestalt] assistant: routing could not be loaded: {error}");
+                        self.set_status(
+                            &i18n::msg("Routing could not be loaded: {error}"),
+                            vec![("error".to_string(), error)],
+                        );
+                        self.refresh();
+                        return;
+                    }
+                };
                 self.is_processing = true;
                 self.ai_response.clear();
                 self.show_response = false;
@@ -624,12 +651,14 @@ impl SimpleComponent for App {
                 // an unbounded channel; the 50 ms pump feeds them into the
                 // message loop.
                 let (delta_tx, delta_rx) = mpsc::channel();
-                let config = self.ai_config.clone();
                 let opts = PromptOptions {
                     text,
                     prompt,
                     system_prompt: Some(SYSTEM_PROMPT.to_string()),
-                    model: Some(self.selected_model.clone()),
+                    // The resolved config is the single model source: the
+                    // header selection is the fallback, the Question routing
+                    // override is the explicit final value.
+                    model: None,
                     temperature: None,
                     max_tokens: None,
                     // The writing controls (DEC-0058): nothing selected
@@ -1716,7 +1745,82 @@ impl ksni::Tray for TrayItem {
     }
 }
 
+/// Run the explicit headless boundary before the panic hook, clipboard,
+/// settings store or RelmApplication is initialized. The return code is kept
+/// here so tests can exercise the process contract without starting GTK.
+fn run_headless(args: &[String]) -> i32 {
+    let command = match re_gestalt::cli::parse_headless_args(args) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("re-gestalt: {error}");
+            return 1;
+        }
+    };
+    let re_gestalt::cli::CliCommand::Run(options) = command else {
+        print!("{}", re_gestalt::cli::HELP);
+        return 0;
+    };
+    let input = match re_gestalt::cli::read_stdin() {
+        Ok(input) => input,
+        Err(error) => {
+            eprintln!("re-gestalt: {error}");
+            return 1;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("re-gestalt: cannot start headless runtime: {error}");
+            return 1;
+        }
+    };
+    let content = match runtime.block_on(re_gestalt::cli::run(&options, input)) {
+        Ok(content) if !content.trim().is_empty() => content,
+        Ok(_) => {
+            eprintln!("re-gestalt: the model returned empty text");
+            return 1;
+        }
+        Err(error) => {
+            eprintln!("re-gestalt: {error}");
+            return 1;
+        }
+    };
+    let output = match options.output {
+        re_gestalt::cli::OutputTarget::Stdout => {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(re_gestalt::cli::stdout_text(&content).as_bytes())
+                .and_then(|()| stdout.flush())
+                .map_err(|error| format!("Cannot write stdout: {error}"))
+        }
+        re_gestalt::cli::OutputTarget::Clipboard => {
+            // This is the only clipboard initialization in headless mode, and
+            // it happens only after an explicit --output clipboard choice and
+            // a successful model round.
+            capture::Clipboard::new().write(&content)
+        }
+    };
+    if let Err(error) = output {
+        eprintln!("re-gestalt: {error}");
+        return 1;
+    }
+    0
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--headless") {
+        let code = run_headless(&args[1..]);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
     // A panic must leave a trace in debug_log.json (the original
     // crash-diagnostics contract) — installed before anything can fail.
     re_gestalt::logger::init_panic_hook();
@@ -1725,7 +1829,6 @@ fn main() {
     // does not know (measured 2026-12-15: "Unbekannte Option --background"),
     // and the trigger never passes flags. Read the flag from the process args,
     // then filter it out before gio parses the rest.
-    let args: Vec<String> = std::env::args().collect();
     let background = is_background_launch(&args);
     let gio_args: Vec<String> = args
         .into_iter()
@@ -2194,6 +2297,29 @@ mod tests {
         );
         // No fetch (the interim config has no key until the settings migrate).
         assert_eq!(model_options("gpt-4o-mini", &[]), vec!["gpt-4o-mini"]);
+    }
+
+    #[test]
+    fn assistant_question_routing_preserves_the_header_fallback() {
+        let config = AIConfig {
+            model: "stored-model".to_string(),
+            ..AIConfig::default()
+        };
+        let mut routing = re_gestalt::model_routing::ModelRouting::default();
+        assert_eq!(
+            assistant_request_config(&config, "header-model", &routing).model,
+            "header-model"
+        );
+        routing
+            .set(
+                re_gestalt::model_routing::WorkflowStep::Question,
+                "question-model",
+            )
+            .unwrap();
+        let resolved = assistant_request_config(&config, "header-model", &routing);
+        assert_eq!(resolved.model, "question-model");
+        assert_eq!(resolved.api_endpoint, config.api_endpoint);
+        assert_eq!(resolved.api_key, config.api_key);
     }
 
     #[test]

@@ -53,6 +53,13 @@ pub struct DiffReview {
     pub changes: Vec<ReviewChange>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovedReplacement {
+    pub text: String,
+    pub partial: bool,
+    pub contract_report: Option<crate::contracts::ContractReport>,
+}
+
 fn flush_change(current: &mut Option<ReviewChange>, changes: &mut Vec<ReviewChange>) {
     if let Some(change) = current.take() {
         changes.push(change);
@@ -175,6 +182,25 @@ impl DiffReview {
         Ok(output)
     }
 
+    /// Reconstruct the exact approved subset and validate that subset, rather
+    /// than reusing the full model proposal's report. `partial` is true when
+    /// at least one change was rejected or left pending.
+    pub fn approved_with_contract_report(
+        &self,
+        contract: Option<&crate::contracts::Contract>,
+    ) -> Result<ApprovedReplacement, String> {
+        let text = self.approved_replacement()?;
+        let (_, rejected, pending) = self.counts();
+        let partial = rejected > 0 || pending > 0;
+        let contract_report =
+            contract.map(|contract| crate::contracts::validate(contract, &self.old, &text));
+        Ok(ApprovedReplacement {
+            text,
+            partial,
+            contract_report,
+        })
+    }
+
     /// Apply this review to one character range of a complete document. The
     /// selected source must match the review exactly; otherwise the caller gets
     /// an error instead of a splice into shifted or edited text.
@@ -280,6 +306,32 @@ mod tests {
             review
                 .apply_approved_to_document("α one two ω", 2, 99)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn approved_subset_revalidates_the_contract_report() {
+        let mut review = DiffReview::new("a b c", "a x c y");
+        review.set_decision(0, ChangeDecision::Accepted);
+        review.set_decision(1, ChangeDecision::Rejected);
+        let contract = crate::contracts::contract_at(1).unwrap();
+        let approved = review
+            .approved_with_contract_report(Some(&contract))
+            .unwrap();
+        assert!(approved.partial);
+        assert_eq!(approved.text, "a x c");
+        let report = approved.contract_report.unwrap();
+        assert!(
+            report
+                .rules
+                .iter()
+                .any(|rule| rule.rule_id == "length-target")
+        );
+        assert!(
+            report
+                .rules
+                .iter()
+                .all(|rule| rule.rule_id != "protected-protected-0")
         );
     }
 

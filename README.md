@@ -50,6 +50,10 @@ active one) and the taboo words — each entry with its reason and
 replacement, stored in your config directory and injected as negative
 constraints.
 
+**Workflow model routing** in Settings stores optional stable model IDs per
+workflow step. An empty entry inherits the global model; recipe-step overrides
+take precedence, and routing state never contains provider credentials.
+
 An **Edit contract** adds a transformation contract to a targeted edit round.
 The first contract, **Shorten (~25%)**, asks for a measured length reduction
 while preserving protected content. Its report distinguishes mechanical
@@ -58,6 +62,12 @@ intentions such as core statements, proper names, new claims and tone, which
 are labeled **Intent — not verified** rather than passed. The report appears
 in the diff and in the recorded conversation; accepting the proposal remains
 the user's explicit act.
+
+The **Compression** control uses remaining-length percentages from 50 through
+99 and creates a concrete length contract from the same integer value used by
+its prompt and report. **100** leaves the contract override untouched; it is
+not a semantic-distance measurement. Mechanical length/protected-content
+checks remain separate from intentions labelled **Intent — not verified**.
 
 The contract picker also has a **Change budget** control:
 
@@ -131,6 +141,18 @@ cooperativeness. Weak, moderate and strong values become concrete generation
 rules in the shared assembler; neutral values add nothing, and the assistant
 transport is unchanged.
 
+The **Tone radar** is a model-estimated preview, not a verified measurement.
+A click previews Abstract/Concrete and Top-Down/Bottom-Up coordinates;
+**Apply tone target** separately composes that target into the existing tone
+slot for subsequent requests. It does not automatically alter a profile or
+document. **Detect tone** uses a separate model call with neutral writing
+controls and labels the returned explanation as unverified model output.
+
+**Reverse styleguide** compares an explicit AI-draft/manual-edit pair. It
+returns reviewable tone or taboo suggestions only; adding one to the style
+profiles requires a separate **Apply** action. A changed pair invalidates the
+previous suggestions.
+
 The **Critique** panel offers explicit Language and Power, Skeptical Reader
 and Structural Editor roles. **Scan for findings** marks deterministic,
 heuristic signals for unsupported claims, clichés, configured taboo phrases
@@ -177,6 +199,24 @@ development packages and gettext (the build compiles the app's GSettings
 schema and its translation catalogs and embeds them in the binary —
 settings live in GSettings (`com.gestalt.re`), no installation step).
 Fedora: `sudo dnf install gtk4-devel libadwaita-devel gettext`.
+
+## Headless pipe use
+
+The headless boundary runs before GTK, onboarding or the normal settings
+store. It reads a complete existing provider configuration without writing
+it, requires non-empty UTF-8 stdin and an explicit output target, and never
+writes a source document:
+
+```bash
+git diff | re-gestalt --headless --output stdout --type github-release --tone concise
+git diff | re-gestalt --headless --output clipboard --instruction "Correct grammar" --compression 75
+```
+
+`--output` is required and must be `stdout` or `clipboard`. `--model` overrides
+the configured model for one request. `--compression` accepts remaining-length
+percentages from 50 through 99; 100 is a no-compression-override position and
+must be combined with another instruction. Stdout receives only the model
+result plus at most one trailing newline; diagnostics stay on stderr.
 
 The interface ships in English, German, French, Spanish, Italian and Turkish,
 switched live in Settings → General.

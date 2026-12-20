@@ -463,6 +463,50 @@ fn result(
     }
 }
 
+/// The compression slider uses remaining length, not a semantic-distance
+/// claim. The integer percent is part of the stable contract id; prompt and
+/// validator are generated from the same value so they cannot drift apart.
+pub const COMPRESSION_MIN_PERCENT: u8 = 50;
+pub const COMPRESSION_MAX_ACTIVE_PERCENT: u8 = 99;
+
+pub fn compression_contract(remaining_percent: u8) -> Result<Contract, String> {
+    if !(COMPRESSION_MIN_PERCENT..=COMPRESSION_MAX_ACTIVE_PERCENT).contains(&remaining_percent) {
+        return Err("Compression remaining percent must be from 50 through 99".to_string());
+    }
+    let target_ratio = f64::from(remaining_percent) / 100.0;
+    let percent = remaining_percent.to_string();
+    let mut rules = protected_rules();
+    rules.push(rule(
+        "length-target",
+        "Length target met",
+        RuleKind::LengthTarget {
+            target_ratio,
+            tolerance: 0.05,
+        },
+    ));
+    rules.extend(common_rules());
+    Ok(Contract {
+        id: format!("compress-{remaining_percent}"),
+        name: i18n::t_fmt("Compress to {percent}%", &[("percent", percent.as_str())]),
+        prompt: format!(
+            "Shorten the selected text to approximately {remaining_percent} percent of its original length. Remove redundancy and filler while preserving all core statements, numbers, proper names, quoted passages and the original tone. Do not add new claims."
+        ),
+        rules,
+        // Compression is a length contract, not the semantic ChangeBudget.
+        budget: None,
+    })
+}
+
+/// Read the stable integer specification back from a contract id. This is used
+/// by validation/tests; recipes deliberately do not accept parameterized
+/// compression because their durable contract registry is static.
+pub fn compression_remaining_percent(contract: &Contract) -> Option<u8> {
+    let percent = contract.id.strip_prefix("compress-")?.parse::<u8>().ok()?;
+    (COMPRESSION_MIN_PERCENT..=COMPRESSION_MAX_ACTIVE_PERCENT)
+        .contains(&percent)
+        .then_some(percent)
+}
+
 /// The handoff section 2 F shorten example: shorten by approximately 25%
 /// while preserving protected content and semantic intentions. The length
 /// tolerance is an implementation choice for the word "approximately";
@@ -872,6 +916,22 @@ mod tests {
                 target_ratio: 0.75,
                 tolerance: 0.05
             }));
+    }
+
+    #[test]
+    fn compression_uses_one_integer_specification_for_prompt_and_rules() {
+        let contract = compression_contract(75).unwrap();
+        assert_eq!(contract.id, "compress-75");
+        assert_eq!(compression_remaining_percent(&contract), Some(75));
+        assert!(contract.prompt.contains("75 percent"));
+        assert!(contract.rules.iter().any(|rule| rule.kind
+            == RuleKind::LengthTarget {
+                target_ratio: 0.75,
+                tolerance: 0.05
+            }));
+        assert!(contract.budget.is_none());
+        assert!(compression_contract(49).is_err());
+        assert!(compression_contract(100).is_err());
     }
 
     #[test]

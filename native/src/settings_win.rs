@@ -24,6 +24,7 @@ use libadwaita::prelude::*;
 use crate::ai;
 use crate::autostart;
 use crate::i18n;
+use crate::model_routing::{self, WorkflowStep};
 use crate::settings::{self, Store};
 
 /// The language picker's codes: the GSettings `language` value space
@@ -428,6 +429,66 @@ fn build_api_page(
         on_change_for_tokens();
     });
     group.add(&tokens);
+
+    // AW-B10 keeps the global model as the fallback and stores only stable
+    // per-step model ids. An empty entry means "inherit the global model".
+    // Routing is deliberately separate from provider credentials.
+    let routing_group = adw::PreferencesGroup::new();
+    i18n::group_title(&routing_group, "Workflow model routing");
+    let routing_hint = adw::ActionRow::new();
+    i18n::row_title(&routing_hint, "Per-step model overrides");
+    i18n::row_subtitle(
+        &routing_hint,
+        "Leave a step empty to inherit the global model. Overrides never store API keys.",
+        Vec::<(String, String)>::new(),
+    );
+    routing_group.add(&routing_hint);
+    let routing_status = adw::ActionRow::new();
+    i18n::row_title(&routing_status, "Routing status");
+    routing_status.set_subtitle("");
+    routing_group.add(&routing_status);
+    let initial_routing = match model_routing::load() {
+        Ok(routing) => routing,
+        Err(error) => {
+            i18n::row_subtitle(
+                &routing_status,
+                "Routing could not be loaded: {error}",
+                [("error".to_string(), error)],
+            );
+            model_routing::ModelRouting::default()
+        }
+    };
+    for step in WorkflowStep::ALL {
+        let row = adw::EntryRow::new();
+        i18n::row_title(&row, step.label());
+        row.set_text(initial_routing.model(step).unwrap_or(""));
+        let status_for_row = routing_status.clone();
+        row.connect_changed(move |row| {
+            let value = row.text().to_string();
+            let result = model_routing::load().and_then(|mut routing| {
+                if value.is_empty() {
+                    routing.clear(step);
+                } else {
+                    routing.set(step, &value)?;
+                }
+                model_routing::save(&routing)
+            });
+            match result {
+                Ok(()) => {
+                    status_for_row.set_subtitle("");
+                }
+                Err(error) => {
+                    i18n::row_subtitle(
+                        &status_for_row,
+                        "Routing could not be saved: {error}",
+                        [("error".to_string(), error)],
+                    );
+                }
+            }
+        });
+        routing_group.add(&row);
+    }
+    page.add(&routing_group);
 
     dlg.add(&page);
     // The poll source is intentionally never detached (it rides the
