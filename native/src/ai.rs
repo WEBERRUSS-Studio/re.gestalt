@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::RequestProjection;
 use crate::contracts::{self, ContractReport};
+use crate::critique;
 use crate::prompt_build::{self, PromptSelections};
 use crate::sampling::{self, SamplingParams};
 use crate::thinking;
@@ -1567,6 +1568,24 @@ pub async fn send_chat_with_inspector(
         .map(|(role, content)| ChatMessage { role, content })
         .collect();
     let raw = chat_raw_with_inspector(config, sel, messages, delta_tx.as_ref(), inspector).await?;
+    Ok(strip_thinking_tags(&raw))
+}
+
+/// Read-only role critique through the same serialized transport and
+/// inspector as chat. The messages are assembled by `critique::messages`;
+/// the returned string is report text and is never parsed as an edit.
+pub async fn send_critique_with_inspector(
+    config: &AIConfig,
+    sel: &PromptSelections,
+    role: critique::CritiqueRole,
+    source: &str,
+    inspector: Option<RequestInspector>,
+) -> Result<String, String> {
+    let messages: Vec<ChatMessage> = critique::messages(sel, role, source)
+        .into_iter()
+        .map(|(role, content)| ChatMessage { role, content })
+        .collect();
+    let raw = chat_raw_with_inspector(config, sel, messages, None, inspector).await?;
     Ok(strip_thinking_tags(&raw))
 }
 

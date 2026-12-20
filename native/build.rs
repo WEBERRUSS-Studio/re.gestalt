@@ -114,6 +114,7 @@ fn main() {
         .arg("--keyword=set_instruct_status:2")
         .arg("--keyword=set_plan_status:2")
         .arg("--keyword=set_variant_status:2")
+        .arg("--keyword=set_critique_status:2")
         .arg("--keyword=row_title:2")
         .arg("--keyword=row_title_fmt:2")
         .arg("--keyword=row_subtitle:2")
@@ -133,6 +134,7 @@ fn main() {
         "src/logger.rs",
         "src/profiles.rs",
         "src/contracts.rs",
+        "src/critique.rs",
     ] {
         // Re-run the extraction when a UI source changes (the pot feeds
         // the coverage test).

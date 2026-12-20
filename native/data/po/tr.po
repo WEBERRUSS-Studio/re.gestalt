@@ -1094,3 +1094,102 @@ msgstr "Retorik değeri negatiften pozitife"
 msgid "Reset rhetorical controls"
 msgstr "Retorik kontrollerini sıfırla"
 
+msgid "Ask critic"
+msgstr "Eleştirmeni sor"
+
+msgid "Asking the critic…"
+msgstr "Eleştirmen soruluyor…"
+
+msgid "Clear critique report"
+msgstr "Eleştiri raporunu temizle"
+
+msgid "Cliché (heuristic)"
+msgstr "Klişe (sezgisel ipucu)"
+
+msgid "Configured reason: {reason}"
+msgstr "Yapılandırılan neden: {reason}"
+
+msgid "Configured taboo phrase (heuristic)"
+msgstr "Yapılandırılan yasak ifade (sezgisel)"
+
+msgid "Critique"
+msgstr "Eleştiri"
+
+msgid "Critique report ready"
+msgstr "Eleştiri raporu hazır"
+
+msgid "Critique role"
+msgstr "Eleştiri rolü"
+
+msgid "Findings marked in the editor"
+msgstr "Bulgu editörde işaretlendi"
+
+msgid "Heuristic findings"
+msgstr "Sezgisel bulgular"
+
+msgid "Heuristic: a fixed cliché phrase; consider more concrete wording."
+msgstr "Sezgisel: sabit bir klişe ifade; daha somut bir ifade düşün."
+
+msgid "Heuristic: an agentless or passive construction may obscure responsibility."
+msgstr "Sezgisel: etmensiz veya edilgen yapı sorumluluğu gizleyebilir."
+
+msgid "Heuristic: an unspecified authority or asserted proof without identified evidence."
+msgstr "Sezgisel: belirtilmemiş bir otorite veya kanıtlanmamış iddia için tanımlanmış kanıt yok."
+
+msgid "Heuristic: configured taboo phrase."
+msgstr "Sezgisel: yapılandırılan yasak ifade."
+
+msgid "Identify the evidence or qualify the claim."
+msgstr "Kanıtları belirle veya iddiayı sınırla."
+
+msgid "Language and Power"
+msgstr "Dil ve Güç"
+
+msgid "Model critique"
+msgstr "Model eleştirisi"
+
+msgid "Name the agent and prefer an active construction when accurate."
+msgstr "Etmeni adlandır ve doğruysa etken yapı tercih et."
+
+msgid "No critique report yet."
+msgstr "Henüz eleştiri raporu yok."
+
+msgid "No heuristic findings"
+msgstr "Sezgisel bulgu yok"
+
+msgid "Passive evasion (heuristic)"
+msgstr "Edilgen kaçınma (sezgisel)"
+
+msgid "Read-only role critique and heuristic findings"
+msgstr "Salt okunur rol eleştirisi ve sezgisel bulgular"
+
+msgid "Replace the phrase with a specific observation."
+msgstr "İfadeyi somut bir gözlemle değiştir."
+
+msgid "Scan for findings"
+msgstr "Bulgu ara"
+
+msgid "Skeptical Reader"
+msgstr "Şüpheci Okuyucu"
+
+msgid "Structural Editor"
+msgstr "Yapısal Editör"
+
+msgid "Suggested replacement: {replacement}"
+msgstr "Önerilen yerine koyma: {replacement}"
+
+msgid "The request snapshot changed — try again"
+msgstr "İstek anlık görüntüsü değişti — tekrar dene"
+
+msgid "The selection changed — scan again"
+msgstr "Seçim değişti — yeniden tara"
+
+msgid "The source changed — scan again"
+msgstr "Kaynak metin değişti — yeniden tara"
+
+msgid "The source changed — try again"
+msgstr "Kaynak metin değişti — tekrar dene"
+
+msgid "Unsupported claim (heuristic)"
+msgstr "Desteklenmeyen iddia (sezgisel)"
+

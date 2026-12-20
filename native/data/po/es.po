@@ -1094,3 +1094,102 @@ msgstr "Valor retórico de negativo a positivo"
 msgid "Reset rhetorical controls"
 msgstr "Restablecer controles retóricos"
 
+msgid "Ask critic"
+msgstr "Consultar al crítico"
+
+msgid "Asking the critic…"
+msgstr "Consultando al crítico…"
+
+msgid "Clear critique report"
+msgstr "Borrar informe de crítica"
+
+msgid "Cliché (heuristic)"
+msgstr "Cliché (heurístico)"
+
+msgid "Configured reason: {reason}"
+msgstr "Razón configurada: {reason}"
+
+msgid "Configured taboo phrase (heuristic)"
+msgstr "Frase tabú configurada (heurística)"
+
+msgid "Critique"
+msgstr "Crítica"
+
+msgid "Critique report ready"
+msgstr "Informe de crítica listo"
+
+msgid "Critique role"
+msgstr "Rol de crítica"
+
+msgid "Findings marked in the editor"
+msgstr "Hallazgos marcados en el editor"
+
+msgid "Heuristic findings"
+msgstr "Hallazgos heurísticos"
+
+msgid "Heuristic: a fixed cliché phrase; consider more concrete wording."
+msgstr "Heurística: una frase cliché fija; considera una formulation más concreta."
+
+msgid "Heuristic: an agentless or passive construction may obscure responsibility."
+msgstr "Heurística: una construcción pasiva o sin agente puede ocultar la responsabilidad."
+
+msgid "Heuristic: an unspecified authority or asserted proof without identified evidence."
+msgstr "Heurística: una autoridad no especificada o una prueba afirmada sin evidencia identificada."
+
+msgid "Heuristic: configured taboo phrase."
+msgstr "Heurística: frase tabú configurada."
+
+msgid "Identify the evidence or qualify the claim."
+msgstr "Identifica la evidencia o matiza la afirmación."
+
+msgid "Language and Power"
+msgstr "Lenguaje y poder"
+
+msgid "Model critique"
+msgstr "Crítica del modelo"
+
+msgid "Name the agent and prefer an active construction when accurate."
+msgstr "Nombra al agente y prefiere una construcción activa si es correcto."
+
+msgid "No critique report yet."
+msgstr "Aún no hay informe de crítica."
+
+msgid "No heuristic findings"
+msgstr "Sin hallazgos heurísticos"
+
+msgid "Passive evasion (heuristic)"
+msgstr "Evasiva pasiva (heurística)"
+
+msgid "Read-only role critique and heuristic findings"
+msgstr "Crítica por roles de solo lectura y hallazgos heurísticos"
+
+msgid "Replace the phrase with a specific observation."
+msgstr "Reemplaza la frase por una observación concreta."
+
+msgid "Scan for findings"
+msgstr "Buscar hallazgos"
+
+msgid "Skeptical Reader"
+msgstr "Lector escéptico"
+
+msgid "Structural Editor"
+msgstr "Editor estructural"
+
+msgid "Suggested replacement: {replacement}"
+msgstr "Reemplazo sugerido: {replacement}"
+
+msgid "The request snapshot changed — try again"
+msgstr "La instantánea de la solicitud cambió — inténtalo de nuevo"
+
+msgid "The selection changed — scan again"
+msgstr "La selección cambió — analiza de nuevo"
+
+msgid "The source changed — scan again"
+msgstr "El texto fuente cambió — analiza de nuevo"
+
+msgid "The source changed — try again"
+msgstr "El texto fuente cambió — inténtalo de nuevo"
+
+msgid "Unsupported claim (heuristic)"
+msgstr "Afirmación no respaldada (heurística)"
+
