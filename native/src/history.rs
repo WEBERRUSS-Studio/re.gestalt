@@ -80,6 +80,9 @@ pub enum Outcome {
     Pending,
     /// The user accepted (a proposal spliced; a plan's edits applied).
     Accepted,
+    /// The user applied only a subset of a granular proposal. The original
+    /// proposal and the actually applied subset are both retained.
+    PartiallyAccepted,
     /// The user explicitly rejected the proposal.
     Rejected,
     /// The round failed (terminal — `Turn::error` carries why).
@@ -109,6 +112,11 @@ pub struct Turn {
     /// re-displayable via `selection_range`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<EditProposal>,
+    /// The actually applied subset for a PartiallyAccepted proposal. The
+    /// original `proposal` remains available for inspection; old thread files
+    /// simply leave this field empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_proposal: Option<EditProposal>,
     /// The resolved plan (Document scope).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Vec<ResolvedEdit>>,
@@ -179,6 +187,7 @@ pub fn pending_turn(scope: Scope, instruction: &str, model: &str) -> Turn {
         result: None,
         outcome: Outcome::Pending,
         proposal: None,
+        applied_proposal: None,
         plan: None,
         answer: None,
         error: None,
@@ -249,7 +258,7 @@ pub fn set_error(turn: &mut Turn, error: &str) -> bool {
 pub fn resolve(turn: &mut Turn, outcome: Outcome) -> bool {
     if !matches!(
         outcome,
-        Outcome::Accepted | Outcome::Rejected | Outcome::Unanswered
+        Outcome::Accepted | Outcome::PartiallyAccepted | Outcome::Rejected | Outcome::Unanswered
     ) {
         return false;
     }
@@ -303,6 +312,9 @@ pub fn history_context(turns: &[Turn]) -> Vec<(String, String)> {
         let mut user = format!("[{scope}] {}", turn.instruction);
         match (turn.result, turn.outcome) {
             (Some(ResultShape::Proposal), Outcome::Accepted) => user.push_str(" (accepted)"),
+            (Some(ResultShape::Proposal), Outcome::PartiallyAccepted) => {
+                user.push_str(" (partially accepted; unapproved changes left unchanged)")
+            }
             (Some(ResultShape::Proposal), Outcome::Rejected) => {
                 user.push_str(" (rejected by the user)")
             }
@@ -563,6 +575,26 @@ mod tests {
         set_proposal(&mut turn, proposal("z"), (0, 1));
         assert!(!resolve(&mut turn, Outcome::Errored));
         assert_eq!(turn.outcome, Outcome::Pending);
+    }
+
+    #[test]
+    fn partial_acceptance_keeps_original_and_applied_payloads() {
+        let mut turn = pending_turn(Scope::Selection, "revise", "m");
+        let original = proposal("full replacement");
+        assert!(set_proposal(&mut turn, original.clone(), (0, 4)));
+        turn.applied_proposal = Some(proposal("approved subset"));
+        assert!(resolve(&mut turn, Outcome::PartiallyAccepted));
+        assert_eq!(turn.outcome, Outcome::PartiallyAccepted);
+        assert_eq!(turn.proposal, Some(original));
+        assert_eq!(
+            turn.applied_proposal
+                .as_ref()
+                .map(|p| p.replacement.as_str()),
+            Some("approved subset")
+        );
+        let context = history_context(std::slice::from_ref(&turn));
+        assert!(context[0].1.contains("partially accepted"));
+        assert!(!resolve(&mut turn, Outcome::Accepted));
     }
 
     #[test]

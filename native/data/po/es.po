@@ -195,14 +195,59 @@ msgstr "Cambio propuesto"
 msgid "Accept"
 msgstr "Aceptar"
 
-msgid "Accept (Alt+Y)"
-msgstr "Aceptar (Alt+Y)"
-
 msgid "Reject"
 msgstr "Rechazar"
 
-msgid "Reject (Esc)"
-msgstr "Rechazar (Esc)"
+msgid "Accept all"
+msgstr "Aceptar todo"
+
+msgid "Accept the complete proposal (Alt+Y)"
+msgstr "Aceptar la propuesta completa (Alt+Y)"
+
+msgid "Accept this change; choose again to reset"
+msgstr "Aceptar este cambio; elige de nuevo para reiniciar"
+
+msgid "Applied subset — viewing only"
+msgstr "Subconjunto aplicado — solo visualización"
+
+msgid "Apply approved"
+msgstr "Aplicar lo aprobado"
+
+msgid "Apply only changes accepted in the detailed review"
+msgstr "Aplicar solo los cambios aceptados en la revisión detallada"
+
+msgid "Approved changes produce no document change"
+msgstr "Los cambios aprobados no producen ningún cambio en el documento"
+
+msgid "Change {index}"
+msgstr "Cambio {index}"
+
+msgid "No changed passages"
+msgstr "Sin pasajes modificados"
+
+msgid "No changes approved"
+msgstr "No hay cambios aprobados"
+
+msgid "Partially accepted"
+msgstr "Aceptado parcialmente"
+
+msgid "Pending"
+msgstr "Pendiente"
+
+msgid "Reject all"
+msgstr "Rechazar todo"
+
+msgid "Reject the complete proposal (Esc)"
+msgstr "Rechazar la propuesta completa (Esc)"
+
+msgid "Reject this change; choose again to reset"
+msgstr "Rechazar este cambio; elige de nuevo para reiniciar"
+
+msgid "The source changed — review the proposal again"
+msgstr "La fuente cambió — Revisa la propuesta de nuevo"
+
+msgid "{accepted} accepted · {rejected} rejected · {pending} pending"
+msgstr "{accepted} aceptados · {rejected} rechazados · {pending} pendientes"
 
 msgid "Describe the changes for the whole document…"
 msgstr "Describe los cambios para todo el documento…"
