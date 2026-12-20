@@ -180,13 +180,17 @@ pub fn present_open_chooser(
     chooser.show();
 }
 
-/// Ask the user for a destination (save-as), write atomically, and report
-/// the path the callback should save to on later Ctrl+S (the
-/// save-as-then-save contract; save_markdown_file re-validates).
+/// Ask the user for a destination (save-as), validate that identity before
+/// writing atomically, and report the path the callback should save to on
+/// later Ctrl+S (the save-as-then-save contract; save_markdown_file
+/// re-validates). The validation callback runs before the destination file is
+/// touched, so an open-document or graph identity conflict cannot overwrite
+/// the other document's file.
 pub fn present_save_chooser(
     parent: &impl IsA<gtk::Window>,
     default_name: &str,
     content: &str,
+    validate_destination: impl Fn(&str) -> Result<(), String> + 'static,
     on_saved: impl FnOnce(Result<Option<String>, String>) + 'static,
 ) {
     let chooser = gtk::FileChooserNative::new(
@@ -205,7 +209,9 @@ pub fn present_save_chooser(
     chooser.connect_response(move |chooser, response| {
         let outcome = if response == gtk::ResponseType::Accept {
             match chooser_path(chooser) {
-                Ok(path) => match save_markdown_file(&path, &content) {
+                Ok(path) => match validate_destination(&path)
+                    .and_then(|()| save_markdown_file(&path, &content))
+                {
                     Ok(()) => Ok(Some(path)),
                     Err(e) => Err(e),
                 },
