@@ -45,6 +45,7 @@ pub mod presentation;
 pub mod profiles;
 pub mod prompt_build;
 pub mod prompts;
+pub mod recipes;
 pub mod recovery;
 pub mod render;
 pub mod rhetoric;

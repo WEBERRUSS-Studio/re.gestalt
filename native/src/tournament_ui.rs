@@ -289,6 +289,10 @@ impl TournamentUi {
         self.recombine.set_sensitive(
             !busy && tournament.is_some_and(|tournament| tournament.can_recombine()),
         );
+        let can_choose = !busy && tournament.is_some_and(|tournament| tournament.can_choose());
+        for button in self.continuation_buttons.borrow().iter() {
+            button.set_sensitive(can_choose);
+        }
     }
 
     pub fn set_continuation_enabled(&self, enabled: bool) {

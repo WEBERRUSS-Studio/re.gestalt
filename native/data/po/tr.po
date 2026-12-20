@@ -1244,3 +1244,72 @@ msgstr "Kaynak metin değişti — tekrar dene"
 msgid "Unsupported claim (heuristic)"
 msgstr "Desteklenmeyen iddia (sezgisel)"
 
+msgid "Compose and run reusable writing workflow recipes"
+msgstr "Yeniden kullanılabilir yazma iş akışı tarifleri oluştur ve çalıştır"
+
+msgid "Diff and validation report ready for review"
+msgstr "Diff ve doğrulama raporu incelemeye hazır"
+
+msgid "No proposal pending"
+msgstr "Bekleyen öneri yok"
+
+msgid "Protected passage preserved"
+msgstr "Korumalı pasaj korundu"
+
+msgid "Protected passage {passage} count changed in the replacement (source {source_count}, replacement {replacement_count})"
+msgstr "Korumalı {passage} pasajının sayısı değişiklikte değişti (kaynak {source_count}, değişiklik {replacement_count})"
+
+msgid "Protected passage {passage} is not present in the source"
+msgstr "Korumalı {passage} pasajı kaynak metinde yok"
+
+msgid "Protected passage {passage} preserved in the replacement"
+msgstr "Korumalı {passage} pasajı değişiklikte korundu"
+
+msgid "Finish or stop the current recipe first"
+msgstr "Önce geçerli tarifi bitir veya durdur"
+
+msgid "No recipe selected"
+msgstr "Seçili tarif yok"
+
+msgid "Recipe proposals require Accept or Reject"
+msgstr "Tarif önerileri Accept veya Reject gerektirir"
+
+msgid "Recipe complete"
+msgstr "Tarife tamamlandı"
+
+msgid "Recipe failed"
+msgstr "Tarife başarısız"
+
+msgid "Recipe instruction"
+msgstr "Tarife talimatı"
+
+msgid "Recipe name"
+msgstr "Tarife adı"
+
+msgid "Recipe protected spans"
+msgstr "Tarifin korumalı pasajları"
+
+msgid "Recipe running"
+msgstr "Tarife çalışıyor"
+
+msgid "Recipe saved"
+msgstr "Tarife kaydedildi"
+
+msgid "Recipe stopped"
+msgstr "Tarife durduruldu"
+
+msgid "Recipe waiting for approval"
+msgstr "Tarife onay bekliyor"
+
+msgid "Recipes"
+msgstr "Tarifler"
+
+msgid "Run recipe"
+msgstr "Tarifeyi çalıştır"
+
+msgid "Save recipe"
+msgstr "Tarifeyi kaydet"
+
+msgid "Stop recipe"
+msgstr "Tarifeyi durdur"
+

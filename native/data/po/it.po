@@ -1244,3 +1244,72 @@ msgstr "Il testo sorgente è cambiato — riprova"
 msgid "Unsupported claim (heuristic)"
 msgstr "Affermazione non supportata (euristica)"
 
+msgid "Compose and run reusable writing workflow recipes"
+msgstr "Componi ed esegui ricettari riutilizzabili per il workflow di scrittura"
+
+msgid "Diff and validation report ready for review"
+msgstr "Report di diff e validazione pronto per la revisione"
+
+msgid "No proposal pending"
+msgstr "Nessuna proposta in sospeso"
+
+msgid "Protected passage preserved"
+msgstr "Passaggio protetto conservato"
+
+msgid "Protected passage {passage} count changed in the replacement (source {source_count}, replacement {replacement_count})"
+msgstr "Il numero di passaggi protetti {passage} è cambiato nel sostituto (origine {source_count}, sostituto {replacement_count})"
+
+msgid "Protected passage {passage} is not present in the source"
+msgstr "Il passaggio protetto {passage} non è presente nella sorgente"
+
+msgid "Protected passage {passage} preserved in the replacement"
+msgstr "Passaggio protetto {passage} conservato nel sostituto"
+
+msgid "Finish or stop the current recipe first"
+msgstr "Termina o arresta prima la ricetta corrente"
+
+msgid "No recipe selected"
+msgstr "Nessuna ricetta selezionata"
+
+msgid "Recipe proposals require Accept or Reject"
+msgstr "Le proposte della ricetta richiedono Accept o Reject"
+
+msgid "Recipe complete"
+msgstr "Ricettario completato"
+
+msgid "Recipe failed"
+msgstr "Ricettario non riuscito"
+
+msgid "Recipe instruction"
+msgstr "Istruzione del ricettario"
+
+msgid "Recipe name"
+msgstr "Nome del ricettario"
+
+msgid "Recipe protected spans"
+msgstr "Passaggi protetti del ricettario"
+
+msgid "Recipe running"
+msgstr "Ricettario in esecuzione"
+
+msgid "Recipe saved"
+msgstr "Ricettario salvato"
+
+msgid "Recipe stopped"
+msgstr "Ricettario interrotto"
+
+msgid "Recipe waiting for approval"
+msgstr "Ricettario in attesa di approvazione"
+
+msgid "Recipes"
+msgstr "Ricettari"
+
+msgid "Run recipe"
+msgstr "Esegui ricettario"
+
+msgid "Save recipe"
+msgstr "Salva ricettario"
+
+msgid "Stop recipe"
+msgstr "Interrompi ricettario"
+

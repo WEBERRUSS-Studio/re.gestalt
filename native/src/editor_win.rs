@@ -25,7 +25,7 @@
 #![allow(deprecated)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 // The lib target sees the raw crate names (the bin's adw/gtk come from
@@ -46,6 +46,7 @@ use crate::i18n;
 use crate::inline_markdown;
 use crate::profiles;
 use crate::prompt_build::PromptSelections;
+use crate::recipes::{self, Recipe, RecipeRun, RecipeRunStatus, RecipeStep, RecipeStepKind};
 use crate::recovery;
 use crate::render;
 use crate::thinking::{self, ThinkingDepth};
@@ -135,6 +136,39 @@ impl CritiqueUi {
             status: gtk::Label::new(None),
             report: gtk::TextView::new(),
             report_scroll: gtk::ScrolledWindow::new(),
+        }
+    }
+}
+
+/// AW-B09 recipe library and run surface. The widgets are shared by all
+/// tabs; the active run keeps its stable tab target and never retargets a
+/// delayed result to whichever document is visible when it arrives.
+struct RecipeUi {
+    toggle: gtk::ToggleButton,
+    section: gtk::Box,
+    picker: gtk::DropDown,
+    run: gtk::Button,
+    stop: gtk::Button,
+    save: gtk::Button,
+    name: gtk::Entry,
+    instruction: gtk::Entry,
+    status: gtk::Label,
+    report: gtk::TextView,
+}
+
+impl RecipeUi {
+    fn new() -> Self {
+        Self {
+            toggle: gtk::ToggleButton::new(),
+            section: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            picker: gtk::DropDown::from_strings(&[]),
+            run: gtk::Button::new(),
+            stop: gtk::Button::new(),
+            save: gtk::Button::new(),
+            name: gtk::Entry::new(),
+            instruction: gtk::Entry::new(),
+            status: gtk::Label::new(None),
+            report: gtk::TextView::new(),
         }
     }
 }
@@ -277,6 +311,9 @@ struct ProposeMsg {
     /// The exact selected source sent to the edit contract. The granular
     /// review is built from this snapshot, never from a later buffer state.
     source: String,
+    /// The unprojected selection captured with the same character range.
+    /// Context exclusions must not make Accept compare different strings.
+    original_source: String,
     target: TabTarget,
     instruction: String,
     model: String,
@@ -315,6 +352,77 @@ struct CritiqueMsg {
     target: TabTarget,
     instruction: String,
     model: String,
+}
+
+/// A recipe step crosses the same tokio-to-GTK bridge as the other editor
+/// rounds. The original and projected sources are kept separate: exclusions
+/// may change the model input without changing the range that Accept later
+/// validates against the real buffer.
+#[derive(Debug)]
+enum RecipeStepOutput {
+    Report(String),
+    Proposal(ai::EditProposal),
+}
+
+/// The exact inputs of one recipe request. The editor validates this snapshot
+/// again when the result arrives; a late answer cannot complete a step after
+/// the document, selection, writing controls or model have changed.
+struct RecipeRequestSnapshot {
+    document: String,
+    original_source: String,
+    source: String,
+    start: usize,
+    end: usize,
+    before: String,
+    after: String,
+    freeze: Vec<String>,
+    protected_passages: Vec<String>,
+    selections: PromptSelections,
+    role: Option<critique::CritiqueRole>,
+    model: String,
+}
+
+struct RecipeMsg {
+    outcome: Result<RecipeStepOutput, String>,
+    run_id: String,
+    step_id: String,
+    generation: u64,
+    target: TabTarget,
+    snapshot: RecipeRequestSnapshot,
+    instruction: String,
+}
+
+#[derive(Clone)]
+struct RecipeSource {
+    document: String,
+    start: usize,
+    end: usize,
+    explicit_selection: bool,
+}
+
+#[derive(Clone)]
+struct RecipeSession {
+    recipe: Recipe,
+    run: RecipeRun,
+    target: TabTarget,
+    source: RecipeSource,
+}
+
+#[derive(Clone)]
+struct RecipeProposal {
+    run_id: String,
+    step_id: String,
+    tab_id: u64,
+}
+
+/// The captured inputs needed to turn one recipe model result into the
+/// ordinary pending-proposal surface. Keeping them together also makes the
+/// source/range/identity bundle explicit at the GTK boundary.
+struct RecipeProposalContext {
+    step_id: String,
+    proposal: ai::EditProposal,
+    snapshot: RecipeRequestSnapshot,
+    instruction: String,
 }
 
 /// A variant round keeps its source snapshot and parent identity with the
@@ -428,6 +536,11 @@ struct PendingProposal {
     review: diff_review::DiffReview,
     start: usize,
     end: usize,
+    /// Raw buffer text at `start..end`, before context projection.
+    original_source: String,
+    /// Session-local recipe approval identity. It is not a second document
+    /// or a persisted proposal; history keeps the proposal itself.
+    recipe: Option<RecipeProposal>,
     instruction: String,
     model: String,
     thread_key: String,
@@ -991,6 +1104,10 @@ pub struct EditorDoc {
     plan_status: gtk::Label,
     plan_panel: gtk::Box,
     plan_items: gtk::Box,
+    /// Apply buttons that are sensitive when no AI flow is active. Keeping
+    /// these handles lets a recipe busy-state change disable existing rows
+    /// without rebuilding the checklist.
+    plan_apply_buttons: Rc<RefCell<Vec<gtk::Button>>>,
     plan_apply_all: gtk::Button,
     plan_edits: Rc<RefCell<Vec<ai::ResolvedEdit>>>,
     plan_busy: Rc<Cell<bool>>,
@@ -1019,6 +1136,14 @@ pub struct EditorDoc {
     /// tab; the round itself uses the shared single-round `inflight` guard.
     critique_ui: CritiqueUi,
     critique_role: Rc<Cell<usize>>,
+    /// AW-B09: one active recipe run per editor window. A new run may replace
+    /// only a finished/stopped run; a running or approval-pending run must be
+    /// resolved first. The recipe library is durable, the run is session-local.
+    recipe_ui: RecipeUi,
+    recipe_library: Rc<RefCell<recipes::RecipeLibrary>>,
+    recipe_library_ready: Rc<Cell<bool>>,
+    recipe_session: Rc<RefCell<Option<RecipeSession>>>,
+    recipe_tx: std::sync::mpsc::Sender<RecipeMsg>,
     /// The thread section: the title row (+ Clear history), the turn
     /// list, and the re-show area.
     thread_section: gtk::Box,
@@ -2338,6 +2463,1089 @@ fn build_context_ui(doc: &Rc<EditorDoc>) {
 }
 
 // ---------------------------------------------------------------------------
+// AW-B09 — reusable workflow recipes
+// ---------------------------------------------------------------------------
+
+fn recipe_session_active(doc: &EditorDoc) -> bool {
+    doc.recipe_session.borrow().as_ref().is_some_and(|session| {
+        matches!(
+            session.run.status,
+            RecipeRunStatus::Running | RecipeRunStatus::AwaitingApproval
+        )
+    })
+}
+
+fn refresh_recipe_controls(doc: &EditorDoc) {
+    let active = recipe_session_active(doc);
+    doc.recipe_ui
+        .run
+        .set_sensitive(doc.recipe_library_ready.get() && !active && !editor_flow_busy(doc));
+    doc.recipe_ui.stop.set_sensitive(active);
+}
+
+fn recipe_status_msgid(status: RecipeRunStatus) -> &'static str {
+    match status {
+        RecipeRunStatus::Running => i18n::msgid("Recipe running"),
+        RecipeRunStatus::AwaitingApproval => i18n::msgid("Recipe waiting for approval"),
+        RecipeRunStatus::Complete => i18n::msgid("Recipe complete"),
+        RecipeRunStatus::Stopped => i18n::msgid("Recipe stopped"),
+        RecipeRunStatus::Failed => i18n::msgid("Recipe failed"),
+    }
+}
+
+fn render_recipe_for_session(doc: &Rc<EditorDoc>, session: &RecipeSession) {
+    i18n::label(
+        &doc.recipe_ui.status,
+        recipe_status_msgid(session.run.status),
+    );
+    let mut report = String::new();
+    for entry in &session.run.reports {
+        if !report.is_empty() {
+            report.push_str("\n\n");
+        }
+        report.push_str(&format!("{}: {}", entry.step_id, entry.text));
+    }
+    doc.recipe_ui.report.buffer().set_text(&report);
+}
+
+fn render_recipe(doc: &Rc<EditorDoc>) {
+    let session = doc.recipe_session.borrow().clone();
+    if let Some(session) = session {
+        render_recipe_for_session(doc, &session);
+    } else {
+        i18n::label(&doc.recipe_ui.status, "Recipes");
+        doc.recipe_ui.report.buffer().set_text("");
+    }
+    refresh_ai_controls(doc);
+}
+
+fn render_recipe_library(doc: &Rc<EditorDoc>) {
+    match recipes::load() {
+        Ok(library) => {
+            let names: Vec<&str> = library
+                .recipes
+                .iter()
+                .map(|recipe| recipe.name.as_str())
+                .collect();
+            *doc.recipe_library.borrow_mut() = library.clone();
+            doc.recipe_library_ready.set(true);
+            doc.recipe_ui
+                .picker
+                .set_model(Some(&gtk::StringList::new(&names)));
+            if !library.recipes.is_empty() {
+                doc.recipe_ui.picker.set_selected(0);
+            }
+            render_recipe(doc);
+        }
+        Err(error) => {
+            // Keep the damaged file untouched and make the stale in-memory
+            // library unusable. The next save also fails closed instead of
+            // overwriting it.
+            doc.recipe_library_ready.set(false);
+            *doc.recipe_library.borrow_mut() = recipes::RecipeLibrary::default();
+            doc.recipe_ui
+                .picker
+                .set_model(Some(&gtk::StringList::new(&[])));
+            refresh_recipe_controls(doc);
+            doc.recipe_ui.status.set_text(&error);
+        }
+    }
+}
+
+fn build_recipe_ui(doc: &Rc<EditorDoc>) {
+    let ui = &doc.recipe_ui;
+    i18n::toggle(&ui.toggle, "Recipes");
+    i18n::tooltip(
+        &ui.toggle,
+        "Compose and run reusable writing workflow recipes",
+    );
+    ui.section.set_visible(false);
+    ui.section.set_margin_start(12);
+    ui.section.set_margin_end(12);
+    ui.section.set_margin_bottom(8);
+    i18n::placeholder(&ui.name, "Recipe name");
+    i18n::placeholder(&ui.instruction, "Recipe instruction");
+    i18n::button(&ui.run, "Run recipe");
+    i18n::button(&ui.stop, "Stop recipe");
+    i18n::button(&ui.save, "Save recipe");
+    ui.picker.set_hexpand(true);
+    ui.name.set_hexpand(true);
+    ui.instruction.set_hexpand(true);
+    ui.status.set_xalign(0.0);
+    ui.status.set_wrap(true);
+    ui.status.add_css_class("dim-label");
+    ui.report.set_editable(false);
+    ui.report.set_wrap_mode(gtk::WrapMode::WordChar);
+    ui.report.set_left_margin(8);
+    ui.report.set_right_margin(8);
+    ui.report.set_top_margin(6);
+    ui.report.set_bottom_margin(6);
+    let report_scroll = gtk::ScrolledWindow::new();
+    report_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    report_scroll.set_min_content_height(70);
+    report_scroll.set_max_content_height(180);
+    report_scroll.set_child(Some(&ui.report));
+    ui.section.append(&ui.picker);
+    ui.section.append(&ui.name);
+    ui.section.append(&ui.instruction);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    actions.append(&ui.save);
+    actions.append(&ui.run);
+    actions.append(&ui.stop);
+    ui.section.append(&actions);
+    ui.section.append(&ui.status);
+    ui.section.append(&report_scroll);
+
+    {
+        let doc = doc.clone();
+        ui.toggle.connect_toggled(move |toggle| {
+            doc.recipe_ui.section.set_visible(toggle.is_active());
+            if toggle.is_active() {
+                reveal_panel(&doc);
+                render_recipe_library(&doc);
+            }
+        });
+    }
+    {
+        let doc = doc.clone();
+        ui.run.connect_clicked(move |_| start_recipe(&doc));
+    }
+    {
+        let doc = doc.clone();
+        ui.stop.connect_clicked(move |_| stop_recipe(&doc));
+    }
+    {
+        let doc = doc.clone();
+        ui.save
+            .connect_clicked(move |_| save_recipe_from_editor(&doc));
+    }
+    render_recipe_library(doc);
+}
+
+fn save_recipe_from_editor(doc: &Rc<EditorDoc>) {
+    let name = doc.recipe_ui.name.text().trim().to_string();
+    if name.is_empty() {
+        doc.recipe_ui.status.set_text("Recipe name is required");
+        return;
+    }
+    let instruction = {
+        let entered = doc.recipe_ui.instruction.text().trim().to_string();
+        if entered.is_empty() {
+            doc.instruct_entry.text().trim().to_string()
+        } else {
+            entered
+        }
+    };
+    if instruction.is_empty() {
+        doc.recipe_ui
+            .status
+            .set_text("Recipe instruction is required");
+        return;
+    }
+    let Some(contract) = contracts::contract_at(doc.contract.get()) else {
+        doc.recipe_ui
+            .status
+            .set_text("Select a transformation contract");
+        return;
+    };
+    match recipes::custom_recipe(&name, &instruction, &contract.id).and_then(recipes::upsert) {
+        Ok(recipe) => {
+            doc.recipe_ui.name.set_text("");
+            doc.recipe_ui.instruction.set_text("");
+            render_recipe_library(doc);
+            if let Some(index) = doc
+                .recipe_library
+                .borrow()
+                .recipes
+                .iter()
+                .position(|item| item.id == recipe.id)
+            {
+                doc.recipe_ui.picker.set_selected(index as u32);
+            }
+            i18n::label(&doc.recipe_ui.status, "Recipe saved");
+        }
+        Err(error) => doc.recipe_ui.status.set_text(&error),
+    }
+}
+
+struct RecipeCapture {
+    document: String,
+    original_source: String,
+    source: String,
+    start: usize,
+    end: usize,
+    before: String,
+    after: String,
+    freeze: Vec<String>,
+    protected_passages: Vec<String>,
+    explicit_selection: bool,
+}
+
+fn recipe_selection(tab: &Tab) -> Option<(usize, usize)> {
+    tab.buffer
+        .selection_bounds()
+        .map(|(start, end)| (start.offset() as usize, end.offset() as usize))
+        .filter(|(start, end)| end > start)
+}
+
+fn recipe_selection_matches(tab: &Tab, source: &RecipeSource) -> bool {
+    let current = recipe_selection(tab);
+    if source.explicit_selection {
+        if source.start == source.end {
+            // An accepted deletion leaves an empty logical range. GTK has no
+            // empty selection, so the caret is the explicit range identity.
+            current.is_none() && tab.buffer.cursor_position() as usize == source.start
+        } else {
+            current == Some((source.start, source.end))
+        }
+    } else {
+        current.is_none()
+    }
+}
+
+fn recipe_source_empty(source: &RecipeSource) -> bool {
+    source.start == source.end
+}
+
+fn ensure_nonempty_recipe_source(source: &str) -> Result<(), String> {
+    if source.trim().is_empty() {
+        Err("The recipe source is empty — select non-empty text".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// Capture one fixed source snapshot in GTK's character domain. A
+/// whole-document transformation with exclusions is rejected: replacing the
+/// raw whole range with a projected string would delete excluded text. An
+/// accepted deletion has no model source; the run stops explicitly instead of
+/// substituting either an empty request or the whole document.
+fn recipe_capture_range(
+    tab: &Tab,
+    source: &RecipeSource,
+    transform: bool,
+) -> Result<RecipeCapture, String> {
+    let document = buffer_text(&tab.buffer);
+    if document != source.document {
+        return Err("The recipe source changed — try again".to_string());
+    }
+    let chars: Vec<char> = document.chars().collect();
+    let start = source.start;
+    let end = source.end;
+    if start > end || end > chars.len() {
+        return Err("The recipe source range is outside the document".to_string());
+    }
+    if recipe_source_empty(source) {
+        return Err("The recipe source is empty — select non-empty text".to_string());
+    }
+    let tags = context_tags_from_buffer(&tab.buffer);
+    let whole = start == 0 && end == chars.len();
+    if whole && transform && !tags.excluded.is_empty() {
+        return Err(
+            "A whole-document recipe transformation overlaps an excluded passage".to_string(),
+        );
+    }
+    let (projected_source, before, after, freeze) = if whole {
+        let projected = tags.project(&document)?;
+        (
+            projected.text,
+            String::new(),
+            String::new(),
+            projected.freeze,
+        )
+    } else {
+        let projected =
+            tags.project_selection(&document, crate::context::TextSpan::new(start, end))?;
+        let (before, after) = context_around(&projected.document, projected.start, projected.end);
+        (projected.selection, before, after, projected.freeze)
+    };
+    ensure_nonempty_recipe_source(&projected_source)?;
+    let protected_passages = if transform {
+        let mut passages = Vec::new();
+        for span in &tags.frozen {
+            if span.start < start || span.end > end {
+                if span.start < end && span.end > start {
+                    return Err(
+                        "A frozen passage crosses the recipe transformation boundary".to_string(),
+                    );
+                }
+                continue;
+            }
+            passages.push(chars[span.start..span.end].iter().collect::<String>());
+        }
+        passages
+    } else {
+        Vec::new()
+    };
+    Ok(RecipeCapture {
+        original_source: chars[start..end].iter().collect(),
+        document,
+        source: projected_source,
+        start,
+        end,
+        before,
+        after,
+        freeze,
+        protected_passages,
+        explicit_selection: source.explicit_selection,
+    })
+}
+
+/// Capture the current selection once. Subsequent steps use the session's
+/// fixed `RecipeSource`, never a collapsed selection or a newly chosen range.
+fn recipe_capture(tab: &Tab, transform: bool) -> Result<RecipeCapture, String> {
+    let document = buffer_text(&tab.buffer);
+    let chars: Vec<char> = document.chars().collect();
+    let selection = recipe_selection(tab);
+    let (start, end) = selection.unwrap_or((0, chars.len()));
+    let source = RecipeSource {
+        document,
+        start,
+        end,
+        explicit_selection: selection.is_some(),
+    };
+    recipe_capture_range(tab, &source, transform)
+}
+
+fn recipe_capture_for_session(
+    tab: &Tab,
+    session: &RecipeSession,
+    transform: bool,
+) -> Result<RecipeCapture, String> {
+    if !recipe_selection_matches(tab, &session.source) {
+        return Err("The recipe selection changed — try again".to_string());
+    }
+    recipe_capture_range(tab, &session.source, transform)
+}
+
+fn recipe_step_passages(step: &RecipeStep, capture: &RecipeCapture) -> Vec<String> {
+    let source = if step.passages.is_empty() {
+        capture.protected_passages.clone()
+    } else {
+        step.passages.clone()
+    };
+    let mut seen = BTreeSet::new();
+    source
+        .into_iter()
+        .filter(|passage| seen.insert(passage.clone()))
+        .collect()
+}
+
+fn recipe_session_for_result(
+    doc: &EditorDoc,
+    run_id: &str,
+    step_id: &str,
+) -> Option<RecipeSession> {
+    let session = doc.recipe_session.borrow().clone()?;
+    if session.run.id == run_id
+        && session.run.status == RecipeRunStatus::Running
+        && session
+            .run
+            .current_step(&session.recipe)
+            .is_some_and(|step| step.id == step_id)
+    {
+        Some(session)
+    } else {
+        None
+    }
+}
+
+fn start_recipe(doc: &Rc<EditorDoc>) {
+    if recipe_session_active(doc) {
+        i18n::label(
+            &doc.recipe_ui.status,
+            "Finish or stop the current recipe first",
+        );
+        return;
+    }
+    if editor_flow_busy(doc) || doc.instruct_round.get().is_some() {
+        return;
+    }
+    // Reload and validate on every run. A previously cached library must
+    // never make a damaged durable file executable.
+    let library = match recipes::load() {
+        Ok(library) => library,
+        Err(error) => {
+            doc.recipe_library_ready.set(false);
+            *doc.recipe_library.borrow_mut() = recipes::RecipeLibrary::default();
+            doc.recipe_ui
+                .picker
+                .set_model(Some(&gtk::StringList::new(&[])));
+            refresh_recipe_controls(doc);
+            doc.recipe_ui.status.set_text(&error);
+            return;
+        }
+    };
+    *doc.recipe_library.borrow_mut() = library.clone();
+    doc.recipe_library_ready.set(true);
+    let selected = doc.recipe_ui.picker.selected() as usize;
+    let names: Vec<&str> = library
+        .recipes
+        .iter()
+        .map(|recipe| recipe.name.as_str())
+        .collect();
+    doc.recipe_ui
+        .picker
+        .set_model(Some(&gtk::StringList::new(&names)));
+    if !library.recipes.is_empty() {
+        doc.recipe_ui
+            .picker
+            .set_selected(selected.min(library.recipes.len() - 1) as u32);
+    }
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let index = doc.recipe_ui.picker.selected() as usize;
+    let Some(recipe) = library.recipes.get(index).cloned() else {
+        i18n::label(&doc.recipe_ui.status, "No recipe selected");
+        return;
+    };
+    let has_transform = recipe
+        .steps
+        .iter()
+        .any(|step| step.kind == RecipeStepKind::Transform);
+    let capture = match recipe_capture(&tab, has_transform) {
+        Ok(capture) => capture,
+        Err(error) => {
+            doc.recipe_ui.status.set_text(&error);
+            return;
+        }
+    };
+    let source = RecipeSource {
+        document: capture.document.clone(),
+        start: capture.start,
+        end: capture.end,
+        explicit_selection: capture.explicit_selection,
+    };
+    let run = match RecipeRun::start(&recipe) {
+        Ok(run) => run,
+        Err(error) => {
+            doc.recipe_ui.status.set_text(&error);
+            return;
+        }
+    };
+    let session = RecipeSession {
+        recipe,
+        run,
+        target: TabTarget::new(&tab),
+        source,
+    };
+    let run_id = session.run.id.clone();
+    *doc.recipe_session.borrow_mut() = Some(session);
+    render_recipe(doc);
+    start_recipe_step(doc, &run_id);
+}
+
+fn stop_recipe(doc: &Rc<EditorDoc>) {
+    let Some(session) = doc.recipe_session.borrow().clone() else {
+        return;
+    };
+    if !matches!(
+        session.run.status,
+        RecipeRunStatus::Running | RecipeRunStatus::AwaitingApproval
+    ) {
+        return;
+    }
+    if let Some(tab) = tab_by_id(doc, session.target.id) {
+        cancel_pending_request(doc, &tab);
+        let recipe_proposal = tab.proposal.borrow().as_ref().and_then(|pending| {
+            pending
+                .recipe
+                .as_ref()
+                .and_then(|recipe| (recipe.run_id == session.run.id).then(|| recipe.clone()))
+        });
+        if recipe_proposal.is_some() {
+            drop_proposal(doc, &tab, Outcome::Rejected);
+        }
+    }
+    if let Some(current) = doc.recipe_session.borrow_mut().as_mut()
+        && current.run.id == session.run.id
+    {
+        if current.run.status == RecipeRunStatus::AwaitingApproval {
+            let _ = current.run.reject();
+        } else {
+            let _ = current.run.fail();
+        }
+        current.run.status = RecipeRunStatus::Stopped;
+    }
+    render_recipe(doc);
+}
+
+fn recipe_rule_summary(report: &contracts::ContractReport) -> String {
+    report
+        .rules
+        .iter()
+        .map(|rule| {
+            let args: Vec<(&str, &str)> = rule
+                .detail_args
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            format!("{}: {}", rule.label, i18n::t_fmt(&rule.detail, &args))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn fail_recipe(doc: &Rc<EditorDoc>, run_id: &str, error: &str) {
+    if let Some(session) = doc.recipe_session.borrow_mut().as_mut()
+        && session.run.id == run_id
+    {
+        let _ = session.run.fail();
+    }
+    render_recipe(doc);
+    doc.recipe_ui.status.set_text(error);
+}
+
+fn complete_recipe_read_only(doc: &Rc<EditorDoc>, run_id: &str, step_id: &str, text: String) {
+    let next = {
+        let mut slot = doc.recipe_session.borrow_mut();
+        let Some(session) = slot.as_mut() else {
+            return;
+        };
+        if session.run.id != run_id || session.run.status != RecipeRunStatus::Running {
+            return;
+        }
+        match session
+            .run
+            .complete_read_only(&session.recipe, step_id, text)
+        {
+            Ok(next) => next,
+            Err(error) => {
+                let _ = session.run.fail();
+                drop(slot);
+                render_recipe(doc);
+                doc.recipe_ui.status.set_text(&error);
+                return;
+            }
+        }
+    };
+    render_recipe(doc);
+    if next.is_some() {
+        start_recipe_step(doc, run_id);
+    }
+}
+
+fn recipe_role_for_step(step: &RecipeStep) -> Result<Option<CritiqueRole>, String> {
+    match step.kind {
+        RecipeStepKind::Critique | RecipeStepKind::Structure => step.role().map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn recipe_selections_for_step(
+    doc: &EditorDoc,
+    tab: &Tab,
+    step: &RecipeStep,
+    freeze: Vec<String>,
+) -> Result<PromptSelections, String> {
+    let mut selections = round_selections(doc, tab.id);
+    selections.freeze = freeze;
+    if step.kind == RecipeStepKind::Transform {
+        let contract = step.contract()?;
+        selections.contract =
+            Some(contract.with_budget(contracts::change_budget_at(doc.budget.get())));
+    }
+    Ok(selections)
+}
+
+fn recipe_request_snapshot(
+    capture: RecipeCapture,
+    selections: PromptSelections,
+    role: Option<CritiqueRole>,
+    model: String,
+) -> RecipeRequestSnapshot {
+    let RecipeCapture {
+        document,
+        original_source,
+        source,
+        start,
+        end,
+        before,
+        after,
+        freeze,
+        protected_passages,
+        explicit_selection: _,
+    } = capture;
+    RecipeRequestSnapshot {
+        document,
+        original_source,
+        source,
+        start,
+        end,
+        before,
+        after,
+        freeze,
+        protected_passages,
+        selections,
+        role,
+        model,
+    }
+}
+
+/// Re-read the current editor state and require the complete request identity,
+/// not just the full document text. This is the recipe counterpart of the
+/// AW-B03 critique snapshot guard and also covers transformation contracts.
+fn recipe_snapshot_matches(
+    doc: &EditorDoc,
+    tab: &Tab,
+    session: &RecipeSession,
+    step: &RecipeStep,
+    snapshot: &RecipeRequestSnapshot,
+) -> bool {
+    let content = buffer_text(&tab.buffer);
+    if snapshot.document != content
+        || snapshot.model != crate::settings::Store::open().ai_config().model
+    {
+        return false;
+    }
+    let expected_role = match recipe_role_for_step(step) {
+        Ok(role) => role,
+        Err(_) => return false,
+    };
+    if snapshot.role != expected_role {
+        return false;
+    }
+    let Ok(capture) =
+        recipe_capture_for_session(tab, session, step.kind == RecipeStepKind::Transform)
+    else {
+        return false;
+    };
+    if capture.document != snapshot.document
+        || capture.original_source != snapshot.original_source
+        || capture.source != snapshot.source
+        || capture.start != snapshot.start
+        || capture.end != snapshot.end
+        || capture.before != snapshot.before
+        || capture.after != snapshot.after
+        || capture.freeze != snapshot.freeze
+        || capture.protected_passages != snapshot.protected_passages
+    {
+        return false;
+    }
+    let Ok(current_selections) = recipe_selections_for_step(doc, tab, step, capture.freeze.clone())
+    else {
+        return false;
+    };
+    snapshot.selections == current_selections
+}
+
+fn launch_recipe_critique(
+    doc: &Rc<EditorDoc>,
+    session: RecipeSession,
+    step: RecipeStep,
+    tab: &Rc<Tab>,
+) {
+    let capture = match recipe_capture_for_session(tab, &session, false) {
+        Ok(capture) => capture,
+        Err(error) => {
+            fail_recipe(doc, &session.run.id, &error);
+            return;
+        }
+    };
+    let role = match recipe_role_for_step(&step) {
+        Ok(Some(role)) => role,
+        Ok(None) => {
+            fail_recipe(doc, &session.run.id, "The recipe critique step has no role");
+            return;
+        }
+        Err(error) => {
+            fail_recipe(doc, &session.run.id, &error);
+            return;
+        }
+    };
+    let selections = match recipe_selections_for_step(doc, tab, &step, capture.freeze.clone()) {
+        Ok(selections) => selections,
+        Err(error) => {
+            fail_recipe(doc, &session.run.id, &error);
+            return;
+        }
+    };
+    let config = crate::settings::Store::open().ai_config();
+    let model = config.model.clone();
+    let source = capture.source.clone();
+    let snapshot = recipe_request_snapshot(capture, selections.clone(), Some(role), model);
+    let instruction = format!("Recipe critique — {}", step.id);
+    let target = session.target.clone();
+    let run_id = session.run.id.clone();
+    let step_id = step.id.clone();
+    doc.inflight.set(true);
+    doc.propose_button.set_sensitive(false);
+    refresh_ai_controls(doc);
+    let inspector = begin_request_round(doc, tab);
+    let generation = tab.request_generation.get();
+    doc.instruct_round.set(Some(RequestRound {
+        tab_id: tab.id,
+        generation,
+    }));
+    let tx = doc.recipe_tx.clone();
+    relm4::spawn(async move {
+        let outcome =
+            ai::send_critique_with_inspector(&config, &selections, role, &source, inspector)
+                .await
+                .map(RecipeStepOutput::Report);
+        let _ = tx.send(RecipeMsg {
+            outcome,
+            run_id,
+            step_id,
+            generation,
+            target,
+            snapshot,
+            instruction,
+        });
+    });
+}
+
+fn launch_recipe_transform(
+    doc: &Rc<EditorDoc>,
+    session: RecipeSession,
+    step: RecipeStep,
+    tab: &Rc<Tab>,
+) {
+    let capture = match recipe_capture_for_session(tab, &session, true) {
+        Ok(capture) => capture,
+        Err(error) => {
+            fail_recipe(doc, &session.run.id, &error);
+            return;
+        }
+    };
+    let selections = match recipe_selections_for_step(doc, tab, &step, capture.freeze.clone()) {
+        Ok(selections) => selections,
+        Err(error) => {
+            fail_recipe(doc, &session.run.id, &error);
+            return;
+        }
+    };
+    let config = crate::settings::Store::open().ai_config();
+    let model = config.model.clone();
+    let instruction = step.instruction.clone();
+    let source = capture.source.clone();
+    let before = capture.before.clone();
+    let after = capture.after.clone();
+    let snapshot = recipe_request_snapshot(capture, selections.clone(), None, model);
+    let target = session.target.clone();
+    let run_id = session.run.id.clone();
+    let step_id = step.id.clone();
+    doc.inflight.set(true);
+    doc.propose_button.set_sensitive(false);
+    refresh_ai_controls(doc);
+    let inspector = begin_request_round(doc, tab);
+    let generation = tab.request_generation.get();
+    doc.instruct_round.set(Some(RequestRound {
+        tab_id: tab.id,
+        generation,
+    }));
+    let tx = doc.recipe_tx.clone();
+    relm4::spawn(async move {
+        let outcome = ai::propose_edit_stream_with_inspector(
+            &config,
+            &selections,
+            ai::EditRound::new(&source, &before, &after, &instruction),
+            None,
+            inspector,
+        )
+        .await
+        .map(RecipeStepOutput::Proposal);
+        let _ = tx.send(RecipeMsg {
+            outcome,
+            run_id,
+            step_id,
+            generation,
+            target,
+            snapshot,
+            instruction,
+        });
+    });
+}
+
+fn start_recipe_step(doc: &Rc<EditorDoc>, run_id: &str) {
+    let Some(session) = doc.recipe_session.borrow().clone() else {
+        return;
+    };
+    if session.run.id != run_id || session.run.status != RecipeRunStatus::Running {
+        return;
+    }
+    if editor_flow_busy(doc) || doc.instruct_round.get().is_some() {
+        fail_recipe(doc, run_id, "Another AI flow is active");
+        return;
+    }
+    let Some(step) = session.run.current_step(&session.recipe).cloned() else {
+        return;
+    };
+    let Some(tab) = tab_by_id(doc, session.target.id) else {
+        fail_recipe(doc, run_id, "The recipe source tab is closed");
+        return;
+    };
+    match step.kind {
+        RecipeStepKind::Critique | RecipeStepKind::Structure => {
+            launch_recipe_critique(doc, session, step, &tab);
+        }
+        RecipeStepKind::Transform => launch_recipe_transform(doc, session, step, &tab),
+        RecipeStepKind::ProtectedSpans => {
+            let capture = match recipe_capture_for_session(
+                &tab,
+                &session,
+                session
+                    .recipe
+                    .steps
+                    .iter()
+                    .any(|step| step.kind == RecipeStepKind::Transform),
+            ) {
+                Ok(capture) => capture,
+                Err(error) => {
+                    fail_recipe(doc, run_id, &error);
+                    return;
+                }
+            };
+            let passages = recipe_step_passages(&step, &capture);
+            match recipes::validate_protected_passages(
+                &step.id,
+                &capture.original_source,
+                &capture.original_source,
+                &passages,
+            ) {
+                Ok(report) => {
+                    complete_recipe_read_only(doc, run_id, &step.id, recipe_rule_summary(&report))
+                }
+                Err(error) => fail_recipe(doc, run_id, &error),
+            }
+        }
+        RecipeStepKind::DiffReport => complete_recipe_read_only(
+            doc,
+            run_id,
+            &step.id,
+            i18n::msgid("No proposal pending").to_string(),
+        ),
+    }
+}
+
+fn handle_recipe_proposal(
+    doc: &Rc<EditorDoc>,
+    tab: &Rc<Tab>,
+    mut session: RecipeSession,
+    context: RecipeProposalContext,
+) {
+    let RecipeProposalContext {
+        step_id,
+        mut proposal,
+        snapshot,
+        instruction,
+    } = context;
+    let RecipeRequestSnapshot {
+        document,
+        original_source,
+        source,
+        start,
+        end,
+        protected_passages,
+        model,
+        ..
+    } = snapshot;
+    if buffer_text(&tab.buffer) != document {
+        fail_recipe(
+            doc,
+            &session.run.id,
+            "The recipe source changed — try again",
+        );
+        return;
+    }
+    let followups = recipes::proposal_followups(&session.recipe, session.run.step_index);
+    let mut reports = Vec::new();
+    for followup in followups {
+        match followup.kind {
+            RecipeStepKind::ProtectedSpans => {
+                let passages = if followup.passages.is_empty() {
+                    protected_passages.clone()
+                } else {
+                    followup.passages.clone()
+                };
+                let protected = match recipes::validate_protected_passages(
+                    &followup.id,
+                    &original_source,
+                    &proposal.replacement,
+                    &passages,
+                ) {
+                    Ok(report) => report,
+                    Err(error) => {
+                        fail_recipe(doc, &session.run.id, &error);
+                        return;
+                    }
+                };
+                let summary = recipe_rule_summary(&protected);
+                if let Some(existing) = proposal.contract_report.as_mut() {
+                    existing.rules.extend(protected.rules);
+                } else {
+                    proposal.contract_report = Some(protected);
+                }
+                reports.push(recipes::RecipeReport {
+                    step_id: followup.id,
+                    kind: followup.kind,
+                    text: summary,
+                });
+            }
+            RecipeStepKind::DiffReport => reports.push(recipes::RecipeReport {
+                step_id: followup.id,
+                kind: followup.kind,
+                text: i18n::msgid("Diff and validation report ready for review").to_string(),
+            }),
+            _ => {}
+        }
+    }
+    if let Err(error) = session
+        .run
+        .await_proposal(&session.recipe, &step_id, reports)
+    {
+        fail_recipe(doc, &session.run.id, &error);
+        return;
+    }
+    let review = diff_review::DiffReview::new(&source, &proposal.replacement);
+    let pending = PendingProposal {
+        proposal,
+        review,
+        start,
+        end,
+        original_source,
+        recipe: Some(RecipeProposal {
+            run_id: session.run.id.clone(),
+            step_id,
+            tab_id: tab.id,
+        }),
+        instruction,
+        model,
+        thread_key: tab_history_key(tab),
+        scope: history::Scope::Selection,
+        graph_parents: Vec::new(),
+    };
+    if let Some(old) = tab.proposal.borrow_mut().take() {
+        record_pending(doc, &old, Outcome::Unanswered);
+    }
+    *doc.recipe_session.borrow_mut() = Some(session.clone());
+    *tab.proposal.borrow_mut() = Some(pending.clone());
+    if current_tab(doc).is_some_and(|current| current.id == tab.id) {
+        render_diff(doc, &pending);
+        doc.diff_panel.set_visible(true);
+        refresh_panel_signal(doc);
+    }
+    render_recipe(doc);
+}
+
+fn handle_recipe_result(doc: &Rc<EditorDoc>, msg: RecipeMsg) {
+    let RecipeMsg {
+        outcome,
+        run_id,
+        step_id,
+        generation,
+        target,
+        snapshot,
+        instruction,
+    } = msg;
+    let route = route_request_result(
+        &doc.instruct_round,
+        &target,
+        generation,
+        current_tab(doc).map(|tab| tab.id),
+    );
+    let current_round = route.complete_round;
+    finish_request_round(doc, &target, generation);
+    if current_round {
+        doc.inflight.set(false);
+        doc.propose_button.set_sensitive(true);
+        refresh_current_instruct_bar_state(doc);
+        refresh_ai_controls(doc);
+    }
+    if !current_round {
+        fail_recipe(doc, &run_id, "The recipe step is stale");
+        return;
+    }
+    if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
+        fail_recipe(doc, &run_id, "Request cancelled before sending.");
+        return;
+    }
+    let Some(tab) = tab_by_id(doc, target.id) else {
+        fail_recipe(doc, &run_id, "The recipe source tab is closed");
+        return;
+    };
+    let Some(session) = recipe_session_for_result(doc, &run_id, &step_id) else {
+        return;
+    };
+    let Some(step) = session.run.current_step(&session.recipe).cloned() else {
+        fail_recipe(doc, &run_id, "The recipe step is already complete");
+        return;
+    };
+    if !recipe_snapshot_matches(doc, &tab, &session, &step, &snapshot) {
+        fail_recipe(
+            doc,
+            &run_id,
+            "The recipe request snapshot changed — try again",
+        );
+        return;
+    }
+    let model = snapshot.model.clone();
+    match outcome {
+        Ok(RecipeStepOutput::Report(text)) => {
+            complete_recipe_read_only(doc, &run_id, &step_id, text);
+        }
+        Ok(RecipeStepOutput::Proposal(proposal)) => handle_recipe_proposal(
+            doc,
+            &tab,
+            session,
+            RecipeProposalContext {
+                step_id,
+                proposal,
+                snapshot,
+                instruction,
+            },
+        ),
+        Err(error) => {
+            fail_recipe(doc, &run_id, &error);
+            let mut turn = history::pending_turn(history::Scope::Selection, &instruction, &model);
+            history::set_error(&mut turn, &error);
+            record_turn(doc, &tab_history_key(&tab), turn);
+        }
+    }
+}
+
+/// Called by the common proposal-resolution funnel. Only the explicit whole
+/// proposal Accept may advance; rejection, cancellation, partial application
+/// and staleness stop the run instead of continuing with a later model step.
+fn finish_recipe_proposal(doc: &Rc<EditorDoc>, proposal: &RecipeProposal, outcome: Outcome) {
+    let (next, run_id) = {
+        let mut slot = doc.recipe_session.borrow_mut();
+        let Some(session) = slot.as_mut() else {
+            return;
+        };
+        if session.run.id != proposal.run_id
+            || session.target.id != proposal.tab_id
+            || session.run.awaiting_step_id.as_deref() != Some(proposal.step_id.as_str())
+        {
+            return;
+        }
+        let recipe = session.recipe.clone();
+        let next = match outcome {
+            Outcome::Accepted => match session.run.approve(&recipe) {
+                Ok(next) => next,
+                Err(error) => {
+                    let _ = session.run.fail();
+                    drop(slot);
+                    render_recipe(doc);
+                    doc.recipe_ui.status.set_text(&error);
+                    return;
+                }
+            },
+            _ => {
+                let _ = session.run.reject();
+                None
+            }
+        };
+        (next, session.run.id.clone())
+    };
+    render_recipe(doc);
+    if next.is_some() {
+        start_recipe_step(doc, &run_id);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // AW-B03 — read-only multi-role critique and deterministic findings
 // ---------------------------------------------------------------------------
 
@@ -2503,8 +3711,12 @@ fn clear_critique_state(doc: &Rc<EditorDoc>, tab: &Tab) {
     }
 }
 
-fn editor_ai_busy(doc: &EditorDoc) -> bool {
+fn editor_flow_busy(doc: &EditorDoc) -> bool {
     doc.inflight.get() || doc.plan_busy.get() || doc.tournament_busy.get()
+}
+
+fn editor_ai_busy(doc: &EditorDoc) -> bool {
+    editor_flow_busy(doc) || recipe_session_active(doc)
 }
 
 fn refresh_critique_controls(doc: &EditorDoc) {
@@ -2516,10 +3728,14 @@ fn refresh_critique_controls(doc: &EditorDoc) {
 /// Every editor AI flow shares one busy state. Refresh all surfaces together
 /// so a tournament or plan round cannot leave Critique/variants clickable.
 fn refresh_ai_controls(doc: &EditorDoc) {
+    let busy = editor_ai_busy(doc);
+    doc.replace_button.set_sensitive(!busy);
+    doc.replace_all_button.set_sensitive(!busy);
     refresh_critique_controls(doc);
     refresh_variant_busy_state(doc);
     refresh_tournament_controls(doc);
     refresh_plan_busy_controls(doc);
+    refresh_recipe_controls(doc);
 }
 
 /// The source is a spanning selection when one exists, otherwise the whole
@@ -3335,6 +4551,20 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
     // A closed tab must not leave an unconfirmed request waiting for a
     // decision that can no longer be shown.
     cancel_pending_request(doc, tab);
+    if doc.recipe_session.borrow().as_ref().is_some_and(|session| {
+        session.target.id == tab.id
+            && matches!(
+                session.run.status,
+                RecipeRunStatus::Running | RecipeRunStatus::AwaitingApproval
+            )
+    }) {
+        // Closing is not a rejection. Resolve the proposal before stopping
+        // the run so the common close path and history both say Unanswered.
+        if let Some(pending) = tab.proposal.borrow_mut().take() {
+            record_pending(doc, &pending, Outcome::Unanswered);
+        }
+        stop_recipe(doc);
+    }
     // UX-F3: the closed tab's proposal goes with it — recorded as
     // never answered (the document is gone by user choice; the thread
     // keeps the honest record). The current-page check rides BEFORE
@@ -4496,6 +5726,9 @@ fn handle_tournament_result(doc: &Rc<EditorDoc>, msg: TournamentMsg) {
 }
 
 fn choose_tournament_variant(doc: &Rc<EditorDoc>, id: String) {
+    if editor_ai_busy(doc) {
+        return;
+    }
     let session = doc.tournament_state.borrow().clone();
     let Some(session) = session else {
         return;
@@ -4548,6 +5781,8 @@ fn choose_tournament_variant(doc: &Rc<EditorDoc>, id: String) {
         review,
         start: session.start,
         end: session.end,
+        original_source: session.source.clone(),
+        recipe: None,
         instruction,
         model,
         thread_key: tab_history_key(&tab),
@@ -4912,6 +6147,9 @@ fn close_search(doc: &Rc<EditorDoc>) {
 /// search re-runs and the caret lands on the first match at or after the
 /// replacement — the next occurrence, never the same offset twice.
 fn replace_current(doc: &Rc<EditorDoc>) {
+    if editor_ai_busy(doc) {
+        return;
+    }
     let Some(tab) = current_tab(doc) else {
         return;
     };
@@ -4925,7 +6163,9 @@ fn replace_current(doc: &Rc<EditorDoc>) {
     };
     let text = buffer_text(&tab.buffer);
     let new_text = splice_at_chars(&text, start, end, &replacement);
-    write_document_text(doc, &new_text);
+    if !write_document_text(doc, &new_text) {
+        return;
+    }
     refresh_search(doc, false, false);
     let mut st = doc.search_state.borrow_mut();
     if let Some(idx) = first_match_at_or_after(&st.matches, caret) {
@@ -4941,6 +6181,9 @@ fn replace_current(doc: &Rc<EditorDoc>) {
 /// Replace every match (the Replace all button): one gated write for the
 /// whole pass (one undo step — the count rides the log, never a guess).
 fn replace_all_occurrences(doc: &Rc<EditorDoc>) {
+    if editor_ai_busy(doc) {
+        return;
+    }
     let Some(tab) = current_tab(doc) else {
         return;
     };
@@ -4957,7 +6200,9 @@ fn replace_all_occurrences(doc: &Rc<EditorDoc>) {
     if count == 0 {
         return;
     }
-    write_document_text(doc, &new_text);
+    if !write_document_text(doc, &new_text) {
+        return;
+    }
     refresh_search(doc, false, false);
     eprintln!("[re-gestalt] editor: replaced {count} occurrences");
 }
@@ -5301,7 +6546,11 @@ fn refresh_diff_review_controls(doc: &EditorDoc, proposal: &PendingProposal) {
     );
     doc.diff_review_status
         .set_visible(!proposal.review.changes.is_empty());
-    doc.diff_apply_approved.set_sensitive(accepted > 0);
+    // A recipe validates the exact full proposal before its approval pause.
+    // Applying a different granular subset would need a new validation and
+    // approval pause, so recipe proposals intentionally use Accept/Reject only.
+    doc.diff_apply_approved
+        .set_sensitive(accepted > 0 && proposal.recipe.is_none());
 }
 
 /// Change one decision without writing the source. Choosing the active
@@ -5319,6 +6568,9 @@ fn toggle_review_decision(doc: &Rc<EditorDoc>, tab_id: u64, index: usize, desire
         let Some(pending) = slot.as_mut() else {
             return;
         };
+        if pending.recipe.is_some() {
+            return;
+        }
         let current = pending
             .review
             .changes
@@ -5342,6 +6594,7 @@ fn review_row(
     tab_id: u64,
     index: usize,
     change: &diff_review::ReviewChange,
+    allow_partial: bool,
 ) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
     row.set_margin_start(6);
@@ -5387,6 +6640,8 @@ fn review_row(
     let reject = gtk::Button::new();
     i18n::button(&reject, "Reject");
     i18n::tooltip(&reject, "Reject this change; choose again to reset");
+    accept.set_sensitive(allow_partial);
+    reject.set_sensitive(allow_partial);
     {
         let doc = doc.clone();
         accept.connect_clicked(move |_| {
@@ -5414,8 +6669,13 @@ fn render_diff(doc: &Rc<EditorDoc>, proposal: &PendingProposal) {
     }
     if let Some(tab) = current_tab(doc) {
         for (index, change) in proposal.review.changes.iter().enumerate() {
-            doc.diff_rows
-                .append(&review_row(doc, tab.id, index, change));
+            doc.diff_rows.append(&review_row(
+                doc,
+                tab.id,
+                index,
+                change,
+                proposal.recipe.is_none(),
+            ));
         }
     }
     if proposal.review.changes.is_empty() {
@@ -5485,6 +6745,9 @@ fn record_pending_with_applied(
     turn.applied_proposal = applied;
     history::resolve(&mut turn, outcome);
     record_turn(doc, &pending.thread_key, turn);
+    if let Some(recipe) = pending.recipe.clone() {
+        finish_recipe_proposal(doc, &recipe, outcome);
+    }
 }
 
 /// The record destination for a result that could not land on its source
@@ -5638,7 +6901,49 @@ fn proposal_source_matches(tab: &Tab, pending: &PendingProposal) -> bool {
     if start > end || end > chars.len() {
         return false;
     }
-    chars[start..end].iter().collect::<String>() == pending.review.old
+    chars[start..end].iter().collect::<String>() == pending.original_source
+}
+
+fn recipe_source_after_replacement(
+    source: &RecipeSource,
+    start: usize,
+    replacement: &str,
+    document: String,
+) -> RecipeSource {
+    RecipeSource {
+        document,
+        start,
+        end: start + replacement.chars().count(),
+        explicit_selection: source.explicit_selection,
+    }
+}
+
+/// Advance the fixed recipe source only after its own proposal was accepted.
+/// The next step then operates on the non-empty replacement range, never on a
+/// collapsed selection falling back to the whole document; an empty replacement
+/// stops the recipe explicitly. Return whether that range was an explicit
+/// selection so the editor can keep it selected for the next step.
+fn update_recipe_source_after_accept(
+    doc: &Rc<EditorDoc>,
+    pending: &PendingProposal,
+    document: &str,
+) -> Option<bool> {
+    let recipe = pending.recipe.as_ref()?;
+    let mut slot = doc.recipe_session.borrow_mut();
+    let session = slot.as_mut()?;
+    if session.run.id != recipe.run_id
+        || session.target.id != recipe.tab_id
+        || session.run.awaiting_step_id.as_deref() != Some(recipe.step_id.as_str())
+    {
+        return None;
+    }
+    session.source = recipe_source_after_replacement(
+        &session.source,
+        pending.start,
+        &pending.proposal.replacement,
+        document.to_string(),
+    );
+    Some(session.source.explicit_selection)
 }
 
 /// Accept: splice EXACTLY the captured range (the `proposalRange`
@@ -5673,6 +6978,25 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
     let mut caret = tab.buffer.iter_at_offset(pending.start as i32);
     tab.buffer.insert(&mut caret, &pending.proposal.replacement);
     tab.buffer.place_cursor(&caret);
+    let recipe_selection = if pending.recipe.is_some() {
+        update_recipe_source_after_accept(doc, &pending, &buffer_text(&tab.buffer))
+    } else {
+        None
+    };
+    if let Some(true) = recipe_selection {
+        let selection_start = tab.buffer.iter_at_offset(pending.start as i32);
+        let selection_end = tab
+            .buffer
+            .iter_at_offset((pending.start + pending.proposal.replacement.chars().count()) as i32);
+        if pending.proposal.replacement.is_empty() {
+            // GTK has no empty selection. Keep the deleted range's caret as
+            // its explicit identity; the next recipe step fails closed instead
+            // of silently falling back to the whole document.
+            tab.buffer.place_cursor(&selection_start);
+        } else {
+            tab.buffer.select_range(&selection_start, &selection_end);
+        }
+    }
     doc.applying.set(false);
     eprintln!(
         "[re-gestalt] editor: proposal accepted ({} characters replaced)",
@@ -5699,6 +7023,10 @@ fn apply_approved_proposal(doc: &Rc<EditorDoc>) {
     let Some(pending) = tab.proposal.borrow().clone() else {
         return;
     };
+    if pending.recipe.is_some() {
+        set_instruct_status(doc, "Recipe proposals require Accept or Reject", true);
+        return;
+    }
     if !proposal_source_matches(&tab, &pending) {
         set_instruct_status(doc, "The source changed — review the proposal again", true);
         drop_proposal(doc, &tab, Outcome::Unanswered);
@@ -5855,6 +7183,9 @@ fn refresh_plan_busy_controls(doc: &EditorDoc) {
     doc.plan_apply_all.set_sensitive(unique && !busy);
     doc.plan_run.set_sensitive(!busy);
     doc.plan_input.set_sensitive(!busy);
+    for button in doc.plan_apply_buttons.borrow().iter() {
+        button.set_sensitive(!busy);
+    }
 }
 
 /// Paint the checklist (every list change re-renders — the captured row
@@ -5865,6 +7196,8 @@ fn render_plan(doc: &Rc<EditorDoc>) {
     while let Some(old) = doc.plan_items.first_child() {
         doc.plan_items.remove(&old);
     }
+    doc.plan_apply_buttons.borrow_mut().clear();
+    let busy = editor_ai_busy(doc);
     let edits = doc.plan_edits.borrow().clone();
     // The occurrence rows name WHERE a pick lands (line + snippet) —
     // the CURRENT text (the checklist re-resolves after every apply).
@@ -5933,6 +7266,8 @@ fn render_plan(doc: &Rc<EditorDoc>) {
                 occ_box.append(&snippet);
                 occ.set_child(Some(&occ_box));
                 i18n::tooltip(&occ, "Apply this edit at this occurrence");
+                occ.set_sensitive(!busy);
+                doc.plan_apply_buttons.borrow_mut().push(occ.clone());
                 let doc_for_occ = doc.clone();
                 occ.connect_clicked(move |_| {
                     accept_plan_edit_at(&doc_for_occ, index, occ_index);
@@ -5947,7 +7282,10 @@ fn render_plan(doc: &Rc<EditorDoc>) {
         accept.add_css_class("suggested-action");
         // Only unique edits are applyable — unclear ones STAY unclear
         // until the user re-prompts or re-anchors (never a guess).
-        accept.set_sensitive(resolved.status == "unique");
+        accept.set_sensitive(resolved.status == "unique" && !busy);
+        if resolved.status == "unique" {
+            doc.plan_apply_buttons.borrow_mut().push(accept.clone());
+        }
         let reject = gtk::Button::new();
         i18n::button(&reject, "Reject");
         let doc_for_accept = doc.clone();
@@ -6473,17 +7811,22 @@ fn show_transient_answer(doc: &Rc<EditorDoc>, turn: &history::Turn, target: &Tab
     doc.thread_detail.append(&add);
 }
 
-/// Programmatic document rewrite (plan applies): the applying guard keeps
-/// the changed handler from dropping the plan/proposal this very apply
-/// owns; dirty + title + placeholder still sync.
-fn write_document_text(doc: &EditorDoc, text: &str) {
+/// Programmatic document rewrite (plan applies and search/replace): the
+/// applying guard keeps the changed handler from dropping the plan/proposal
+/// this very apply owns; dirty + title + placeholder still sync. No other AI
+/// flow may use this bypass while a recipe awaits its explicit decision.
+fn write_document_text(doc: &EditorDoc, text: &str) -> bool {
+    if editor_ai_busy(doc) {
+        return false;
+    }
     doc.applying.set(true);
     if let Some(tab) = current_tab(doc) {
-        // Every plan apply is a gate event: undo crosses it.
+        // Every programmatic apply is a gate event: undo crosses it.
         tab.snapshots.borrow_mut().gate(buffer_text(&tab.buffer));
         tab.buffer.set_text(text);
     }
     doc.applying.set(false);
+    true
 }
 
 fn record_plan_revision(doc: &EditorDoc, root_content: &str, content: &str) {
@@ -6590,6 +7933,9 @@ fn write_history_text(doc: &Rc<EditorDoc>, tab: &Tab, text: &str) {
 /// text (a stored range would splice at shifted positions after earlier
 /// applies), then re-resolve the remaining anchors.
 fn accept_plan_edit(doc: &Rc<EditorDoc>, index: usize) {
+    if editor_ai_busy(doc) {
+        return;
+    }
     let edits = doc.plan_edits.borrow().clone();
     let Some(target) = edits.get(index) else {
         return;
@@ -6612,7 +7958,9 @@ fn accept_plan_edit(doc: &Rc<EditorDoc>, index: usize) {
             return;
         }
     };
-    write_document_text(doc, &next);
+    if !write_document_text(doc, &next) {
+        return;
+    }
     record_plan_revision(doc, &document, &next);
     // UX-07: applying a plan's edit IS the plan's acceptance — the
     // thread's latest plan turn records it.
@@ -6639,6 +7987,9 @@ fn accept_plan_edit(doc: &Rc<EditorDoc>, index: usize) {
 /// the offsets RE-RESOLVE against the current text (never the stored
 /// list); a stale pick refuses honestly and the checklist re-resolves.
 fn accept_plan_edit_at(doc: &Rc<EditorDoc>, index: usize, occurrence: usize) {
+    if editor_ai_busy(doc) {
+        return;
+    }
     let edits = doc.plan_edits.borrow().clone();
     let Some(target) = edits.get(index) else {
         return;
@@ -6666,7 +8017,9 @@ fn accept_plan_edit_at(doc: &Rc<EditorDoc>, index: usize, occurrence: usize) {
             return;
         }
     };
-    write_document_text(doc, &next);
+    if !write_document_text(doc, &next) {
+        return;
+    }
     record_plan_revision(doc, &document, &next);
     // UX-07: applying a plan's edit IS the plan's acceptance — the
     // thread's latest plan turn records it.
@@ -6694,7 +8047,7 @@ fn accept_plan_edit_at(doc: &Rc<EditorDoc>, index: usize, occurrence: usize) {
 /// one refusal aborts the whole batch BEFORE touching the buffer (the
 /// applyAllUnique transaction shape).
 fn apply_all_unique(doc: &Rc<EditorDoc>) {
-    if doc.plan_busy.get() {
+    if editor_ai_busy(doc) {
         return;
     }
     let edits = doc.plan_edits.borrow().clone();
@@ -6732,7 +8085,9 @@ fn apply_all_unique(doc: &Rc<EditorDoc>) {
     } else {
         ai::resolve_plan(&text, &rest)
     };
-    write_document_text(doc, &text);
+    if !write_document_text(doc, &text) {
+        return;
+    }
     record_plan_revision(doc, &root_content, &text);
     // UX-07: the batch applied — the thread's latest plan turn
     // records the acceptance.
@@ -6844,6 +8199,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         // this editor-owned channel. Each round clones the sender; there is
         // no process-global request registry.
         let (request_tx, request_rx) = std::sync::mpsc::channel::<ai::RequestSnapshot>();
+        let (recipe_tx, recipe_rx) = std::sync::mpsc::channel::<RecipeMsg>();
         let doc = Rc::new(EditorDoc {
             window: window.clone(),
             toast: adw::ToastOverlay::new(),
@@ -6890,6 +8246,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             plan_status: gtk::Label::new(None),
             plan_panel: gtk::Box::new(gtk::Orientation::Vertical, 6),
             plan_items: gtk::Box::new(gtk::Orientation::Vertical, 8),
+            plan_apply_buttons: Rc::new(RefCell::new(Vec::new())),
             plan_apply_all: gtk::Button::new(),
             plan_edits: Rc::new(RefCell::new(Vec::new())),
             plan_busy: Rc::new(Cell::new(false)),
@@ -6904,6 +8261,11 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             context_ui: ContextUi::new(),
             critique_ui: CritiqueUi::new(),
             critique_role: Rc::new(Cell::new(0)),
+            recipe_ui: RecipeUi::new(),
+            recipe_library: Rc::new(RefCell::new(recipes::default_library())),
+            recipe_library_ready: Rc::new(Cell::new(false)),
+            recipe_session: Rc::new(RefCell::new(None)),
+            recipe_tx: recipe_tx.clone(),
             thread_section: gtk::Box::new(gtk::Orientation::Vertical, 6),
             thread_list: gtk::Box::new(gtk::Orientation::Vertical, 2),
             thread_empty: gtk::Label::new(None),
@@ -6936,6 +8298,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         build_inspector_ui(&doc);
         build_context_ui(&doc);
         build_critique_ui(&doc);
+        build_recipe_ui(&doc);
         build_variant_ui(&doc);
 
         // The struct-built action buttons carry their translated,
@@ -7623,11 +8986,13 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         panel_header.append(&doc.question_toggle);
         panel_header.append(&doc.context_ui.toggle);
         panel_header.append(&doc.critique_ui.toggle);
+        panel_header.append(&doc.recipe_ui.toggle);
         panel_header.append(&doc.inspector_toggle);
         panel.append(&panel_header);
         panel.append(&doc.inspector_panel);
         panel.append(&doc.context_ui.section);
         panel.append(&doc.critique_ui.section);
+        panel.append(&doc.recipe_ui.section);
         panel.append(&doc.variant_ui.section);
         let intent_menu = build_instruct_bar(&doc);
         panel.append(&doc.instruct_bar);
@@ -7783,6 +9148,19 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             });
         }
 
+        // Recipe results use the same main-context-only rule as the other
+        // editor rounds. The active run id and step id make late results
+        // harmless even when the user starts another flow afterwards.
+        {
+            let doc = doc.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                while let Ok(msg) = recipe_rx.try_recv() {
+                    handle_recipe_result(&doc, msg);
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        }
+
         // Drain request snapshots on the GTK main context. A snapshot for
         // a background tab is retained there, but never painted over the
         // incoming tab's inspector.
@@ -7876,6 +9254,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         start,
                         end,
                         source,
+                        original_source,
                         target,
                         instruction,
                         model,
@@ -7943,6 +9322,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                                 review,
                                 start,
                                 end,
+                                original_source,
+                                recipe: None,
                                 instruction,
                                 model,
                                 thread_key,
@@ -8601,6 +9982,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 }
             };
             let selection = projected.selection.clone();
+            let original_source = chars[sel_start..sel_end].iter().collect::<String>();
             let (before, after) =
                 context_around(&projected.document, projected.start, projected.end);
             doc.inflight.set(true);
@@ -8646,6 +10028,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     start: sel_start,
                     end: sel_end,
                     source: selection,
+                    original_source,
                     target,
                     instruction,
                     model,
@@ -9430,6 +10813,55 @@ mod tests {
         assert!(!target_matches_current_id(22, Some(33)));
         // Close-before-result: no current source tab means no landing.
         assert!(!target_matches_current_id(22, None));
+    }
+
+    #[test]
+    fn accepted_recipe_source_tracks_the_replacement_character_range() {
+        let source = RecipeSource {
+            document: "before \u{e4} tail".to_string(),
+            start: 7,
+            end: 8,
+            explicit_selection: true,
+        };
+        let next = recipe_source_after_replacement(
+            &source,
+            source.start,
+            "\u{3b2}\u{3b3}",
+            "before \u{3b2}\u{3b3} tail".to_string(),
+        );
+        assert_eq!(next.document, "before \u{3b2}\u{3b3} tail");
+        assert_eq!((next.start, next.end), (7, 9));
+        assert!(next.explicit_selection);
+
+        let deleted =
+            recipe_source_after_replacement(&source, source.start, "", "before  tail".to_string());
+        assert_eq!((deleted.start, deleted.end), (7, 7));
+        assert!(deleted.explicit_selection);
+        // Every following recipe step rejects this source before assembling a
+        // request. A collapsed caret or whole-document fallback is never used.
+        assert!(recipe_source_empty(&deleted));
+        assert!(!recipe_source_empty(&next));
+        let whole_document = RecipeSource {
+            document: deleted.document.clone(),
+            start: 0,
+            end: deleted.document.chars().count(),
+            explicit_selection: false,
+        };
+        assert!(!recipe_source_empty(&whole_document));
+
+        // No-selection recipes capture the whole document. Deleting that whole
+        // range must not turn the next critique/structure step into an empty
+        // request disguised as a whole-document request.
+        let deleted_whole = recipe_source_after_replacement(&whole_document, 0, "", String::new());
+        assert_eq!(deleted_whole.document, "");
+        assert!(recipe_source_empty(&deleted_whole));
+    }
+
+    #[test]
+    fn empty_recipe_projection_is_rejected_before_any_step() {
+        assert!(ensure_nonempty_recipe_source("").is_err());
+        assert!(ensure_nonempty_recipe_source(" \n\t").is_err());
+        assert!(ensure_nonempty_recipe_source("non-empty").is_ok());
     }
 
     #[test]
