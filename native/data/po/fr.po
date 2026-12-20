@@ -1271,8 +1271,7 @@ msgstr "Terminez ou arrêtez d’abord la recette en cours"
 msgid "No recipe selected"
 msgstr "Aucune recette sélectionnée"
 
-msgid "Recipe proposals require Accept or Reject"
-msgstr "Les propositions de recette requièrent Accept ou Reject"
+
 
 msgid "Recipe complete"
 msgstr "Recette terminée"
@@ -1313,3 +1312,188 @@ msgstr "Enregistrer la recette"
 msgid "Stop recipe"
 msgstr "Arrêter la recette"
 
+msgid "Tone preview (not applied): {x}, {y}"
+msgstr "Aperçu du ton (non appliqué) : {x}, {y}"
+
+msgid "No tone target preview"
+msgstr "Aucun aperçu de cible tonale"
+
+msgid "No styleguide suggestions yet."
+msgstr "Aucune suggestion de guide de style pour le moment."
+
+msgid "Tone suggestion: {instruction}"
+msgstr "Suggestion de ton : {instruction}"
+
+msgid "Add tone suggestion"
+msgstr "Ajouter la suggestion de ton"
+
+msgid "Taboo suggestion: {word}"
+msgstr "Suggestion d'interdiction : {word}"
+
+msgid "Add taboo suggestion"
+msgstr "Ajouter la suggestion d'interdiction"
+
+msgid "The before/after pair changed — suggestions must be requested again"
+msgstr "La paire avant/après a changé — les suggestions doivent être demandées à nouveau"
+
+msgid "Suggestion added to the style profiles"
+msgstr "Suggestion ajoutée aux profils de style"
+
+msgid "Detecting tone…"
+msgstr "Détection du ton…"
+
+msgid "The request snapshot changed — tone estimate discarded"
+msgstr "L'instantané de la requête a changé — estimation du ton ignorée"
+
+msgid "The tone preview changed — estimate discarded"
+msgstr "L'aperçu du ton a changé — estimation ignorée"
+
+msgid "Model explanation (not verified reasoning): {explanation}"
+msgstr "Explication du modèle (raisonnement non vérifié) : {explanation}"
+
+msgid "Tone estimate ready — preview only"
+msgstr "Estimation du ton prête — aperçu uniquement"
+
+msgid "The before/after pair changed — confirm it again"
+msgstr "La paire avant/après a changé — confirmez-la à nouveau"
+
+msgid "Analyzing the before/after pair…"
+msgstr "Analyse de la paire avant/après…"
+
+msgid "The request snapshot changed — suggestions discarded"
+msgstr "L'instantané de la requête a changé — suggestions ignorées"
+
+msgid "The before/after pair changed — suggestions discarded"
+msgstr "La paire avant/après a changé — suggestions ignorées"
+
+msgid "Styleguide suggestions ready — review before applying"
+msgstr "Suggestions de guide de style prêtes — à vérifier avant application"
+
+msgid "Open a validated AI proposal first"
+msgstr "Ouvrez d'abord une proposition IA validée"
+
+msgid "The AI proposal source changed — capture it again"
+msgstr "La source de la proposition IA a changé — capturez-la à nouveau"
+
+msgid "AI draft captured — confirm the manual edit next"
+msgstr "Brouillon IA capturé — confirmez ensuite la modification manuelle"
+
+msgid "The manual edit cannot be empty"
+msgstr "La modification manuelle ne peut pas être vide"
+
+msgid "Manual edit confirmed — request suggestions when ready"
+msgstr "Modification manuelle confirmée — demandez les suggestions quand vous êtes prêt"
+
+msgid "Reverse styleguide"
+msgstr "Guide de style inverse"
+
+msgid "Compare an AI draft (before) with a manual edit (after). Suggestions require your explicit Apply action."
+msgstr "Comparez un brouillon IA (avant) avec une modification manuelle (après). Les suggestions nécessitent votre action Apply explicite."
+
+msgid "AI draft (before)"
+msgstr "Brouillon IA (avant)"
+
+msgid "Manual edit (after)"
+msgstr "Modification manuelle (après)"
+
+msgid "Use AI draft from proposal"
+msgstr "Utiliser le brouillon IA de la proposition"
+
+msgid "Confirm manual edit"
+msgstr "Confirmer la modification manuelle"
+
+msgid "Manual edit changed — confirm it again"
+msgstr "Modification manuelle modifiée — confirmez-la à nouveau"
+
+msgid "Suggest style rules"
+msgstr "Suggérer des règles de style"
+
+msgid "Analyze the explicit before/after pair; no profile changes yet"
+msgstr "Analyser la paire avant/après explicite ; aucune modification de profil pour le moment"
+
+msgid "Tone radar"
+msgstr "Radar tonal"
+
+msgid "Click to preview Abstract/Concrete and Top-Down/Bottom-Up coordinates"
+msgstr "Cliquez pour prévisualiser les coordonnées Abstract/Concrete et Top-Down/Bottom-Up"
+
+msgid "Top-Down"
+msgstr "Top-Down"
+
+msgid "Tone target preview — Apply to use it"
+msgstr "Aperçu de la cible tonale — Apply pour l'utiliser"
+
+msgid "Detect tone"
+msgstr "Détecter le ton"
+
+msgid "Estimate tone from the current source; preview only"
+msgstr "Estimer le ton de la source actuelle ; aperçu uniquement"
+
+msgid "Apply tone target"
+msgstr "Appliquer la cible tonale"
+
+msgid "Use the previewed target in subsequent requests"
+msgstr "Utiliser la cible prévisualisée dans les requêtes suivantes"
+
+msgid "Clear tone target"
+msgstr "Effacer la cible tonale"
+
+msgid "Tone target applied to subsequent requests"
+msgstr "Cible tonale appliquée aux requêtes suivantes"
+
+msgid "Preview a tone target first"
+msgstr "Prévisualisez d'abord une cible tonale"
+
+msgid "Tone target cleared"
+msgstr "Cible tonale effacée"
+
+msgid "The recipe approval state changed — try again"
+msgstr "L'état d'approbation de la recette a changé — réessayez"
+
+msgid "Compression"
+msgstr "Compression"
+
+msgid "Remaining length percent; 100 disables compression. This is a length target, not a semantic-distance measurement."
+msgstr "Pourcentage de longueur restante ; 100 désactive la compression. Il s'agit d'une cible de longueur, pas d'une mesure de distance sémantique."
+
+msgid "Compression remaining percent; 100 disables compression"
+msgstr "Pourcentage de compression restante ; 100 désactive la compression"
+
+msgid "Use selected contract"
+msgstr "Utiliser le contrat sélectionné"
+
+msgid "Workflow model routing"
+msgstr "Routage des modèles du workflow"
+
+msgid "Per-step model overrides"
+msgstr "Remplacements de modèle par étape"
+
+msgid "Leave a step empty to inherit the global model. Overrides never store API keys."
+msgstr "Laissez une étape vide pour hériter du modèle global. Les replacements ne stockent jamais de clés API."
+
+msgid "Routing status"
+msgstr "État du routage"
+
+msgid "Routing could not be loaded: {error}"
+msgstr "Le routage n'a pas pu être chargé : {error}"
+
+msgid "Routing could not be saved: {error}"
+msgstr "Le routage n'a pas pu être enregistré : {error}"
+
+msgid "Suggested tone"
+msgstr "Ton suggéré"
+
+msgid "Compress to {percent}%"
+msgstr "Compresser à {percent} %"
+
+msgid "Tone detection"
+msgstr "Détection du ton"
+
+msgid "Questions"
+msgstr "Questions"
+
+msgid "Transformations"
+msgstr "Transformations"
+
+msgid "Plans"
+msgstr "Plans"

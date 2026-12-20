@@ -41,6 +41,10 @@ pub struct RecipeStep {
     pub contract_id: Option<String>,
     #[serde(default)]
     pub instruction: String,
+    /// Optional stable model id for this workflow step. `None` inherits the
+    /// resolved recipe/global model; no credentials are persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default)]
     pub passages: Vec<String>,
 }
@@ -53,6 +57,7 @@ impl RecipeStep {
             role: None,
             contract_id: None,
             instruction: String::new(),
+            model: None,
             passages: Vec::new(),
         }
     }
@@ -138,6 +143,36 @@ impl Recipe {
             }
             if !step_ids.insert(step.id.as_str()) {
                 return Err(format!("Recipe {} repeats step id {}", self.id, step.id));
+            }
+            if step
+                .model
+                .as_deref()
+                .is_some_and(|model| model.trim().is_empty())
+            {
+                return Err(format!(
+                    "Recipe step {} has an empty model override",
+                    step.id
+                ));
+            }
+            if step
+                .model
+                .as_deref()
+                .is_some_and(|model| model != model.trim())
+            {
+                return Err(format!(
+                    "Recipe step {} has a model override with surrounding whitespace",
+                    step.id
+                ));
+            }
+            if step
+                .contract_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("compress-"))
+            {
+                return Err(format!(
+                    "Recipe step {} cannot use parameterized compression; use a static contract",
+                    step.id
+                ));
             }
             match step.kind {
                 RecipeStepKind::Critique | RecipeStepKind::Structure => {
@@ -311,6 +346,67 @@ pub fn proposal_followups(recipe: &Recipe, step_index: usize) -> Vec<RecipeStep>
         .collect()
 }
 
+pub fn rule_summary(report: &ContractReport) -> String {
+    report
+        .rules
+        .iter()
+        .map(|rule| {
+            let args: Vec<(&str, &str)> = rule
+                .detail_args
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            format!("{}: {}", rule.label, i18n::t_fmt(&rule.detail, &args))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Revalidate the exact approved subset and its adjacent recipe checks. The
+/// returned report describes only that subset; the original full-proposal
+/// report remains untouched in history.
+pub fn validate_approved_subset(
+    contract: Option<&Contract>,
+    original_source: &str,
+    approved: &str,
+    followups: &[RecipeStep],
+    protected_passages: &[String],
+) -> Result<(Option<ContractReport>, Vec<RecipeReport>), String> {
+    let mut combined =
+        contract.map(|contract| contracts::validate(contract, original_source, approved));
+    let mut reports = Vec::new();
+    for followup in followups {
+        match followup.kind {
+            RecipeStepKind::ProtectedSpans => {
+                let passages = if followup.passages.is_empty() {
+                    protected_passages
+                } else {
+                    &followup.passages
+                };
+                let protected =
+                    validate_protected_passages(&followup.id, original_source, approved, passages)?;
+                if let Some(existing) = combined.as_mut() {
+                    existing.rules.extend(protected.rules.clone());
+                } else {
+                    combined = Some(protected.clone());
+                }
+                reports.push(RecipeReport {
+                    step_id: followup.id.clone(),
+                    kind: followup.kind,
+                    text: rule_summary(&protected),
+                });
+            }
+            RecipeStepKind::DiffReport => reports.push(RecipeReport {
+                step_id: followup.id.clone(),
+                kind: followup.kind,
+                text: i18n::msgid("Diff and validation report ready for review").to_string(),
+            }),
+            _ => {}
+        }
+    }
+    Ok((combined, reports))
+}
+
 impl RecipeRun {
     pub fn start(recipe: &Recipe) -> Result<Self, String> {
         recipe.validate()?;
@@ -386,6 +482,42 @@ impl RecipeRun {
         self.resume_index = self.step_index + 1 + followups.len();
         self.status = RecipeRunStatus::AwaitingApproval;
         self.awaiting_step_id = Some(step_id.to_string());
+        Ok(())
+    }
+
+    /// Replace the adjacent reports after a granular Apply approved. Step ids
+    /// are unique within a recipe, so only this proposal's follow-up reports
+    /// are replaced; earlier read-only reports remain intact.
+    pub fn replace_proposal_reports(
+        &mut self,
+        recipe: &Recipe,
+        step_id: &str,
+        reports: Vec<RecipeReport>,
+    ) -> Result<(), String> {
+        if self.status != RecipeRunStatus::AwaitingApproval {
+            return Err("The recipe is not awaiting approval".to_string());
+        }
+        let step = self
+            .current_step(recipe)
+            .ok_or_else(|| "The recipe step is already complete".to_string())?;
+        if step.id != step_id || step.kind != RecipeStepKind::Transform {
+            return Err("The recipe step identity does not match".to_string());
+        }
+        let followups = proposal_followups(recipe, self.step_index);
+        let followup_ids: BTreeSet<&str> = followups.iter().map(|step| step.id.as_str()).collect();
+        let report_ids: BTreeSet<&str> = reports
+            .iter()
+            .map(|report| report.step_id.as_str())
+            .collect();
+        if reports.len() != followups.len()
+            || report_ids.len() != reports.len()
+            || report_ids != followup_ids
+        {
+            return Err("A recipe report does not belong to the proposal follow-up".to_string());
+        }
+        self.reports
+            .retain(|report| !followup_ids.contains(report.step_id.as_str()));
+        self.reports.extend(reports);
         Ok(())
     }
 
@@ -641,6 +773,15 @@ mod tests {
     }
 
     #[test]
+    fn model_overrides_reject_surrounding_whitespace() {
+        let mut recipe = default_library().recipes.remove(0);
+        recipe.steps[0].model = Some(" local-model ".to_string());
+        assert!(recipe.validate().is_err());
+        recipe.steps[0].model = Some("local-model".to_string());
+        assert!(recipe.validate().is_ok());
+    }
+
+    #[test]
     fn json_round_trip_preserves_ids_and_steps() {
         let dir = temp_dir("roundtrip");
         let path = dir.join("recipes.json");
@@ -722,6 +863,55 @@ mod tests {
                 .is_err()
         );
         assert_eq!(run.status, RecipeRunStatus::Running);
+    }
+
+    #[test]
+    fn approved_subset_revalidates_contract_and_recipe_reports() {
+        let mut protected = RecipeStep::protected_spans("protected");
+        protected.passages = vec!["c".to_string()];
+        let recipe = Recipe {
+            id: "subset-recipe".to_string(),
+            name: "Subset recipe".to_string(),
+            description: String::new(),
+            steps: vec![
+                RecipeStep::transform("transform", "shorten-25", "Shorten"),
+                protected,
+                RecipeStep::diff_report("diff"),
+            ],
+        };
+        let contract = recipe.steps[0].contract().unwrap();
+        let (report, reports) =
+            validate_approved_subset(Some(&contract), "a b c", "a x c", &recipe.steps[1..], &[])
+                .unwrap();
+        let report = report.unwrap();
+        assert!(
+            report
+                .rules
+                .iter()
+                .any(|rule| rule.rule_id == "length-target")
+        );
+        assert!(
+            report
+                .rules
+                .iter()
+                .any(|rule| rule.rule_id == "protected-protected-0")
+        );
+        assert_eq!(reports.len(), 2);
+
+        let mut run = RecipeRun::start(&recipe).unwrap();
+        run.await_proposal(&recipe, "transform", reports.clone())
+            .unwrap();
+        assert!(
+            run.replace_proposal_reports(&recipe, "transform", reports[..1].to_vec())
+                .is_err()
+        );
+        run.replace_proposal_reports(&recipe, "transform", reports.clone())
+            .unwrap();
+        run.replace_proposal_reports(&recipe, "transform", reports)
+            .unwrap();
+        assert_eq!(run.reports.len(), 2);
+        assert!(run.approve(&recipe).is_ok());
+        assert_eq!(run.status, RecipeRunStatus::Complete);
     }
 
     #[test]

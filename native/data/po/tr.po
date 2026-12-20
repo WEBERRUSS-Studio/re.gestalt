@@ -1271,8 +1271,7 @@ msgstr "Önce geçerli tarifi bitir veya durdur"
 msgid "No recipe selected"
 msgstr "Seçili tarif yok"
 
-msgid "Recipe proposals require Accept or Reject"
-msgstr "Tarif önerileri Accept veya Reject gerektirir"
+
 
 msgid "Recipe complete"
 msgstr "Tarife tamamlandı"
@@ -1313,3 +1312,188 @@ msgstr "Tarifeyi kaydet"
 msgid "Stop recipe"
 msgstr "Tarifeyi durdur"
 
+msgid "Tone preview (not applied): {x}, {y}"
+msgstr "Ton önizlemesi (uygulanmadı): {x}, {y}"
+
+msgid "No tone target preview"
+msgstr "Ton hedefi önizlemesi yok"
+
+msgid "No styleguide suggestions yet."
+msgstr "Henüz stil kılavuzu önerisi yok."
+
+msgid "Tone suggestion: {instruction}"
+msgstr "Ton önerisi: {instruction}"
+
+msgid "Add tone suggestion"
+msgstr "Ton önerisini ekle"
+
+msgid "Taboo suggestion: {word}"
+msgstr "Yasaklı kelime önerisi: {word}"
+
+msgid "Add taboo suggestion"
+msgstr "Yasaklı kelime önerisini ekle"
+
+msgid "The before/after pair changed — suggestions must be requested again"
+msgstr "Önce/sonra çifti değişti — öneriler yeniden istenmeli"
+
+msgid "Suggestion added to the style profiles"
+msgstr "Öneri stil profillerine eklendi"
+
+msgid "Detecting tone…"
+msgstr "Ton algılanıyor…"
+
+msgid "The request snapshot changed — tone estimate discarded"
+msgstr "İstek anlık görüntüsü değişti — ton tahmini atıldı"
+
+msgid "The tone preview changed — estimate discarded"
+msgstr "Ton önizlemesi değişti — tahmin atıldı"
+
+msgid "Model explanation (not verified reasoning): {explanation}"
+msgstr "Model açıklaması (doğrulanmış akıl yürütme değil): {explanation}"
+
+msgid "Tone estimate ready — preview only"
+msgstr "Ton tahmini hazır — yalnızca önizleme"
+
+msgid "The before/after pair changed — confirm it again"
+msgstr "Önce/sonra çifti değişti — yeniden onaylayın"
+
+msgid "Analyzing the before/after pair…"
+msgstr "Önce/sonra çifti analiz ediliyor…"
+
+msgid "The request snapshot changed — suggestions discarded"
+msgstr "İstek anlık görüntüsü değişti — öneriler atıldı"
+
+msgid "The before/after pair changed — suggestions discarded"
+msgstr "Önce/sonra çifti değişti — öneriler atıldı"
+
+msgid "Styleguide suggestions ready — review before applying"
+msgstr "Stil kılavuzu önerileri hazır — uygulamadan önce gözden geçirin"
+
+msgid "Open a validated AI proposal first"
+msgstr "Önce doğrulanmış bir yapay zeka önerisi açın"
+
+msgid "The AI proposal source changed — capture it again"
+msgstr "Yapay zeka önerisinin kaynağı değişti — yeniden yakalayın"
+
+msgid "AI draft captured — confirm the manual edit next"
+msgstr "Yapay zeka taslağı yakalandı — sonra manuel düzenlemeyi onaylayın"
+
+msgid "The manual edit cannot be empty"
+msgstr "Manuel düzenleme boş olamaz"
+
+msgid "Manual edit confirmed — request suggestions when ready"
+msgstr "Manuel düzenleme onaylandı — hazır olduğunuzda öneri isteyin"
+
+msgid "Reverse styleguide"
+msgstr "Ters stil kılavuzu"
+
+msgid "Compare an AI draft (before) with a manual edit (after). Suggestions require your explicit Apply action."
+msgstr "Yapay zeka taslağını (önce) manuel düzenlemeyle (sonra) karşılaştırın. Öneriler açık Apply eyleminizi gerektirir."
+
+msgid "AI draft (before)"
+msgstr "Yapay zeka taslağı (önce)"
+
+msgid "Manual edit (after)"
+msgstr "Manuel düzenleme (sonra)"
+
+msgid "Use AI draft from proposal"
+msgstr "Önerideki yapay zeka taslağını kullan"
+
+msgid "Confirm manual edit"
+msgstr "Manuel düzenlemeyi onayla"
+
+msgid "Manual edit changed — confirm it again"
+msgstr "Manuel düzenleme değişti — yeniden onaylayın"
+
+msgid "Suggest style rules"
+msgstr "Stil kuralları öner"
+
+msgid "Analyze the explicit before/after pair; no profile changes yet"
+msgstr "Açık önce/sonra çiftini analiz et; henüz profil değişikliği yok"
+
+msgid "Tone radar"
+msgstr "Ton radarı"
+
+msgid "Click to preview Abstract/Concrete and Top-Down/Bottom-Up coordinates"
+msgstr "Abstract/Concrete ve Top-Down/Bottom-Up koordinatlarını önizlemek için tıklayın"
+
+msgid "Top-Down"
+msgstr "Yukarıdan aşağıya"
+
+msgid "Tone target preview — Apply to use it"
+msgstr "Ton hedefi önizlemesi — kullanmak için Apply"
+
+msgid "Detect tone"
+msgstr "Ton algıla"
+
+msgid "Estimate tone from the current source; preview only"
+msgstr "Mevcut kaynaktan tonu tahmin et; yalnızca önizleme"
+
+msgid "Apply tone target"
+msgstr "Ton hedefini uygula"
+
+msgid "Use the previewed target in subsequent requests"
+msgstr "Önizlenen hedefi sonraki isteklerde kullan"
+
+msgid "Clear tone target"
+msgstr "Ton hedefini temizle"
+
+msgid "Tone target applied to subsequent requests"
+msgstr "Ton hedefi sonraki isteklerde uygulandı"
+
+msgid "Preview a tone target first"
+msgstr "Önce bir ton hedefi önizleyin"
+
+msgid "Tone target cleared"
+msgstr "Ton hedefi temizlendi"
+
+msgid "The recipe approval state changed — try again"
+msgstr "Tarif onay durumu değişti — tekrar deneyin"
+
+msgid "Compression"
+msgstr "Sıkıştırma"
+
+msgid "Remaining length percent; 100 disables compression. This is a length target, not a semantic-distance measurement."
+msgstr "Kalan uzunluk yüzdesi; 100 sıkıştırmayı devre dışı bırakır. Bu semantik uzaklık ölçümü değil, uzunluk hedefidir."
+
+msgid "Compression remaining percent; 100 disables compression"
+msgstr "Kalan sıkıştırma yüzdesi; 100 sıkıştırmayı devre dışı bırakır"
+
+msgid "Use selected contract"
+msgstr "Seçili sözleşmeyi kullan"
+
+msgid "Workflow model routing"
+msgstr "İş akışı model yönlendirmesi"
+
+msgid "Per-step model overrides"
+msgstr "Adım başına model geçersiz kılmaları"
+
+msgid "Leave a step empty to inherit the global model. Overrides never store API keys."
+msgstr "Genel modeli devralmak için bir adımı boş bırakın. Geçersiz kılmalar asla API anahtarı saklamaz."
+
+msgid "Routing status"
+msgstr "Yönlendirme durumu"
+
+msgid "Routing could not be loaded: {error}"
+msgstr "Yönlendirme yüklenemedi: {error}"
+
+msgid "Routing could not be saved: {error}"
+msgstr "Yönlendirme kaydedilemedi: {error}"
+
+msgid "Suggested tone"
+msgstr "Önerilen ton"
+
+msgid "Compress to {percent}%"
+msgstr "{percent}% sıkıştır"
+
+msgid "Tone detection"
+msgstr "Ton algılama"
+
+msgid "Questions"
+msgstr "Sorular"
+
+msgid "Transformations"
+msgstr "Dönüşümler"
+
+msgid "Plans"
+msgstr "Planlar"

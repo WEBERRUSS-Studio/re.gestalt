@@ -44,6 +44,7 @@ use crate::editor;
 use crate::history::{self, Outcome};
 use crate::i18n;
 use crate::inline_markdown;
+use crate::model_routing::{self, WorkflowStep};
 use crate::profiles;
 use crate::prompt_build::PromptSelections;
 use crate::recipes::{self, Recipe, RecipeRun, RecipeRunStatus, RecipeStep, RecipeStepKind};
@@ -260,7 +261,49 @@ fn round_selections(doc: &EditorDoc, tab_id: u64) -> PromptSelections {
     crate::profiles::round_style(doc.textart.get(), doc.tone.get(), &mut sel);
     let rhetorical = *doc.rhetorical.borrow();
     sel.rhetorical = (!rhetorical.is_neutral()).then_some(rhetorical);
+    let tone_target = doc.tone_preview_state.borrow().approved_target;
+    if let Some(target) = tone_target {
+        target.apply_to_selections(&mut sel);
+    }
     sel
+}
+
+/// Resolve the global provider configuration and the durable per-step model
+/// override immediately before a request. A damaged routing file fails the
+/// round instead of silently sending to the global default model.
+fn config_for_step(step: WorkflowStep) -> Result<ai::AIConfig, String> {
+    let config = crate::settings::Store::open().ai_config();
+    let routing = model_routing::load()?;
+    Ok(routing.resolve(config, step))
+}
+
+fn config_for_recipe_step(step: &RecipeStep) -> Result<ai::AIConfig, String> {
+    let config = crate::settings::Store::open().ai_config();
+    let routing = model_routing::load()?;
+    let workflow_step = if step.kind == RecipeStepKind::Transform {
+        WorkflowStep::Transform
+    } else {
+        WorkflowStep::Critique
+    };
+    routing.resolve_recipe_step(config, workflow_step, step.model.as_deref())
+}
+
+/// Resolve the contract for one targeted edit without hiding a compression
+/// request behind the static contract picker. Intent actions pass an explicit
+/// contract override and therefore keep their own contract semantics.
+fn edit_contract_for_round(
+    contract_index: usize,
+    budget: contracts::ChangeBudget,
+    compression: Option<u8>,
+    explicit_contract: bool,
+) -> Result<Option<contracts::Contract>, String> {
+    if !explicit_contract
+        && let Some(percent) = compression
+        && percent < 100
+    {
+        return contracts::compression_contract(percent).map(Some);
+    }
+    Ok(contracts::contract_at(contract_index).map(|contract| contract.with_budget(budget)))
 }
 
 /// The stable identity of the tab that started a round. The numeric id is
@@ -317,6 +360,7 @@ struct ProposeMsg {
     target: TabTarget,
     instruction: String,
     model: String,
+    contract: Option<contracts::Contract>,
 }
 
 /// The plan round-trip message: the outcome plus the stable tab target at
@@ -352,6 +396,206 @@ struct CritiqueMsg {
     target: TabTarget,
     instruction: String,
     model: String,
+}
+
+/// AW-B10 tone detection is read-only. The source snapshot prevents a late
+/// estimate from being painted over a changed selection or document.
+struct ToneMsg {
+    outcome: Result<crate::tone::ToneEstimate, String>,
+    generation: u64,
+    target: TabTarget,
+    snapshot: crate::tone::ToneSourceSnapshot,
+    resolved: model_routing::ResolvedRequestSnapshot,
+    revision: u64,
+}
+
+#[derive(Clone)]
+struct TonePreviewUi {
+    state: Rc<RefCell<crate::tone::TonePreviewState>>,
+    area: gtk::DrawingArea,
+    label: gtk::Label,
+    explanation: gtk::Label,
+    status: gtk::Label,
+}
+
+impl TonePreviewUi {
+    fn render(&self) {
+        let target = self.state.borrow().target;
+        match target {
+            Some(target) => {
+                i18n::label_fmt(
+                    &self.label,
+                    "Tone preview (not applied): {x}, {y}",
+                    [
+                        ("x".to_string(), target.abstract_concrete.to_string()),
+                        ("y".to_string(), target.top_down_bottom_up.to_string()),
+                    ],
+                );
+            }
+            None => i18n::label(&self.label, "No tone target preview"),
+        }
+        self.area.queue_draw();
+    }
+}
+
+struct StyleguideMsg {
+    outcome: Result<Vec<crate::styleguide::StyleguideRule>, String>,
+    generation: u64,
+    target: TabTarget,
+    pair: crate::styleguide::StyleguidePair,
+    resolved: model_routing::ResolvedRequestSnapshot,
+}
+
+#[derive(Clone)]
+struct StyleguidePreviewUi {
+    before: gtk::TextView,
+    after: gtk::TextView,
+    suggestions: gtk::Box,
+    status: gtk::Label,
+    rules: Rc<RefCell<Vec<crate::styleguide::StyleguideRule>>>,
+    state: Rc<RefCell<crate::styleguide::StyleguideState>>,
+    updating: Rc<Cell<bool>>,
+}
+
+impl StyleguidePreviewUi {
+    fn confirmed_pair(&self) -> Result<crate::styleguide::StyleguidePair, String> {
+        let pair = self.state.borrow().pair()?;
+        if buffer_text(&self.before.buffer()) != pair.before.replacement
+            || buffer_text(&self.after.buffer()) != pair.after.text
+        {
+            return Err("The before/after pair changed — confirm it again".to_string());
+        }
+        Ok(pair)
+    }
+
+    fn sync_from_state(&self) {
+        let rules = {
+            let state = self.state.borrow();
+            if state.suggestions_current() {
+                state.suggestions.clone()
+            } else {
+                Vec::new()
+            }
+        };
+        *self.rules.borrow_mut() = rules;
+        self.render();
+    }
+
+    fn clear(&self) {
+        self.updating.set(true);
+        self.before.buffer().set_text("");
+        self.after.buffer().set_text("");
+        self.updating.set(false);
+        self.state.borrow_mut().clear_suggestions();
+        self.rules.borrow_mut().clear();
+        self.render();
+    }
+
+    fn render(&self) {
+        while let Some(old) = self.suggestions.first_child() {
+            self.suggestions.remove(&old);
+        }
+        let rules = self.rules.borrow().clone();
+        if rules.is_empty() {
+            let empty = gtk::Label::new(None);
+            i18n::label(&empty, "No styleguide suggestions yet.");
+            empty.set_wrap(true);
+            empty.set_xalign(0.0);
+            empty.add_css_class("dim-label");
+            self.suggestions.append(&empty);
+            return;
+        }
+        for rule in rules {
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let description = gtk::Label::new(None);
+            description.set_wrap(true);
+            description.set_xalign(0.0);
+            let apply = gtk::Button::new();
+            match &rule {
+                crate::styleguide::StyleguideRule::Tone { instruction } => {
+                    i18n::label_fmt(
+                        &description,
+                        "Tone suggestion: {instruction}",
+                        [("instruction".to_string(), instruction.clone())],
+                    );
+                    i18n::button(&apply, "Add tone suggestion");
+                }
+                crate::styleguide::StyleguideRule::Taboo {
+                    word,
+                    reason,
+                    replacement,
+                } => {
+                    i18n::label_fmt(
+                        &description,
+                        "Taboo suggestion: {word}",
+                        [("word".to_string(), word.clone())],
+                    );
+                    if let Some(reason) = reason {
+                        let detail = gtk::Label::new(Some(reason));
+                        detail.set_wrap(true);
+                        detail.set_xalign(0.0);
+                        detail.add_css_class("dim-label");
+                        row.append(&detail);
+                    }
+                    if let Some(replacement) = replacement {
+                        let detail = gtk::Label::new(Some(replacement));
+                        detail.set_wrap(true);
+                        detail.set_xalign(0.0);
+                        detail.add_css_class("dim-label");
+                        row.append(&detail);
+                    }
+                    i18n::button(&apply, "Add taboo suggestion");
+                }
+            }
+            row.append(&description);
+            let apply_ui = self.clone();
+            apply.connect_clicked(move |_| {
+                let current = {
+                    let state = apply_ui.state.borrow();
+                    state.current_suggestion(&rule)
+                        && state.pair().is_ok_and(|pair| {
+                            pair.before.replacement == buffer_text(&apply_ui.before.buffer())
+                                && pair.after.text == buffer_text(&apply_ui.after.buffer())
+                        })
+                };
+                if !current {
+                    i18n::label(
+                        &apply_ui.status,
+                        "The before/after pair changed — suggestions must be requested again",
+                    );
+                    apply_ui.sync_from_state();
+                    return;
+                }
+                let result = match &rule {
+                    crate::styleguide::StyleguideRule::Tone { instruction } => {
+                        profiles::add_tone_profile(instruction)
+                    }
+                    crate::styleguide::StyleguideRule::Taboo {
+                        word,
+                        reason,
+                        replacement,
+                    } => profiles::add_taboo(
+                        word,
+                        reason.as_deref().unwrap_or(""),
+                        replacement.as_deref().unwrap_or(""),
+                    ),
+                };
+                match result {
+                    Ok(_) => {
+                        apply_ui.state.borrow_mut().clear_suggestions();
+                        apply_ui.sync_from_state();
+                        i18n::label(&apply_ui.status, "Suggestion added to the style profiles");
+                    }
+                    Err(error) => {
+                        apply_ui.status.set_text(&error);
+                        apply_ui.status.add_css_class("error");
+                    }
+                }
+            });
+            row.append(&apply);
+            self.suggestions.append(&row);
+        }
+    }
 }
 
 /// A recipe step crosses the same tokio-to-GTK bridge as the other editor
@@ -413,6 +657,7 @@ struct RecipeProposal {
     run_id: String,
     step_id: String,
     tab_id: u64,
+    protected_passages: Vec<String>,
 }
 
 /// The captured inputs needed to turn one recipe model result into the
@@ -461,6 +706,8 @@ struct TournamentMsg {
     /// selection and must not be mistaken for the whole document.
     document_text: String,
     scope: history::Scope,
+    /// The resolved model for this generation/recombination request.
+    model: String,
 }
 
 #[derive(Clone)]
@@ -475,6 +722,9 @@ struct TournamentSession {
     scope: history::Scope,
     tournament: Tournament,
     scores: BTreeMap<String, Scores>,
+    /// Model ids are retained per variant id, not read from the current
+    /// global selector when the user later chooses a continuation.
+    models: BTreeMap<String, String>,
 }
 
 /// The typing burst boundary for the snapshot stack: an edit
@@ -530,7 +780,10 @@ impl SnapshotStack {
 /// document the proposal was made for, whatever happens to it.
 #[derive(Clone)]
 struct PendingProposal {
+    id: String,
     proposal: ai::EditProposal,
+    /// The exact request-time contract, including dynamic compression values.
+    contract: Option<contracts::Contract>,
     /// Character-level review state for the captured source/replacement pair.
     /// It is session-local until the user resolves the proposal.
     review: diff_review::DiffReview,
@@ -1069,6 +1322,14 @@ pub struct EditorDoc {
     /// The five bipolar rhetorical dimensions (AW-B08). Session state:
     /// each round reads a copy when it builds its `PromptSelections`.
     rhetorical: Rc<RefCell<crate::rhetoric::RhetoricalControls>>,
+    /// AW-B10 radar state. Only `approved_target` reaches subsequent request
+    /// selections; the visible target remains a separate preview.
+    tone_preview_state: Rc<RefCell<crate::tone::TonePreviewState>>,
+    tone_preview_ui: Rc<RefCell<Option<TonePreviewUi>>>,
+    styleguide_state: Rc<RefCell<crate::styleguide::StyleguideState>>,
+    styleguide_ui: Rc<RefCell<Option<StyleguidePreviewUi>>>,
+    tone_detect: gtk::Button,
+    styleguide_suggest: gtk::Button,
     /// The sampling preset index (AW-05): index into
     /// `sampling::SAMPLING_PRESETS` (0 = `Default` = no overrides).
     /// The rounds read it with the thinking state at send time.
@@ -1091,6 +1352,9 @@ pub struct EditorDoc {
     /// The semantic change budget index (AW-09): 0 = Minimal, 1 = Moderate,
     /// 2 = Radical. It is applied only when a contract is selected.
     budget: Rc<Cell<usize>>,
+    /// AW-B10 compression remaining percent. `None` means the selected
+    /// contract is used; 100 is the explicit no-compression position.
+    compression: Rc<Cell<Option<u8>>>,
     // --- Plan mode: whole-document edits with anchored
     // resolution; the checklist re-resolves after every apply, stale
     // anchors stay unclear. ---
@@ -3094,9 +3358,10 @@ fn recipe_snapshot_matches(
     snapshot: &RecipeRequestSnapshot,
 ) -> bool {
     let content = buffer_text(&tab.buffer);
-    if snapshot.document != content
-        || snapshot.model != crate::settings::Store::open().ai_config().model
-    {
+    let Ok(current_config) = config_for_recipe_step(step) else {
+        return false;
+    };
+    if snapshot.document != content || snapshot.model != current_config.model {
         return false;
     }
     let expected_role = match recipe_role_for_step(step) {
@@ -3161,7 +3426,13 @@ fn launch_recipe_critique(
             return;
         }
     };
-    let config = crate::settings::Store::open().ai_config();
+    let config = match config_for_recipe_step(&step) {
+        Ok(config) => config,
+        Err(error) => {
+            fail_recipe(doc, &session.run.id, &error);
+            return;
+        }
+    };
     let model = config.model.clone();
     let source = capture.source.clone();
     let snapshot = recipe_request_snapshot(capture, selections.clone(), Some(role), model);
@@ -3216,7 +3487,13 @@ fn launch_recipe_transform(
             return;
         }
     };
-    let config = crate::settings::Store::open().ai_config();
+    let config = match config_for_recipe_step(&step) {
+        Ok(config) => config,
+        Err(error) => {
+            fail_recipe(doc, &session.run.id, &error);
+            return;
+        }
+    };
     let model = config.model.clone();
     let instruction = step.instruction.clone();
     let source = capture.source.clone();
@@ -3331,6 +3608,7 @@ fn handle_recipe_proposal(
         snapshot,
         instruction,
     } = context;
+    let contract = snapshot.selections.contract.clone();
     let RecipeRequestSnapshot {
         document,
         original_source,
@@ -3400,6 +3678,8 @@ fn handle_recipe_proposal(
     }
     let review = diff_review::DiffReview::new(&source, &proposal.replacement);
     let pending = PendingProposal {
+        id: uuid::Uuid::new_v4().to_string(),
+        contract,
         proposal,
         review,
         start,
@@ -3409,6 +3689,7 @@ fn handle_recipe_proposal(
             run_id: session.run.id.clone(),
             step_id,
             tab_id: tab.id,
+            protected_passages,
         }),
         instruction,
         model,
@@ -3505,36 +3786,58 @@ fn handle_recipe_result(doc: &Rc<EditorDoc>, msg: RecipeMsg) {
     }
 }
 
-/// Called by the common proposal-resolution funnel. Only the explicit whole
-/// proposal Accept may advance; rejection, cancellation, partial application
-/// and staleness stop the run instead of continuing with a later model step.
-fn finish_recipe_proposal(doc: &Rc<EditorDoc>, proposal: &RecipeProposal, outcome: Outcome) {
+/// Called by the common proposal-resolution funnel. A whole Accept and a
+/// validated granular Apply both advance the recipe; rejection, cancellation
+/// and staleness stop it instead of continuing with a later model step.
+fn finish_recipe_proposal(
+    doc: &Rc<EditorDoc>,
+    pending: &PendingProposal,
+    outcome: Outcome,
+    applied: Option<&ai::EditProposal>,
+) {
+    let Some(proposal) = pending.recipe.as_ref() else {
+        return;
+    };
     let (next, run_id) = {
         let mut slot = doc.recipe_session.borrow_mut();
         let Some(session) = slot.as_mut() else {
             return;
         };
-        if session.run.id != proposal.run_id
-            || session.target.id != proposal.tab_id
-            || session.run.awaiting_step_id.as_deref() != Some(proposal.step_id.as_str())
-        {
+        if !recipe_approval_matches(&session.run, &session.target, proposal) {
             return;
         }
         let recipe = session.recipe.clone();
         let next = match outcome {
-            Outcome::Accepted => match session.run.approve(&recipe) {
-                Ok(next) => next,
-                Err(error) => {
-                    let _ = session.run.fail();
-                    drop(slot);
-                    render_recipe(doc);
-                    doc.recipe_ui.status.set_text(&error);
-                    return;
-                }
-            },
+            Outcome::Accepted => session.run.approve(&recipe),
+            Outcome::PartiallyAccepted => (|| {
+                let applied = applied
+                    .ok_or_else(|| "A partial recipe Apply has no applied proposal".to_string())?;
+                let followups = recipes::proposal_followups(&recipe, session.run.step_index);
+                let (_report, reports) = recipes::validate_approved_subset(
+                    pending.contract.as_ref(),
+                    &pending.review.old,
+                    &applied.replacement,
+                    &followups,
+                    &proposal.protected_passages,
+                )?;
+                session
+                    .run
+                    .replace_proposal_reports(&recipe, &proposal.step_id, reports)?;
+                session.run.approve(&recipe)
+            })(),
             _ => {
                 let _ = session.run.reject();
-                None
+                Ok(None)
+            }
+        };
+        let next = match next {
+            Ok(next) => next,
+            Err(error) => {
+                let _ = session.run.fail();
+                drop(slot);
+                render_recipe(doc);
+                doc.recipe_ui.status.set_text(&error);
+                return;
             }
         };
         (next, session.run.id.clone())
@@ -3731,6 +4034,8 @@ fn refresh_ai_controls(doc: &EditorDoc) {
     let busy = editor_ai_busy(doc);
     doc.replace_button.set_sensitive(!busy);
     doc.replace_all_button.set_sensitive(!busy);
+    doc.tone_detect.set_sensitive(!busy);
+    doc.styleguide_suggest.set_sensitive(!busy);
     refresh_critique_controls(doc);
     refresh_variant_busy_state(doc);
     refresh_tournament_controls(doc);
@@ -3841,7 +4146,13 @@ fn run_critique_request(doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender<Critiq
     };
     let role = current_critique_role(doc);
     let instruction = format!("Critique — {}", role.name());
-    let config = crate::settings::Store::open().ai_config();
+    let config = match config_for_step(WorkflowStep::Critique) {
+        Ok(config) => config,
+        Err(error) => {
+            set_critique_status(doc, &error, true);
+            return;
+        }
+    };
     let model = config.model.clone();
     let target = TabTarget::new(&tab);
     clear_critique_state(doc, &tab);
@@ -3923,7 +4234,10 @@ fn handle_critique_result(doc: &Rc<EditorDoc>, msg: CritiqueMsg) {
             return false;
         }
         let current_role = current_critique_role(doc);
-        let current_model = crate::settings::Store::open().ai_config().model;
+        let Ok(current_config) = config_for_step(WorkflowStep::Critique) else {
+            return false;
+        };
+        let current_model = current_config.model;
         match critique_request_context(doc, &tab, snapshot.start, snapshot.end, &content) {
             Ok((_, current_selections)) => snapshot.matches(
                 &content,
@@ -4392,6 +4706,8 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         // Findings and the model report describe a source snapshot. Any edit
         // invalidates both; tags alone never emit `changed` or dirty the tab.
         clear_critique_state(doc, &tab_for_changed);
+        invalidate_tone_for_document(doc, tab_for_changed.id);
+        invalidate_styleguide_for_document(doc, tab_for_changed.id);
         if doc.tournament_state.borrow().is_some()
             && current_tab(doc).is_some_and(|current| current.id == tab_for_changed.id)
         {
@@ -4515,6 +4831,15 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         if panel_reveals(shows_instruct, doc_for_sel.plan_bar.is_visible()) {
             reveal_panel(&doc_for_sel);
         }
+    });
+
+    // `has-selection` only reports a boolean transition. `mark-set` also
+    // covers moving one spanning selection to another range, which must
+    // invalidate an unapproved tone estimate tied to the old source.
+    let doc_for_mark = doc.clone();
+    let tab_for_mark = tab.clone();
+    tab.buffer.connect_mark_set(move |_, _, _| {
+        invalidate_tone_for_document(&doc_for_mark, tab_for_mark.id);
     });
 
     // The tab close button: the per-tab dirty guard (the
@@ -4997,6 +5322,546 @@ fn build_variant_ui(doc: &Rc<EditorDoc>) {
     render_variant_ui(doc);
 }
 
+fn tone_source_snapshot(tab: &Tab) -> Result<crate::tone::ToneSourceSnapshot, String> {
+    let selection = tab
+        .buffer
+        .selection_bounds()
+        .map(|(start, end)| (start.offset() as usize, end.offset() as usize));
+    crate::tone::ToneSourceSnapshot::capture(tab.id, &buffer_text(&tab.buffer), selection)
+}
+
+fn analysis_selections(tab_id: u64) -> PromptSelections {
+    PromptSelections {
+        request_tab_id: Some(tab_id),
+        ..PromptSelections::default()
+    }
+}
+
+fn render_tone_preview(doc: &EditorDoc) {
+    if let Some(ui) = doc.tone_preview_ui.borrow().clone() {
+        ui.render();
+    }
+}
+
+fn invalidate_tone_for_document(doc: &EditorDoc, tab_id: u64) -> bool {
+    let invalidated = doc
+        .tone_preview_state
+        .borrow_mut()
+        .invalidate_detected_for_source(tab_id);
+    if invalidated && let Some(ui) = doc.tone_preview_ui.borrow().clone() {
+        ui.explanation.set_text("");
+        i18n::label(&ui.status, "The tone preview changed — estimate discarded");
+        ui.render();
+    }
+    invalidated
+}
+
+fn start_tone_detection(
+    doc: &Rc<EditorDoc>,
+    tx: &std::sync::mpsc::Sender<ToneMsg>,
+    ui: &TonePreviewUi,
+) {
+    if editor_ai_busy(doc) {
+        return;
+    }
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let snapshot = match tone_source_snapshot(&tab) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            i18n::label(&ui.status, &error);
+            return;
+        }
+    };
+    let config = match config_for_step(WorkflowStep::ToneDetection) {
+        Ok(config) => config,
+        Err(error) => {
+            ui.status.set_text(&error);
+            return;
+        }
+    };
+    let target = TabTarget::new(&tab);
+    let selections = analysis_selections(tab.id);
+    let resolved = model_routing::ResolvedRequestSnapshot::new(config.clone(), selections.clone());
+    let revision = doc
+        .tone_preview_state
+        .borrow_mut()
+        .begin_detection(tab.id, &snapshot.source);
+    ui.explanation.set_text("");
+    ui.render();
+    doc.inflight.set(true);
+    doc.propose_button.set_sensitive(false);
+    refresh_ai_controls(doc);
+    i18n::label(&ui.status, "Detecting tone\u{2026}");
+    let inspector = begin_request_round(doc, &tab);
+    let generation = tab.request_generation.get();
+    doc.instruct_round.set(Some(RequestRound {
+        tab_id: tab.id,
+        generation,
+    }));
+    let tx = tx.clone();
+    relm4::spawn(async move {
+        let outcome =
+            ai::detect_tone_with_inspector(&config, &selections, &snapshot.source, inspector).await;
+        let _ = tx.send(ToneMsg {
+            outcome,
+            generation,
+            target,
+            snapshot,
+            resolved,
+            revision,
+        });
+    });
+}
+
+fn handle_tone_result(doc: &Rc<EditorDoc>, msg: ToneMsg, ui: &TonePreviewUi) {
+    let ToneMsg {
+        outcome,
+        generation,
+        target,
+        snapshot,
+        resolved,
+        revision,
+    } = msg;
+    let route = route_request_result(
+        &doc.instruct_round,
+        &target,
+        generation,
+        current_tab(doc).map(|tab| tab.id),
+    );
+    finish_request_round(doc, &target, generation);
+    if route.complete_round {
+        doc.inflight.set(false);
+        doc.propose_button.set_sensitive(true);
+        refresh_ai_controls(doc);
+    }
+    if !route.complete_round {
+        return;
+    }
+    if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
+        i18n::label(&ui.status, "Request cancelled before sending.");
+        return;
+    }
+    let Some(tab) = tab_by_id(doc, target.id) else {
+        return;
+    };
+    let current_snapshot = tone_source_snapshot(&tab);
+    let current_config = config_for_step(WorkflowStep::ToneDetection);
+    let current_selections = analysis_selections(tab.id);
+    let valid = current_snapshot.is_ok_and(|current| current == snapshot)
+        && current_config.is_ok_and(|config| resolved.matches(&config, &current_selections));
+    if !valid {
+        invalidate_tone_for_document(doc, tab.id);
+        if route.land_on_current_tab {
+            i18n::label(
+                &ui.status,
+                "The request snapshot changed — tone estimate discarded",
+            );
+        }
+        return;
+    }
+    if !route.land_on_current_tab {
+        doc.tone_preview_state
+            .borrow_mut()
+            .invalidate_detected_for_tab_switch(current_tab(doc).map(|tab| tab.id));
+        render_tone_preview(doc);
+        return;
+    }
+    match outcome {
+        Ok(estimate) => {
+            if !doc
+                .tone_preview_state
+                .borrow_mut()
+                .accept_estimate(revision, estimate.target)
+            {
+                i18n::label(&ui.status, "The tone preview changed — estimate discarded");
+                return;
+            }
+            i18n::label_fmt(
+                &ui.explanation,
+                "Model explanation (not verified reasoning): {explanation}",
+                [("explanation".to_string(), estimate.model_explanation)],
+            );
+            ui.render();
+            i18n::label(&ui.status, "Tone estimate ready — preview only");
+        }
+        Err(error) => {
+            ui.status.set_text(&error);
+            ui.status.add_css_class("error");
+        }
+    }
+}
+
+fn start_styleguide_request(
+    doc: &Rc<EditorDoc>,
+    tx: &std::sync::mpsc::Sender<StyleguideMsg>,
+    ui: &StyleguidePreviewUi,
+) {
+    if editor_ai_busy(doc) {
+        return;
+    }
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let pair = {
+        let mut state = doc.styleguide_state.borrow_mut();
+        match state.begin_request() {
+            Ok(pair) => pair,
+            Err(error) => {
+                ui.status.set_text(&error);
+                ui.sync_from_state();
+                return;
+            }
+        }
+    };
+    if ui.confirmed_pair().ok().as_ref() != Some(&pair) {
+        i18n::label(
+            &ui.status,
+            "The before/after pair changed — confirm it again",
+        );
+        ui.sync_from_state();
+        return;
+    }
+    let config = match config_for_step(WorkflowStep::Styleguide) {
+        Ok(config) => config,
+        Err(error) => {
+            ui.status.set_text(&error);
+            return;
+        }
+    };
+    let target = TabTarget::new(&tab);
+    let selections = analysis_selections(tab.id);
+    let resolved = model_routing::ResolvedRequestSnapshot::new(config.clone(), selections.clone());
+    ui.sync_from_state();
+    doc.inflight.set(true);
+    doc.propose_button.set_sensitive(false);
+    refresh_ai_controls(doc);
+    i18n::label(&ui.status, "Analyzing the before/after pair\u{2026}");
+    let inspector = begin_request_round(doc, &tab);
+    let generation = tab.request_generation.get();
+    doc.instruct_round.set(Some(RequestRound {
+        tab_id: tab.id,
+        generation,
+    }));
+    let tx = tx.clone();
+    let request_pair = pair.clone();
+    relm4::spawn(async move {
+        let outcome = ai::suggest_styleguide_with_inspector(
+            &config,
+            &selections,
+            &request_pair.before.replacement,
+            &request_pair.after.text,
+            inspector,
+        )
+        .await;
+        let _ = tx.send(StyleguideMsg {
+            outcome,
+            generation,
+            target,
+            pair,
+            resolved,
+        });
+    });
+}
+
+fn handle_styleguide_result(doc: &Rc<EditorDoc>, msg: StyleguideMsg, ui: &StyleguidePreviewUi) {
+    let StyleguideMsg {
+        outcome,
+        generation,
+        target,
+        pair,
+        resolved,
+    } = msg;
+    let route = route_request_result(
+        &doc.instruct_round,
+        &target,
+        generation,
+        current_tab(doc).map(|tab| tab.id),
+    );
+    finish_request_round(doc, &target, generation);
+    if route.complete_round {
+        doc.inflight.set(false);
+        doc.propose_button.set_sensitive(true);
+        refresh_ai_controls(doc);
+    }
+    if !route.complete_round {
+        return;
+    }
+    if matches!(&outcome, Err(error) if error == ai::REQUEST_CANCELLED) {
+        i18n::label(&ui.status, "Request cancelled before sending.");
+        return;
+    }
+    let Some(tab) = tab_by_id(doc, target.id) else {
+        return;
+    };
+    let current_config = config_for_step(WorkflowStep::Styleguide);
+    let current_selections = analysis_selections(tab.id);
+    let current_pair = doc.styleguide_state.borrow().pair().ok();
+    let valid = current_pair.as_ref() == Some(&pair)
+        && current_config.is_ok_and(|config| resolved.matches(&config, &current_selections))
+        && ui.confirmed_pair().ok().as_ref() == Some(&pair);
+    if !valid {
+        let invalidated = doc
+            .styleguide_state
+            .borrow_mut()
+            .invalidate_for_document(tab.id);
+        if invalidated {
+            ui.clear();
+        }
+        if route.land_on_current_tab {
+            i18n::label(
+                &ui.status,
+                "The request snapshot changed — suggestions discarded",
+            );
+        }
+        return;
+    }
+    if !route.land_on_current_tab {
+        let invalidated = doc
+            .styleguide_state
+            .borrow_mut()
+            .invalidate_for_tab_switch(current_tab(doc).map(|tab| tab.id));
+        if invalidated {
+            ui.clear();
+        }
+        return;
+    }
+    match outcome {
+        Ok(rules) => {
+            if !doc
+                .styleguide_state
+                .borrow_mut()
+                .accept_suggestions(pair, rules)
+            {
+                i18n::label(
+                    &ui.status,
+                    "The before/after pair changed — suggestions discarded",
+                );
+                ui.sync_from_state();
+                return;
+            }
+            ui.sync_from_state();
+            i18n::label(
+                &ui.status,
+                "Styleguide suggestions ready — review before applying",
+            );
+        }
+        Err(error) => {
+            ui.status.set_text(&error);
+            ui.status.add_css_class("error");
+        }
+    }
+}
+
+fn capture_styleguide_ai_draft(doc: &Rc<EditorDoc>, ui: &StyleguidePreviewUi) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let Some(pending) = tab.proposal.borrow().clone() else {
+        i18n::label(&ui.status, "Open a validated AI proposal first");
+        return;
+    };
+    if !proposal_source_matches(&tab, &pending) {
+        i18n::label(
+            &ui.status,
+            "The AI proposal source changed — capture it again",
+        );
+        return;
+    }
+    let snapshot = crate::styleguide::AiDraftSnapshot {
+        tab_id: tab.id,
+        proposal_id: pending.id,
+        source: pending.original_source,
+        replacement: pending.proposal.replacement,
+    };
+    ui.updating.set(true);
+    ui.before.buffer().set_text(&snapshot.replacement);
+    ui.updating.set(false);
+    doc.styleguide_state.borrow_mut().confirm_ai_draft(snapshot);
+    ui.sync_from_state();
+    i18n::label(
+        &ui.status,
+        "AI draft captured — confirm the manual edit next",
+    );
+}
+
+fn confirm_styleguide_manual_edit(doc: &Rc<EditorDoc>, ui: &StyleguidePreviewUi) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    let text = buffer_text(&ui.after.buffer());
+    if text.trim().is_empty() {
+        i18n::label(&ui.status, "The manual edit cannot be empty");
+        return;
+    }
+    doc.styleguide_state
+        .borrow_mut()
+        .confirm_manual_edit(crate::styleguide::ManualEditSnapshot {
+            tab_id: tab.id,
+            text,
+        });
+    ui.sync_from_state();
+    i18n::label(
+        &ui.status,
+        "Manual edit confirmed — request suggestions when ready",
+    );
+}
+
+fn invalidate_styleguide_for_document(doc: &EditorDoc, tab_id: u64) {
+    let invalidated = doc
+        .styleguide_state
+        .borrow_mut()
+        .invalidate_for_document(tab_id);
+    if invalidated && let Some(ui) = doc.styleguide_ui.borrow().clone() {
+        ui.clear();
+    }
+}
+
+fn reset_styleguide_for_tab_switch(doc: &EditorDoc, incoming_tab_id: Option<u64>) {
+    doc.styleguide_state
+        .borrow_mut()
+        .invalidate_for_tab_switch(incoming_tab_id);
+    if let Some(ui) = doc.styleguide_ui.borrow().clone() {
+        ui.clear();
+    }
+}
+
+/// Build the explicit before/after reverse-styleguide surface. It never
+/// infers a pair from EditRound's surrounding context and never writes a
+/// profile while rendering or receiving a suggestion.
+fn build_styleguide_ui(parent: &gtk::Box, doc: &Rc<EditorDoc>) {
+    let heading = gtk::Label::new(None);
+    i18n::label(&heading, "Reverse styleguide");
+    heading.add_css_class("heading");
+    heading.set_halign(gtk::Align::Start);
+    parent.append(&heading);
+    let explanation = gtk::Label::new(None);
+    i18n::label(
+        &explanation,
+        "Compare an AI draft (before) with a manual edit (after). Suggestions require your explicit Apply action.",
+    );
+    explanation.set_wrap(true);
+    explanation.set_xalign(0.0);
+    explanation.add_css_class("dim-label");
+    parent.append(&explanation);
+
+    let before = gtk::TextView::new();
+    before.set_editable(false);
+    before.set_cursor_visible(false);
+    before.set_wrap_mode(gtk::WrapMode::WordChar);
+    before.set_top_margin(6);
+    before.set_bottom_margin(6);
+    before.set_left_margin(6);
+    before.set_right_margin(6);
+    let before_scroll = gtk::ScrolledWindow::new();
+    before_scroll.set_min_content_height(64);
+    before_scroll.set_max_content_height(110);
+    before_scroll.set_child(Some(&before));
+    let before_label = gtk::Label::new(None);
+    i18n::label(&before_label, "AI draft (before)");
+    before_label.set_xalign(0.0);
+    parent.append(&before_label);
+    parent.append(&before_scroll);
+
+    let after = gtk::TextView::new();
+    after.set_wrap_mode(gtk::WrapMode::WordChar);
+    after.set_top_margin(6);
+    after.set_bottom_margin(6);
+    after.set_left_margin(6);
+    after.set_right_margin(6);
+    let after_scroll = gtk::ScrolledWindow::new();
+    after_scroll.set_min_content_height(64);
+    after_scroll.set_max_content_height(110);
+    after_scroll.set_child(Some(&after));
+    let after_label = gtk::Label::new(None);
+    i18n::label(&after_label, "Manual edit (after)");
+    after_label.set_xalign(0.0);
+    parent.append(&after_label);
+    parent.append(&after_scroll);
+
+    let provenance_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let capture_draft = gtk::Button::new();
+    i18n::button(&capture_draft, "Use AI draft from proposal");
+    provenance_actions.append(&capture_draft);
+    let confirm_edit = gtk::Button::new();
+    i18n::button(&confirm_edit, "Confirm manual edit");
+    provenance_actions.append(&confirm_edit);
+    parent.append(&provenance_actions);
+
+    let suggestions = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let status = gtk::Label::new(None);
+    status.set_wrap(true);
+    status.set_xalign(0.0);
+    let ui = StyleguidePreviewUi {
+        before,
+        after,
+        suggestions: suggestions.clone(),
+        status: status.clone(),
+        rules: Rc::new(RefCell::new(Vec::new())),
+        state: doc.styleguide_state.clone(),
+        updating: Rc::new(Cell::new(false)),
+    };
+    *doc.styleguide_ui.borrow_mut() = Some(ui.clone());
+    ui.render();
+    parent.append(&suggestions);
+    {
+        let styleguide_ui = ui.clone();
+        ui.after.buffer().connect_changed(move |_| {
+            if styleguide_ui.updating.get() {
+                return;
+            }
+            styleguide_ui.state.borrow_mut().note_manual_edit();
+            styleguide_ui.sync_from_state();
+            i18n::label(
+                &styleguide_ui.status,
+                "Manual edit changed — confirm it again",
+            );
+        });
+    }
+    {
+        let styleguide_doc = doc.clone();
+        let styleguide_ui = ui.clone();
+        capture_draft
+            .connect_clicked(move |_| capture_styleguide_ai_draft(&styleguide_doc, &styleguide_ui));
+    }
+    {
+        let styleguide_doc = doc.clone();
+        let styleguide_ui = ui.clone();
+        confirm_edit.connect_clicked(move |_| {
+            confirm_styleguide_manual_edit(&styleguide_doc, &styleguide_ui)
+        });
+    }
+
+    let (styleguide_tx, styleguide_rx) = std::sync::mpsc::channel::<StyleguideMsg>();
+    {
+        let styleguide_doc = doc.clone();
+        let styleguide_ui = ui.clone();
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            while let Ok(msg) = styleguide_rx.try_recv() {
+                handle_styleguide_result(&styleguide_doc, msg, &styleguide_ui);
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+    }
+    let suggest = doc.styleguide_suggest.clone();
+    i18n::button(&suggest, "Suggest style rules");
+    i18n::tooltip(
+        &suggest,
+        "Analyze the explicit before/after pair; no profile changes yet",
+    );
+    parent.append(&suggest);
+    parent.append(&status);
+    {
+        let styleguide_doc = doc.clone();
+        let styleguide_ui = ui.clone();
+        let tx = styleguide_tx.clone();
+        suggest.connect_clicked(move |_| {
+            start_styleguide_request(&styleguide_doc, &tx, &styleguide_ui)
+        });
+    }
+}
+
 /// The five bipolar rhetorical controls (AW-B08). The popover owns only
 /// widgets and the session values; `round_selections` remains the single
 /// route by which those values reach every editor request shape.
@@ -5117,6 +5982,169 @@ fn build_rhetoric_ui(doc: &Rc<EditorDoc>) -> gtk::MenuButton {
         });
     }
     content.append(&reset);
+
+    // AW-B10 radar: a click or model estimate changes PREVIEW only. Apply is
+    // a separate explicit action and writes only the request-selection state.
+    let radar_heading = gtk::Label::new(None);
+    i18n::label(&radar_heading, "Tone radar");
+    radar_heading.add_css_class("heading");
+    radar_heading.set_halign(gtk::Align::Start);
+    content.append(&radar_heading);
+    let radar_state = doc.tone_preview_state.clone();
+    let radar = gtk::DrawingArea::new();
+    radar.set_size_request(220, 150);
+    radar.set_hexpand(true);
+    i18n::tooltip(
+        &radar,
+        "Click to preview Abstract/Concrete and Top-Down/Bottom-Up coordinates",
+    );
+    {
+        let radar_doc = doc.clone();
+        let draw_state = radar_state.clone();
+        radar.set_draw_func(move |_, cr, width, height| {
+            let accent = search_accent(radar_doc.as_ref());
+            cr.set_source_rgba(
+                f64::from(accent.red()),
+                f64::from(accent.green()),
+                f64::from(accent.blue()),
+                0.35,
+            );
+            cr.move_to(width as f64 / 2.0, 0.0);
+            cr.line_to(width as f64 / 2.0, height as f64);
+            cr.move_to(0.0, height as f64 / 2.0);
+            cr.line_to(width as f64, height as f64 / 2.0);
+            let _ = cr.stroke();
+            if let Some(target) = draw_state.borrow().target {
+                let x = (f64::from(target.abstract_concrete) + 100.0) / 200.0 * width as f64;
+                let y = (f64::from(target.top_down_bottom_up) + 100.0) / 200.0 * height as f64;
+                cr.arc(x, y, 4.0, 0.0, std::f64::consts::TAU);
+                let _ = cr.fill();
+            }
+        });
+    }
+    let horizontal_axes = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let abstract_label = gtk::Label::new(None);
+    i18n::label(&abstract_label, "Abstract");
+    abstract_label.set_halign(gtk::Align::Start);
+    abstract_label.set_hexpand(true);
+    horizontal_axes.append(&abstract_label);
+    let concrete_label = gtk::Label::new(None);
+    i18n::label(&concrete_label, "Concrete");
+    concrete_label.set_halign(gtk::Align::End);
+    concrete_label.set_hexpand(true);
+    horizontal_axes.append(&concrete_label);
+    let vertical_axes = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let top_down = gtk::Label::new(None);
+    i18n::label(&top_down, "Top-Down");
+    top_down.set_valign(gtk::Align::Start);
+    top_down.add_css_class("dim-label");
+    vertical_axes.append(&top_down);
+    let bottom_up = gtk::Label::new(None);
+    i18n::label(&bottom_up, "Bottom-Up");
+    bottom_up.set_valign(gtk::Align::End);
+    bottom_up.add_css_class("dim-label");
+    vertical_axes.append(&bottom_up);
+    let preview_label = gtk::Label::new(None);
+    preview_label.set_wrap(true);
+    preview_label.set_xalign(0.0);
+    let model_explanation = gtk::Label::new(None);
+    model_explanation.set_wrap(true);
+    model_explanation.set_xalign(0.0);
+    model_explanation.add_css_class("dim-label");
+    let tone_status = gtk::Label::new(None);
+    tone_status.set_wrap(true);
+    tone_status.set_xalign(0.0);
+    let preview_ui = TonePreviewUi {
+        state: radar_state.clone(),
+        area: radar.clone(),
+        label: preview_label,
+        explanation: model_explanation,
+        status: tone_status,
+    };
+    *doc.tone_preview_ui.borrow_mut() = Some(preview_ui.clone());
+    preview_ui.render();
+    {
+        let click_ui = preview_ui.clone();
+        let click_area = radar.clone();
+        let gesture = gtk::GestureClick::new();
+        gesture.connect_pressed(move |_, _, x, y| {
+            let width = click_area.width() as f64;
+            let height = click_area.height() as f64;
+            if let Ok(target) = crate::tone::ToneTarget::from_pixel(x, y, width, height) {
+                click_ui.state.borrow_mut().manual_preview(target);
+                click_ui.explanation.set_text("");
+                click_ui.render();
+                i18n::label(&click_ui.status, "Tone target preview — Apply to use it");
+            }
+        });
+        radar.add_controller(gesture);
+    }
+    let radar_frame = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    radar_frame.append(&vertical_axes);
+    radar_frame.append(&radar);
+    content.append(&radar_frame);
+    content.append(&horizontal_axes);
+    content.append(&preview_ui.label);
+    content.append(&preview_ui.explanation);
+
+    let (tone_tx, tone_rx) = std::sync::mpsc::channel::<ToneMsg>();
+    {
+        let tone_doc = doc.clone();
+        let tone_ui = preview_ui.clone();
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            while let Ok(msg) = tone_rx.try_recv() {
+                handle_tone_result(&tone_doc, msg, &tone_ui);
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+    }
+    let radar_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let detect = doc.tone_detect.clone();
+    i18n::button(&detect, "Detect tone");
+    i18n::tooltip(
+        &detect,
+        "Estimate tone from the current source; preview only",
+    );
+    radar_actions.append(&detect);
+    let apply = gtk::Button::new();
+    i18n::button(&apply, "Apply tone target");
+    i18n::tooltip(&apply, "Use the previewed target in subsequent requests");
+    radar_actions.append(&apply);
+    let clear = gtk::Button::new();
+    i18n::button(&clear, "Clear tone target");
+    radar_actions.append(&clear);
+    content.append(&radar_actions);
+    content.append(&preview_ui.status);
+    {
+        let tone_doc = doc.clone();
+        let tone_ui = preview_ui.clone();
+        let tx = tone_tx.clone();
+        detect.connect_clicked(move |_| start_tone_detection(&tone_doc, &tx, &tone_ui));
+    }
+    {
+        let tone_ui = preview_ui.clone();
+        apply.connect_clicked(move |_| {
+            if let Some(_target) = tone_ui.state.borrow_mut().apply() {
+                tone_ui.render();
+                i18n::label(
+                    &tone_ui.status,
+                    "Tone target applied to subsequent requests",
+                );
+            } else {
+                i18n::label(&tone_ui.status, "Preview a tone target first");
+            }
+        });
+    }
+    {
+        let tone_ui = preview_ui.clone();
+        clear.connect_clicked(move |_| {
+            tone_ui.state.borrow_mut().clear();
+            tone_ui.explanation.set_text("");
+            tone_ui.render();
+            i18n::label(&tone_ui.status, "Tone target cleared");
+        });
+    }
+    build_styleguide_ui(&content, doc);
     popover.set_child(Some(&content));
     button.set_popover(Some(&popover));
     button
@@ -5536,7 +6564,13 @@ fn start_tournament_generation(doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender
     };
     let document_text = buffer_text(&tab.buffer);
     let target = TabTarget::new(&tab);
-    let config = crate::settings::Store::open().ai_config();
+    let config = match config_for_step(WorkflowStep::Tournament) {
+        Ok(config) => config,
+        Err(error) => {
+            doc.tournament_ui.set_status(&error, true);
+            return;
+        }
+    };
     let selections = round_selections(doc, tab.id);
     let inspector = begin_request_round(doc, &tab);
     let generation = tab.request_generation.get();
@@ -5567,6 +6601,7 @@ fn start_tournament_generation(doc: &Rc<EditorDoc>, tx: &std::sync::mpsc::Sender
             source,
             document_text,
             scope,
+            model: config.model.clone(),
         });
     });
 }
@@ -5589,7 +6624,13 @@ fn start_tournament_recombination(
     let Some(tab) = current_target_tab(doc, &session.target) else {
         return;
     };
-    let config = crate::settings::Store::open().ai_config();
+    let config = match config_for_step(WorkflowStep::Tournament) {
+        Ok(config) => config,
+        Err(error) => {
+            doc.tournament_ui.set_status(&error, true);
+            return;
+        }
+    };
     let selections = round_selections(doc, tab.id);
     let inspector = begin_request_round(doc, &tab);
     let generation = tab.request_generation.get();
@@ -5627,6 +6668,7 @@ fn start_tournament_recombination(
             source,
             document_text,
             scope,
+            model: config.model.clone(),
         });
     });
 }
@@ -5673,6 +6715,10 @@ fn handle_tournament_result(doc: &Rc<EditorDoc>, msg: TournamentMsg) {
                 return;
             }
             let tournament_target_id = msg.target.id;
+            let mut models = BTreeMap::new();
+            for variant in tournament.current_round() {
+                models.insert(variant.id.clone(), msg.model.clone());
+            }
             *doc.tournament_state.borrow_mut() = Some(TournamentSession {
                 graph_session: uuid::Uuid::new_v4().to_string(),
                 target: msg.target,
@@ -5683,6 +6729,7 @@ fn handle_tournament_result(doc: &Rc<EditorDoc>, msg: TournamentMsg) {
                 scope: msg.scope,
                 tournament,
                 scores: BTreeMap::new(),
+                models,
             });
             record_tournament_graph(doc, tournament_target_id);
             render_tournament(doc);
@@ -5699,6 +6746,7 @@ fn handle_tournament_result(doc: &Rc<EditorDoc>, msg: TournamentMsg) {
                     return;
                 }
             };
+            let model = msg.model.clone();
             let result = {
                 let mut state = doc.tournament_state.borrow_mut();
                 let Some(session) = state.as_mut() else {
@@ -5709,6 +6757,9 @@ fn handle_tournament_result(doc: &Rc<EditorDoc>, msg: TournamentMsg) {
                 }
                 session.tournament.recombine(drafts).map(|_| {
                     session.scores.clear();
+                    for variant in session.tournament.current_round() {
+                        session.models.insert(variant.id.clone(), model.clone());
+                    }
                 })
             };
             if let Err(error) = result {
@@ -5766,8 +6817,14 @@ fn choose_tournament_variant(doc: &Rc<EditorDoc>, id: String) {
             }
         }
     };
+    let Some(model) = session.models.get(&chosen.id).cloned() else {
+        doc.tournament_ui.set_status(
+            "The selected variant has no model snapshot — start a new tournament",
+            true,
+        );
+        return;
+    };
     let proposal = ai::proposal_from_replacement(&session.source, chosen.text.clone());
-    let model = crate::settings::Store::open().ai_config().model;
     let instruction = format!(
         "Variant tournament — {} — {}",
         chosen.name, chosen.intended_effect
@@ -5777,6 +6834,8 @@ fn choose_tournament_variant(doc: &Rc<EditorDoc>, id: String) {
     }
     let review = diff_review::DiffReview::new(&session.source, &proposal.replacement);
     let pending = PendingProposal {
+        id: uuid::Uuid::new_v4().to_string(),
+        contract: None,
         proposal,
         review,
         start: session.start,
@@ -6546,11 +7605,9 @@ fn refresh_diff_review_controls(doc: &EditorDoc, proposal: &PendingProposal) {
     );
     doc.diff_review_status
         .set_visible(!proposal.review.changes.is_empty());
-    // A recipe validates the exact full proposal before its approval pause.
-    // Applying a different granular subset would need a new validation and
-    // approval pause, so recipe proposals intentionally use Accept/Reject only.
-    doc.diff_apply_approved
-        .set_sensitive(accepted > 0 && proposal.recipe.is_none());
+    // Every Apply revalidates the exact approved subset before it writes. A
+    // recipe then replaces its adjacent reports with that subset's reports.
+    doc.diff_apply_approved.set_sensitive(accepted > 0);
 }
 
 /// Change one decision without writing the source. Choosing the active
@@ -6568,9 +7625,6 @@ fn toggle_review_decision(doc: &Rc<EditorDoc>, tab_id: u64, index: usize, desire
         let Some(pending) = slot.as_mut() else {
             return;
         };
-        if pending.recipe.is_some() {
-            return;
-        }
         let current = pending
             .review
             .changes
@@ -6669,13 +7723,8 @@ fn render_diff(doc: &Rc<EditorDoc>, proposal: &PendingProposal) {
     }
     if let Some(tab) = current_tab(doc) {
         for (index, change) in proposal.review.changes.iter().enumerate() {
-            doc.diff_rows.append(&review_row(
-                doc,
-                tab.id,
-                index,
-                change,
-                proposal.recipe.is_none(),
-            ));
+            doc.diff_rows
+                .append(&review_row(doc, tab.id, index, change, true));
         }
     }
     if proposal.review.changes.is_empty() {
@@ -6742,11 +7791,11 @@ fn record_pending_with_applied(
         pending.proposal.clone(),
         (pending.start, pending.end),
     );
-    turn.applied_proposal = applied;
+    turn.applied_proposal = applied.clone();
     history::resolve(&mut turn, outcome);
     record_turn(doc, &pending.thread_key, turn);
-    if let Some(recipe) = pending.recipe.clone() {
-        finish_recipe_proposal(doc, &recipe, outcome);
+    if pending.recipe.is_some() {
+        finish_recipe_proposal(doc, pending, outcome, applied.as_ref());
     }
 }
 
@@ -6923,24 +7972,71 @@ fn recipe_source_after_replacement(
 /// collapsed selection falling back to the whole document; an empty replacement
 /// stops the recipe explicitly. Return whether that range was an explicit
 /// selection so the editor can keep it selected for the next step.
-fn update_recipe_source_after_accept(
+fn restore_recipe_selection(tab: &Tab, start: usize, replacement: &str, explicit: bool) {
+    if !explicit {
+        return;
+    }
+    let selection_start = tab.buffer.iter_at_offset(start as i32);
+    if replacement.is_empty() {
+        // GTK has no empty selection. Keep the deleted range's caret as its
+        // explicit identity; the next recipe step fails closed instead of
+        // silently falling back to the whole document.
+        tab.buffer.place_cursor(&selection_start);
+        return;
+    }
+    let selection_end = tab
+        .buffer
+        .iter_at_offset((start + replacement.chars().count()) as i32);
+    tab.buffer.select_range(&selection_start, &selection_end);
+}
+
+fn recipe_approval_matches(
+    run: &recipes::RecipeRun,
+    target: &TabTarget,
+    proposal: &RecipeProposal,
+) -> bool {
+    run.status == recipes::RecipeRunStatus::AwaitingApproval
+        && run.id == proposal.run_id
+        && target.id == proposal.tab_id
+        && run.awaiting_step_id.as_deref() == Some(proposal.step_id.as_str())
+}
+
+/// Validate the recipe approval identity before either Accept path writes the
+/// buffer. The later source update repeats this check as a final guard, but a
+/// stopped or replaced run must never be able to change the document first.
+fn validated_recipe_session(
     doc: &Rc<EditorDoc>,
     pending: &PendingProposal,
+) -> Result<Option<RecipeSession>, String> {
+    let Some(recipe) = pending.recipe.as_ref() else {
+        return Ok(None);
+    };
+    let session = doc.recipe_session.borrow().clone();
+    let valid = session
+        .as_ref()
+        .is_some_and(|session| recipe_approval_matches(&session.run, &session.target, recipe));
+    if !valid {
+        return Err("The recipe approval state changed — try again".to_string());
+    }
+    Ok(session)
+}
+
+fn update_recipe_source_after_apply(
+    doc: &Rc<EditorDoc>,
+    pending: &PendingProposal,
+    replacement: &str,
     document: &str,
 ) -> Option<bool> {
     let recipe = pending.recipe.as_ref()?;
     let mut slot = doc.recipe_session.borrow_mut();
     let session = slot.as_mut()?;
-    if session.run.id != recipe.run_id
-        || session.target.id != recipe.tab_id
-        || session.run.awaiting_step_id.as_deref() != Some(recipe.step_id.as_str())
-    {
+    if !recipe_approval_matches(&session.run, &session.target, recipe) {
         return None;
     }
     session.source = recipe_source_after_replacement(
         &session.source,
         pending.start,
-        &pending.proposal.replacement,
+        replacement,
         document.to_string(),
     );
     Some(session.source.explicit_selection)
@@ -6963,6 +8059,10 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
         drop_proposal(doc, &tab, Outcome::Unanswered);
         return;
     }
+    if validated_recipe_session(doc, &pending).is_err() {
+        set_instruct_status(doc, "The recipe approval state changed — try again", true);
+        return;
+    }
     // Guard the changed handler: this splice must not drop the proposal
     // it is applying (or treat the document as externally edited). The
     // pre-splice text is a gate snapshot: undo crosses the
@@ -6979,23 +8079,17 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
     tab.buffer.insert(&mut caret, &pending.proposal.replacement);
     tab.buffer.place_cursor(&caret);
     let recipe_selection = if pending.recipe.is_some() {
-        update_recipe_source_after_accept(doc, &pending, &buffer_text(&tab.buffer))
+        update_recipe_source_after_apply(
+            doc,
+            &pending,
+            &pending.proposal.replacement,
+            &buffer_text(&tab.buffer),
+        )
     } else {
         None
     };
     if let Some(true) = recipe_selection {
-        let selection_start = tab.buffer.iter_at_offset(pending.start as i32);
-        let selection_end = tab
-            .buffer
-            .iter_at_offset((pending.start + pending.proposal.replacement.chars().count()) as i32);
-        if pending.proposal.replacement.is_empty() {
-            // GTK has no empty selection. Keep the deleted range's caret as
-            // its explicit identity; the next recipe step fails closed instead
-            // of silently falling back to the whole document.
-            tab.buffer.place_cursor(&selection_start);
-        } else {
-            tab.buffer.select_range(&selection_start, &selection_end);
-        }
+        restore_recipe_selection(&tab, pending.start, &pending.proposal.replacement, true);
     }
     doc.applying.set(false);
     eprintln!(
@@ -7023,41 +8117,72 @@ fn apply_approved_proposal(doc: &Rc<EditorDoc>) {
     let Some(pending) = tab.proposal.borrow().clone() else {
         return;
     };
-    if pending.recipe.is_some() {
-        set_instruct_status(doc, "Recipe proposals require Accept or Reject", true);
-        return;
-    }
     if !proposal_source_matches(&tab, &pending) {
         set_instruct_status(doc, "The source changed — review the proposal again", true);
         drop_proposal(doc, &tab, Outcome::Unanswered);
         return;
     }
-    let (accepted, rejected, pending_changes) = pending.review.counts();
+    let (accepted, _, _) = pending.review.counts();
     if accepted == 0 {
         set_instruct_status(doc, "No changes approved", true);
         return;
     }
-    let approved = match pending.review.approved_replacement() {
-        Ok(replacement) => replacement,
-        Err(error) => {
-            set_instruct_status(doc, &error, true);
-            return;
-        }
-    };
+    let approved_review =
+        match pending
+            .review
+            .approved_with_contract_report(if pending.recipe.is_some() {
+                None
+            } else {
+                pending.contract.as_ref()
+            }) {
+            Ok(review) => review,
+            Err(error) => {
+                set_instruct_status(doc, &error, true);
+                return;
+            }
+        };
+    let approved = approved_review.text;
     if approved == pending.review.old {
         set_instruct_status(doc, "Approved changes produce no document change", false);
         return;
     }
-    let partial = rejected > 0 || pending_changes > 0;
-    let applied = if partial {
-        let mut proposal = ai::proposal_from_replacement(&pending.review.old, approved.clone());
-        // The original contract report describes the full model proposal, not
-        // this subset. Do not present it as validation of the applied text.
-        proposal.contract_report = None;
-        Some(proposal)
-    } else {
-        None
+    // Validate the recipe approval identity before any buffer write, including
+    // a whole-subset Apply. The document and the recipe run must advance as one
+    // explicit user action; a stopped or replaced run cannot be advanced here.
+    let recipe_session = match validated_recipe_session(doc, &pending) {
+        Ok(session) => session,
+        Err(_) => {
+            set_instruct_status(doc, "The recipe approval state changed — try again", true);
+            return;
+        }
     };
+    let partial = approved_review.partial;
+    let mut applied =
+        partial.then(|| ai::proposal_from_replacement(&pending.review.old, approved.clone()));
+    if partial {
+        if let Some(recipe) = pending.recipe.as_ref() {
+            let session = recipe_session.as_ref().expect("validated above");
+            let followups = recipes::proposal_followups(&session.recipe, session.run.step_index);
+            let (report, _reports) = match recipes::validate_approved_subset(
+                pending.contract.as_ref(),
+                &pending.review.old,
+                &approved,
+                &followups,
+                &recipe.protected_passages,
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    set_instruct_status(doc, &error, true);
+                    return;
+                }
+            };
+            if let Some(proposal) = applied.as_mut() {
+                proposal.contract_report = report;
+            }
+        } else if let Some(proposal) = applied.as_mut() {
+            proposal.contract_report = approved_review.contract_report.clone();
+        }
+    }
 
     let root_content = buffer_text(&tab.buffer);
     doc.applying.set(true);
@@ -7069,6 +8194,19 @@ fn apply_approved_proposal(doc: &Rc<EditorDoc>) {
     tab.buffer.insert(&mut caret, &approved);
     tab.buffer.place_cursor(&caret);
     doc.applying.set(false);
+    let recipe_selection = if pending.recipe.is_some() {
+        let selection =
+            update_recipe_source_after_apply(doc, &pending, &approved, &buffer_text(&tab.buffer));
+        if selection.is_none() {
+            eprintln!("[re-gestalt] editor: recipe source could not be advanced after Apply");
+        }
+        selection
+    } else {
+        None
+    };
+    if let Some(true) = recipe_selection {
+        restore_recipe_selection(&tab, pending.start, &approved, true);
+    }
     record_graph_revision(
         &tab,
         pending.graph_parents.clone(),
@@ -8287,12 +9425,19 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             recovery_offered: Rc::new(Cell::new(false)),
             thinking: Rc::new(RefCell::new(ThinkingUiState::default())),
             rhetorical: Rc::new(RefCell::new(crate::rhetoric::RhetoricalControls::default())),
+            tone_preview_state: Rc::new(RefCell::new(crate::tone::TonePreviewState::default())),
+            tone_preview_ui: Rc::new(RefCell::new(None)),
+            styleguide_state: Rc::new(RefCell::new(crate::styleguide::StyleguideState::default())),
+            styleguide_ui: Rc::new(RefCell::new(None)),
+            tone_detect: gtk::Button::new(),
+            styleguide_suggest: gtk::Button::new(),
             sampling: Rc::new(Cell::new(0)),
             presentation: Rc::new(Cell::new(0)),
             textart: Rc::new(Cell::new(0)),
             tone: Rc::new(Cell::new(0)),
             contract: Rc::new(Cell::new(0)),
             budget: Rc::new(Cell::new(1)),
+            compression: Rc::new(Cell::new(None)),
         });
 
         build_inspector_ui(&doc);
@@ -8934,6 +10079,50 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             }) as Rc<dyn Fn(usize)>;
             add_toggle_group(&contract_box, &msgs, 1, pick);
         }
+        let compression_heading = gtk::Label::new(None);
+        i18n::label(&compression_heading, "Compression");
+        compression_heading.add_css_class("heading");
+        compression_heading.set_halign(gtk::Align::Start);
+        contract_box.append(&compression_heading);
+        let compression_explanation = gtk::Label::new(None);
+        i18n::label(
+            &compression_explanation,
+            "Remaining length percent; 100 disables compression. This is a length target, not a semantic-distance measurement.",
+        );
+        compression_explanation.set_wrap(true);
+        compression_explanation.set_xalign(0.0);
+        compression_explanation.add_css_class("dim-label");
+        contract_box.append(&compression_explanation);
+        let compression_scale =
+            gtk::Scale::with_range(gtk::Orientation::Horizontal, 50.0, 100.0, 1.0);
+        compression_scale.set_value(f64::from(doc.compression.get().unwrap_or(100)));
+        compression_scale.set_digits(0);
+        compression_scale.set_draw_value(true);
+        compression_scale.set_hexpand(true);
+        i18n::tooltip(
+            &compression_scale,
+            "Compression remaining percent; 100 disables compression",
+        );
+        {
+            let compression_state = doc.compression.clone();
+            compression_scale.connect_value_changed(move |scale| {
+                let percent = scale.value().round() as u8;
+                compression_state.set((percent < 100).then_some(percent));
+            });
+        }
+        contract_box.append(&compression_scale);
+        let compression_reset = gtk::Button::new();
+        i18n::button(&compression_reset, "Use selected contract");
+        compression_reset.set_halign(gtk::Align::End);
+        {
+            let compression_state = doc.compression.clone();
+            let scale = compression_scale.clone();
+            compression_reset.connect_clicked(move |_| {
+                compression_state.set(None);
+                scale.set_value(100.0);
+            });
+        }
+        contract_box.append(&compression_reset);
         contract_popover.set_child(Some(&contract_box));
         contract_button.set_popover(Some(&contract_popover));
         header.pack_end(&contract_button);
@@ -9258,6 +10447,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                         target,
                         instruction,
                         model,
+                        contract,
                     } = msg;
                     let route = route_request_result(
                         &doc.instruct_round,
@@ -9318,6 +10508,8 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                             let review =
                                 diff_review::DiffReview::new(&source, &proposal.replacement);
                             let pending = PendingProposal {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                contract,
                                 proposal,
                                 review,
                                 start,
@@ -9653,7 +10845,13 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     (None, source)
                 };
                 let target = TabTarget::new(&tab);
-                let config = crate::settings::Store::open().ai_config();
+                let config = match config_for_step(WorkflowStep::Variants) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        set_variant_status(doc, &error, true);
+                        return;
+                    }
+                };
                 let model = config.model.clone();
                 let instruction = if notes.is_empty() {
                     "Generate variants".to_string()
@@ -9896,10 +11094,19 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 set_instruct_status(doc, "Asking the AI\u{2026}", false);
                 doc.instruct_preview.clear();
                 doc.instruct_preview.set_visible(false);
-                // The config comes from the store (GSettings, JSON
-                // fallback) — same bridge as the edit round; without a
-                // key the round still fails honestly in the status line.
-                let config = crate::settings::Store::open().ai_config();
+                // Resolve the question step immediately before transport.
+                // A damaged routing file fails the round honestly instead of
+                // silently sending to the global default model.
+                let config = match config_for_step(WorkflowStep::Question) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        doc.inflight.set(false);
+                        doc.propose_button.set_sensitive(true);
+                        refresh_ai_controls(doc);
+                        set_instruct_status(doc, &error, true);
+                        return;
+                    }
+                };
                 let model = config.model.clone();
                 // Ordinary questions use the persistent thread. A /btw
                 // question deliberately uses an empty history and never
@@ -9985,6 +11192,20 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             let original_source = chars[sel_start..sel_end].iter().collect::<String>();
             let (before, after) =
                 context_around(&projected.document, projected.start, projected.end);
+            let budget = contracts::change_budget_at(doc.budget.get());
+            let contract_index = contract_override.unwrap_or(doc.contract.get());
+            let selected_contract = match edit_contract_for_round(
+                contract_index,
+                budget,
+                doc.compression.get(),
+                contract_override.is_some(),
+            ) {
+                Ok(contract) => contract,
+                Err(error) => {
+                    set_instruct_status(doc, &error, true);
+                    return;
+                }
+            };
             doc.inflight.set(true);
             doc.propose_button.set_sensitive(false);
             refresh_instruct_bar_state(doc, current_has_selection(doc));
@@ -9992,7 +11213,16 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             set_instruct_status(doc, "Asking the AI\u{2026}", false);
             doc.instruct_preview.clear();
             doc.instruct_preview.set_visible(false);
-            let config = crate::settings::Store::open().ai_config();
+            let config = match config_for_step(WorkflowStep::Transform) {
+                Ok(config) => config,
+                Err(error) => {
+                    doc.inflight.set(false);
+                    doc.propose_button.set_sensitive(true);
+                    refresh_ai_controls(doc);
+                    set_instruct_status(doc, &error, true);
+                    return;
+                }
+            };
             let model = config.model.clone();
             let tx = tx.clone();
             // Stream the suggestion live into the preview.
@@ -10001,12 +11231,10 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // at send time (owned — no borrow across await). The edit
             // contract belongs to this targeted edit round only; plan and
             // question rounds do not silently inherit an unvalidated one.
+            let request_contract = selected_contract.clone();
             let mut selections = round_selections(doc, tab.id);
             selections.freeze = projected.freeze;
-            let budget = contracts::change_budget_at(doc.budget.get());
-            let contract_index = contract_override.unwrap_or(doc.contract.get());
-            selections.contract =
-                contracts::contract_at(contract_index).map(|contract| contract.with_budget(budget));
+            selections.contract = selected_contract;
             let inspector = begin_request_round(doc, &tab);
             let generation = tab.request_generation.get();
             doc.instruct_round.set(Some(RequestRound {
@@ -10032,6 +11260,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                     target,
                     instruction,
                     model,
+                    contract: request_contract,
                 });
             });
         };
@@ -10294,9 +11523,18 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             set_plan_status(doc, "Asking the AI\u{2026}", false);
             doc.plan_preview.clear();
             doc.plan_preview.set_visible(false);
-            // The config comes from the store (GSettings, JSON
-            // fallback) — same bridge as the assistant.
-            let config = crate::settings::Store::open().ai_config();
+            // Resolve the plan step immediately before transport. Failure
+            // restores the busy controls and never falls back silently.
+            let config = match config_for_step(WorkflowStep::Plan) {
+                Ok(config) => config,
+                Err(error) => {
+                    doc.plan_busy.set(false);
+                    doc.plan_run.set_sensitive(true);
+                    refresh_ai_controls(doc);
+                    set_plan_status(doc, &error, true);
+                    return;
+                }
+            };
             let model = config.model.clone();
             let tx = tx.clone();
             // Stream the plan live into the preview.
@@ -10407,6 +11645,11 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             }
             set_instruct_status(doc, "", false);
             let incoming_tab = tab_for_page(doc, page);
+            doc.tone_preview_state
+                .borrow_mut()
+                .invalidate_detected_for_tab_switch(incoming_tab.as_ref().map(|tab| tab.id));
+            render_tone_preview(doc);
+            reset_styleguide_for_tab_switch(doc, incoming_tab.as_ref().map(|tab| tab.id));
             set_context_status(doc, "", false);
             set_critique_status(doc, "", false);
             render_critique_for_tab(doc, incoming_tab.as_deref());
@@ -10794,6 +12037,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compression_contract_has_explicit_precedence_and_100_is_a_noop() {
+        let compressed =
+            edit_contract_for_round(0, contracts::ChangeBudget::Moderate, Some(75), false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(compressed.id, "compress-75");
+        assert_eq!(compressed.budget, None);
+
+        let hundred =
+            edit_contract_for_round(1, contracts::ChangeBudget::Minimal, Some(100), false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(hundred.id, "shorten-25");
+        assert_eq!(hundred.budget, Some(contracts::ChangeBudget::Minimal));
+
+        let explicit = edit_contract_for_round(1, contracts::ChangeBudget::Minimal, Some(75), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(explicit.id, "shorten-25");
+        assert!(
+            edit_contract_for_round(0, contracts::ChangeBudget::Minimal, Some(49), false).is_err()
+        );
+    }
+
+    #[test]
     fn tab_lookup_does_not_reuse_a_closed_tabs_index() {
         let tabs = vec![11_u64, 22, 33];
         assert_eq!(position_by_id(&tabs, 22, |id| *id), Some(1));
@@ -10813,6 +12081,43 @@ mod tests {
         assert!(!target_matches_current_id(22, Some(33)));
         // Close-before-result: no current source tab means no landing.
         assert!(!target_matches_current_id(22, None));
+    }
+
+    #[test]
+    fn recipe_approval_identity_rejects_stopped_or_replaced_runs() {
+        let run = recipes::RecipeRun {
+            id: "run-1".to_string(),
+            recipe_id: "recipe-1".to_string(),
+            step_index: 1,
+            resume_index: 2,
+            status: recipes::RecipeRunStatus::AwaitingApproval,
+            awaiting_step_id: Some("step-1".to_string()),
+            reports: Vec::new(),
+        };
+        let target = TabTarget {
+            id: 7,
+            thread_key: "thread-7".to_string(),
+        };
+        let proposal = RecipeProposal {
+            run_id: "run-1".to_string(),
+            step_id: "step-1".to_string(),
+            tab_id: 7,
+            protected_passages: Vec::new(),
+        };
+        assert!(recipe_approval_matches(&run, &target, &proposal));
+
+        let mut stopped = run.clone();
+        stopped.status = recipes::RecipeRunStatus::Stopped;
+        assert!(!recipe_approval_matches(&stopped, &target, &proposal));
+        let mut replaced = run.clone();
+        replaced.id = "run-2".to_string();
+        assert!(!recipe_approval_matches(&replaced, &target, &proposal));
+        let mut other_tab = target.clone();
+        other_tab.id = 8;
+        assert!(!recipe_approval_matches(&run, &other_tab, &proposal));
+        let mut other_step = proposal.clone();
+        other_step.step_id = "step-2".to_string();
+        assert!(!recipe_approval_matches(&run, &target, &other_step));
     }
 
     #[test]
