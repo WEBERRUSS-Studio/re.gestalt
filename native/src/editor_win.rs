@@ -7617,14 +7617,17 @@ fn review_decision_msgid(decision: ChangeDecision) -> &'static str {
     }
 }
 
-fn approved_subset_can_write(report: Option<&contracts::ContractReport>) -> bool {
-    report.is_none_or(|report| !report.has_violations())
+fn approved_subset_can_write(report: Option<&contracts::ContractReport>, partial: bool) -> bool {
+    // Accept all deliberately retains the existing full-proposal behavior.
+    // Only an actually partial subset gets the additional violation guard.
+    !partial || report.is_none_or(|report| !report.has_violations())
 }
 
 fn refresh_diff_review_controls(
     doc: &EditorDoc,
     proposal: &PendingProposal,
     report: Option<&contracts::ContractReport>,
+    subset_validation_valid: bool,
 ) {
     let (accepted, rejected, pending) = proposal.review.counts();
     i18n::label_fmt(
@@ -7639,9 +7642,12 @@ fn refresh_diff_review_controls(
     doc.diff_review_status
         .set_visible(!proposal.review.changes.is_empty());
     // Every Apply revalidates the exact approved subset before it writes. A
-    // violated subset is never written silently; the report above stays visible.
-    doc.diff_apply_approved
-        .set_sensitive(accepted > 0 && approved_subset_can_write(report));
+    // failed validation never falls back to the full proposal's report, and a
+    // violated partial subset is never written silently.
+    let partial = rejected > 0 || pending > 0;
+    doc.diff_apply_approved.set_sensitive(
+        accepted > 0 && subset_validation_valid && approved_subset_can_write(report, partial),
+    );
 }
 
 /// Change one decision without writing the source. Choosing the active
@@ -7799,20 +7805,24 @@ fn render_diff(doc: &Rc<EditorDoc>, proposal: &PendingProposal) {
         empty.add_css_class("dim-label");
         doc.diff_rows.append(&empty);
     }
-    let validation = approved_proposal_review(doc, proposal);
-    let report = if proposal.review.counts().0 > 0 {
-        validation
-            .as_ref()
-            .ok()
-            .and_then(|approved| approved.contract_report.clone())
-            .or_else(|| proposal.proposal.contract_report.clone())
+    let (report, subset_validation_valid) = if proposal.review.counts().0 > 0 {
+        match approved_proposal_review(doc, proposal) {
+            Ok(approved) => (approved.contract_report, true),
+            Err(error) => {
+                // The approved subset could not be reconstructed or validated.
+                // Showing the full proposal's report here would describe a
+                // different document; disable Apply and surface the error.
+                set_instruct_status(doc, &error, true);
+                (None, false)
+            }
+        }
     } else {
-        proposal.proposal.contract_report.clone()
+        (proposal.proposal.contract_report.clone(), true)
     };
     if let Some(report) = report.as_ref() {
         append_contract_report(&doc.diff_rows, report);
     }
-    refresh_diff_review_controls(doc, proposal, report.as_ref());
+    refresh_diff_review_controls(doc, proposal, report.as_ref(), subset_validation_valid);
 }
 
 /// Record one resolved turn on a document's thread (UX-07): the
@@ -8215,9 +8225,11 @@ fn apply_approved_proposal(doc: &Rc<EditorDoc>) {
         return;
     }
     // The displayed report and this guard describe the same approved subset.
-    // A newly introduced violation is surfaced and refused before any write;
+    // A newly introduced violation in a partial subset is surfaced and refused
+    // before any write. An all-accepted Apply stays aligned with Accept all;
     // unverified semantic intentions remain visible but are not called passes.
-    if !approved_subset_can_write(approved_review.contract_report.as_ref()) {
+    let partial = approved_review.partial;
+    if !approved_subset_can_write(approved_review.contract_report.as_ref(), partial) {
         set_instruct_status(
             doc,
             "The approved subset violates a rule — nothing applied",
@@ -8225,7 +8237,6 @@ fn apply_approved_proposal(doc: &Rc<EditorDoc>) {
         );
         return;
     }
-    let partial = approved_review.partial;
     let mut applied =
         partial.then(|| ai::proposal_from_replacement(&pending.review.old, approved.clone()));
     if partial && let Some(proposal) = applied.as_mut() {
@@ -12237,12 +12248,13 @@ mod tests {
     }
 
     #[test]
-    fn approved_subset_write_guard_rejects_contract_violations() {
+    fn approved_subset_write_guard_rejects_only_partial_violations() {
         let contract = contracts::shorten_contract();
         let report = contracts::validate(&contract, "Value 1 and more text.", "Value 2");
         assert!(report.has_violations());
-        assert!(!approved_subset_can_write(Some(&report)));
-        assert!(approved_subset_can_write(None));
+        assert!(!approved_subset_can_write(Some(&report), true));
+        assert!(approved_subset_can_write(Some(&report), false));
+        assert!(approved_subset_can_write(None, true));
     }
 
     #[test]
