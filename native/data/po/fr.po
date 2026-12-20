@@ -1244,3 +1244,72 @@ msgstr "Le texte source a changé — réessayer"
 msgid "Unsupported claim (heuristic)"
 msgstr "Affirmation non étayée (heuristique)"
 
+msgid "Compose and run reusable writing workflow recipes"
+msgstr "Composer et exécuter des recettes réutilisables de workflow d’écriture"
+
+msgid "Diff and validation report ready for review"
+msgstr "Rapport de diff et de validation prêt à être examiné"
+
+msgid "No proposal pending"
+msgstr "Aucune proposition en attente"
+
+msgid "Protected passage preserved"
+msgstr "Passage protégé conservé"
+
+msgid "Protected passage {passage} count changed in the replacement (source {source_count}, replacement {replacement_count})"
+msgstr "Le nombre de passages protégés {passage} a changé dans le remplacement (source {source_count}, remplacement {replacement_count})"
+
+msgid "Protected passage {passage} is not present in the source"
+msgstr "Le passage protégé {passage} est absent de la source"
+
+msgid "Protected passage {passage} preserved in the replacement"
+msgstr "Passage protégé {passage} conservé dans le remplacement"
+
+msgid "Finish or stop the current recipe first"
+msgstr "Terminez ou arrêtez d’abord la recette en cours"
+
+msgid "No recipe selected"
+msgstr "Aucune recette sélectionnée"
+
+msgid "Recipe proposals require Accept or Reject"
+msgstr "Les propositions de recette requièrent Accept ou Reject"
+
+msgid "Recipe complete"
+msgstr "Recette terminée"
+
+msgid "Recipe failed"
+msgstr "Échec de la recette"
+
+msgid "Recipe instruction"
+msgstr "Instruction de la recette"
+
+msgid "Recipe name"
+msgstr "Nom de la recette"
+
+msgid "Recipe protected spans"
+msgstr "Passages protégés de la recette"
+
+msgid "Recipe running"
+msgstr "Recette en cours"
+
+msgid "Recipe saved"
+msgstr "Recette enregistrée"
+
+msgid "Recipe stopped"
+msgstr "Recette arrêtée"
+
+msgid "Recipe waiting for approval"
+msgstr "Recette en attente d’approbation"
+
+msgid "Recipes"
+msgstr "Recettes"
+
+msgid "Run recipe"
+msgstr "Exécuter la recette"
+
+msgid "Save recipe"
+msgstr "Enregistrer la recette"
+
+msgid "Stop recipe"
+msgstr "Arrêter la recette"
+

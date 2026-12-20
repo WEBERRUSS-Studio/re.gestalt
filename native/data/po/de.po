@@ -1244,3 +1244,72 @@ msgstr "Der Quelltext hat sich geändert — erneut versuchen"
 msgid "Unsupported claim (heuristic)"
 msgstr "Unbelegte Behauptung (heuristisch)"
 
+msgid "Compose and run reusable writing workflow recipes"
+msgstr "Wiederverwendbare Schreib-Workflow-Rezepte zusammenstellen und ausführen"
+
+msgid "Diff and validation report ready for review"
+msgstr "Diff- und Validierungsbericht zur Prüfung bereit"
+
+msgid "No proposal pending"
+msgstr "Kein Vorschlag ausstehend"
+
+msgid "Protected passage preserved"
+msgstr "Geschützte Passage erhalten"
+
+msgid "Protected passage {passage} count changed in the replacement (source {source_count}, replacement {replacement_count})"
+msgstr "Anzahl der geschützten Passage {passage} in der Ersatzfassung geändert (Quelle {source_count}, Ersatz {replacement_count})"
+
+msgid "Protected passage {passage} is not present in the source"
+msgstr "Geschützte Passage {passage} ist in der Quellfassung nicht vorhanden"
+
+msgid "Protected passage {passage} preserved in the replacement"
+msgstr "Geschützte Passage {passage} in der Ersatzfassung erhalten"
+
+msgid "Finish or stop the current recipe first"
+msgstr "Beende oder stoppe zuerst das aktuelle Rezept"
+
+msgid "No recipe selected"
+msgstr "Kein Rezept ausgewählt"
+
+msgid "Recipe proposals require Accept or Reject"
+msgstr "Rezeptvorschläge erfordern Accept oder Reject"
+
+msgid "Recipe complete"
+msgstr "Rezept abgeschlossen"
+
+msgid "Recipe failed"
+msgstr "Rezept fehlgeschlagen"
+
+msgid "Recipe instruction"
+msgstr "Rezeptanweisung"
+
+msgid "Recipe name"
+msgstr "Rezeptname"
+
+msgid "Recipe protected spans"
+msgstr "Geschützte Passagen im Rezept"
+
+msgid "Recipe running"
+msgstr "Rezept läuft"
+
+msgid "Recipe saved"
+msgstr "Rezept gespeichert"
+
+msgid "Recipe stopped"
+msgstr "Rezept gestoppt"
+
+msgid "Recipe waiting for approval"
+msgstr "Rezept wartet auf Freigabe"
+
+msgid "Recipes"
+msgstr "Rezepte"
+
+msgid "Run recipe"
+msgstr "Rezept ausführen"
+
+msgid "Save recipe"
+msgstr "Rezept speichern"
+
+msgid "Stop recipe"
+msgstr "Rezept stoppen"
+

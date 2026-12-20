@@ -1244,3 +1244,72 @@ msgstr "El texto fuente cambió — inténtalo de nuevo"
 msgid "Unsupported claim (heuristic)"
 msgstr "Afirmación no respaldada (heurística)"
 
+msgid "Compose and run reusable writing workflow recipes"
+msgstr "Compón y ejecuta recetas reutilizables de flujo de escritura"
+
+msgid "Diff and validation report ready for review"
+msgstr "Informe de diff y validación listo para revisar"
+
+msgid "No proposal pending"
+msgstr "No hay ninguna propuesta pendiente"
+
+msgid "Protected passage preserved"
+msgstr "Pasaje protegido conservado"
+
+msgid "Protected passage {passage} count changed in the replacement (source {source_count}, replacement {replacement_count})"
+msgstr "El número de pasajes protegidos {passage} cambió en el reemplazo (origen {source_count}, reemplazo {replacement_count})"
+
+msgid "Protected passage {passage} is not present in the source"
+msgstr "El pasaje protegido {passage} no está en la fuente"
+
+msgid "Protected passage {passage} preserved in the replacement"
+msgstr "Pasaje protegido {passage} conservado en el reemplazo"
+
+msgid "Finish or stop the current recipe first"
+msgstr "Termina o detén primero la receta actual"
+
+msgid "No recipe selected"
+msgstr "No hay ninguna receta seleccionada"
+
+msgid "Recipe proposals require Accept or Reject"
+msgstr "Las propuestas de recetas requieren Accept o Reject"
+
+msgid "Recipe complete"
+msgstr "Receta completada"
+
+msgid "Recipe failed"
+msgstr "La receta falló"
+
+msgid "Recipe instruction"
+msgstr "Instrucción de la receta"
+
+msgid "Recipe name"
+msgstr "Nombre de la receta"
+
+msgid "Recipe protected spans"
+msgstr "Pasajes protegidos de la receta"
+
+msgid "Recipe running"
+msgstr "Receta en ejecución"
+
+msgid "Recipe saved"
+msgstr "Receta guardada"
+
+msgid "Recipe stopped"
+msgstr "Receta detenida"
+
+msgid "Recipe waiting for approval"
+msgstr "Receta esperando aprobación"
+
+msgid "Recipes"
+msgstr "Recetas"
+
+msgid "Run recipe"
+msgstr "Ejecutar receta"
+
+msgid "Save recipe"
+msgstr "Guardar receta"
+
+msgid "Stop recipe"
+msgstr "Detener receta"
+

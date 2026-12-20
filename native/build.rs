@@ -135,6 +135,7 @@ fn main() {
         "src/profiles.rs",
         "src/contracts.rs",
         "src/critique.rs",
+        "src/recipes.rs",
     ] {
         // Re-run the extraction when a UI source changes (the pot feeds
         // the coverage test).
