@@ -96,6 +96,20 @@ impl Rationale {
         if self.before == self.after {
             return Err("A rationale must describe an actual document change".to_string());
         }
+        let decision_matches_source = match self.source {
+            RationaleSource::Proposal => matches!(
+                self.decision,
+                RationaleDecision::Accepted | RationaleDecision::PartiallyAccepted
+            ),
+            RationaleSource::Plan => self.decision == RationaleDecision::PlanApplied,
+            RationaleSource::StashedFragment | RationaleSource::ConversationAnswer => {
+                self.decision == RationaleDecision::Inserted
+            }
+            RationaleSource::Rollback => self.decision == RationaleDecision::Rollback,
+        };
+        if !decision_matches_source {
+            return Err("Rationale source and decision do not agree".to_string());
+        }
         if self.after != content {
             return Err("The rationale after snapshot does not match the node content".to_string());
         }
@@ -177,7 +191,7 @@ pub fn plan_rollback(
 mod tests {
     use super::*;
     use crate::contracts::{RuleResult, RuleStatus};
-    use crate::document_graph::{DocumentNode, DocumentNodeKind};
+    use crate::document_graph::{DocumentGraphStore, DocumentNode, DocumentNodeKind};
 
     fn rule() -> RuleResult {
         RuleResult {
@@ -395,5 +409,166 @@ mod tests {
         assert!(error.contains("does not match"));
         assert_eq!(graph.nodes.len(), 2);
         assert_eq!(graph.node("revision-1").unwrap().content, "after");
+    }
+
+    #[test]
+    fn source_and_decision_must_describe_the_same_action() {
+        let proposal = Rationale::new(
+            "proposal-1",
+            RationaleSource::Proposal,
+            "Revise",
+            RationaleDecision::Rollback,
+            Vec::new(),
+            "before",
+            "after",
+        );
+        assert!(
+            proposal
+                .validate_for_content("after")
+                .unwrap_err()
+                .contains("source and decision")
+        );
+        let rollback = Rationale::new(
+            "revision-1",
+            RationaleSource::Rollback,
+            "Restore",
+            RationaleDecision::Accepted,
+            Vec::new(),
+            "after",
+            "before",
+        );
+        assert!(
+            rollback
+                .validate_for_content("before")
+                .unwrap_err()
+                .contains("source and decision")
+        );
+    }
+
+    #[test]
+    fn persisted_rollback_provenance_and_move_identity_are_validated() {
+        let (mut graph, _) = graph_with_revision();
+        let plan = plan_rollback(&graph, "revision-1", "after", "Restore").unwrap();
+        graph
+            .append_rollback(
+                &plan.target_id,
+                "rollback-1",
+                "Rollback revision",
+                &plan.content,
+                plan.rationale,
+            )
+            .unwrap();
+        assert!(graph.validate().is_ok());
+
+        let mut wrong_rules = graph.clone();
+        wrong_rules
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == "rollback-1")
+            .unwrap()
+            .rationale
+            .as_mut()
+            .unwrap()
+            .rules
+            .clear();
+        assert!(wrong_rules.validate().is_err());
+
+        let mut wrong_parent = graph.clone();
+        wrong_parent
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == "rollback-1")
+            .unwrap()
+            .parents = vec!["root".to_string()];
+        assert!(wrong_parent.validate().is_err());
+
+        let mut wrong_kind = graph.clone();
+        wrong_kind
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == "rollback-1")
+            .unwrap()
+            .kind = DocumentNodeKind::Variant;
+        assert!(wrong_kind.validate().is_err());
+
+        let mut with_explanation = graph.clone();
+        with_explanation
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == "rollback-1")
+            .unwrap()
+            .rationale
+            .as_mut()
+            .unwrap()
+            .model_explanation = Some("invented".to_string());
+        assert!(with_explanation.validate().is_err());
+
+        // load_from uses the same provenance validation as the in-memory
+        // graph, and must preserve the damaged input rather than repair it.
+        let dir = std::path::PathBuf::from("/tmp/opencode/re-gestalt-rollback-provenance");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("document_graph.json");
+        let store = DocumentGraphStore {
+            graphs: vec![wrong_rules.clone()],
+        };
+        let json = serde_json::to_string_pretty(&store).unwrap();
+        std::fs::write(&path, &json).unwrap();
+        assert!(crate::document_graph::load_from(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), json);
+
+        // Save-As renames the root node and every rollback reference to it.
+        let mut rooted = DocumentGraph::new("doc:old");
+        let root_rationale = Rationale::new(
+            "root-proposal",
+            RationaleSource::Proposal,
+            "Root edit",
+            RationaleDecision::Accepted,
+            Vec::new(),
+            "old root",
+            "root",
+        );
+        rooted
+            .add_identified_with_rationale(
+                "document:old:root",
+                &[],
+                "Root",
+                "root",
+                DocumentNodeKind::Revision,
+                Some(root_rationale),
+            )
+            .unwrap();
+        let root_plan = plan_rollback(&rooted, "document:old:root", "root", "Restore").unwrap();
+        rooted
+            .append_rollback(
+                &root_plan.target_id,
+                "rollback-root",
+                "Rollback revision",
+                &root_plan.content,
+                root_plan.rationale,
+            )
+            .unwrap();
+        let mut store = DocumentGraphStore {
+            graphs: vec![rooted],
+        };
+        store
+            .move_graph(
+                "doc:old",
+                "doc:new",
+                "document:old:root",
+                "document:new:root",
+            )
+            .unwrap();
+        let moved = store.graph("doc:new").unwrap();
+        assert_eq!(
+            moved
+                .node("rollback-root")
+                .unwrap()
+                .rationale
+                .as_ref()
+                .unwrap()
+                .source_id,
+            "document:new:root"
+        );
     }
 }

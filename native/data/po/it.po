@@ -1614,3 +1614,6 @@ msgstr "Il documento contiene modifiche non registrate; il rollback non è dispo
 
 msgid "These results belong to the target revision, not new rollback validation"
 msgstr "Questi risultati appartengono alla revisione di destinazione, non a una nuova validazione del rollback"
+
+msgid "Insertion produced no document change"
+msgstr "L’inserimento non modifica il documento"

@@ -80,6 +80,7 @@ impl DocumentGraph {
         if let Some(rationale) = &node.rationale {
             rationale.validate_for_content(&node.content)?;
         }
+        self.validate_rationale_provenance(&node)?;
         self.nodes.push(node);
         Ok(())
     }
@@ -286,6 +287,56 @@ impl DocumentGraph {
         )
     }
 
+    /// Validate the provenance of a persisted rollback independently of the
+    /// UI. A rollback may refer to an older target after later revisions were
+    /// appended, but its parent, snapshots and copied rule results must still
+    /// describe that exact target. The current-head requirement belongs only
+    /// to `append_rollback`, where a new rollback is being created.
+    fn validate_rationale_provenance(&self, node: &DocumentNode) -> Result<(), String> {
+        use crate::rationale::RationaleSource;
+
+        let Some(rationale) = &node.rationale else {
+            return Ok(());
+        };
+        if rationale.source != RationaleSource::Rollback {
+            return Ok(());
+        }
+        if node.kind != DocumentNodeKind::Revision {
+            return Err("A rollback must be stored as a revision".to_string());
+        }
+        if rationale.model_explanation.is_some() {
+            return Err("A rollback cannot contain a model explanation".to_string());
+        }
+        if node.parents.len() != 1 || node.parents[0] != rationale.source_id {
+            return Err("A rollback parent must be its source revision".to_string());
+        }
+        if rationale.source_id == node.id {
+            return Err("A rollback cannot be its own source".to_string());
+        }
+        let target = self
+            .node(&rationale.source_id)
+            .ok_or_else(|| "The rollback source revision does not exist".to_string())?;
+        if target.kind != DocumentNodeKind::Revision {
+            return Err("The rollback source must be a revision".to_string());
+        }
+        let original = target
+            .rationale
+            .as_ref()
+            .ok_or_else(|| "The rollback source has no rationale".to_string())?;
+        original
+            .validate_for_content(&target.content)
+            .map_err(|error| format!("The rollback source rationale is invalid: {error}"))?;
+        if rationale.before != original.after || rationale.after != original.before {
+            return Err("The rollback snapshots do not match the target revision".to_string());
+        }
+        if rationale.rules != original.rules {
+            return Err(
+                "Rollback rule results must be copied from the target revision".to_string(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn node(&self, id: &str) -> Option<&DocumentNode> {
         self.nodes.iter().find(|node| node.id == id)
     }
@@ -380,6 +431,9 @@ impl DocumentGraph {
                         format!("Node {} has an invalid rationale: {error}", node.id)
                     })?;
             }
+            self.validate_rationale_provenance(node).map_err(|error| {
+                format!("Node {} has invalid rollback provenance: {error}", node.id)
+            })?;
             if node
                 .parents
                 .iter()
@@ -479,6 +533,11 @@ impl DocumentGraphStore {
                 if parent == old_root_id {
                     *parent = new_root_id.to_string();
                 }
+            }
+            if let Some(rationale) = &mut node.rationale
+                && rationale.source_id == old_root_id
+            {
+                rationale.source_id = new_root_id.to_string();
             }
         }
         graph.validate()?;
