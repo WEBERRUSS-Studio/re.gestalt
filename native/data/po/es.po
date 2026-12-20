@@ -1500,3 +1500,117 @@ msgstr "Transformaciones"
 
 msgid "Plans"
 msgstr "Planes"
+
+msgid "AI proposal"
+msgstr "Propuesta de IA"
+
+msgid "Additional context for the revision…"
+msgstr "Contexto adicional para la revisión…"
+
+msgid "After"
+msgstr "Después"
+
+msgid "Another editor flow is active"
+msgstr "Otro flujo del editor está activo"
+
+msgid "Append a new revision restoring the target's before snapshot"
+msgstr "Añadir una revisión nueva que restaure la instantánea anterior del destino"
+
+msgid "Before"
+msgstr "Antes"
+
+msgid "Conversation answer"
+msgstr "Respuesta de la conversación"
+
+msgid "Decision"
+msgstr "Decisión"
+
+msgid "Inserted"
+msgstr "Insertado"
+
+msgid "Inspect why document revisions were made"
+msgstr "Inspeccionar por qué se crearon revisiones del documento"
+
+msgid "Instruction"
+msgstr "Instrucción"
+
+msgid "Ledger"
+msgstr "Registro"
+
+msgid "Model explanation"
+msgstr "Explicación del modelo"
+
+msgid "Model explanation — not verified reasoning"
+msgstr "Explicación del modelo — no es un razonamiento verificado"
+
+msgid "No model explanation was recorded."
+msgstr "No se registró ninguna explicación del modelo."
+
+msgid "No rationale was recorded for this revision."
+msgstr "No se registró ninguna justificación para esta revisión."
+
+msgid "No revision rationale has been recorded for this document."
+msgstr "No se ha registrado ninguna justificación de revisión para este documento."
+
+msgid "No rule results were recorded."
+msgstr "No se registraron resultados de reglas."
+
+msgid "Only this new context is appended to the prefill; no request is sent automatically"
+msgstr "Solo este nuevo contexto se añade al prefill; no se envía ninguna solicitud automáticamente"
+
+msgid "Plan applied"
+msgstr "Plan aplicado"
+
+msgid "Prefill Propose and Plan without sending a request"
+msgstr "Prefill de Proponer y Plan sin enviar una solicitud"
+
+msgid "Prefilled revision — choose Propose or Plan; nothing was sent"
+msgstr "Revisión con prefill — elige Proponer o Plan; no se envió nada"
+
+msgid "Rationale ledger"
+msgstr "Registro de justificaciones"
+
+msgid "Reason for rollback…"
+msgstr "Motivo de la reversión…"
+
+msgid "Recorded rule results"
+msgstr "Resultados de reglas registrados"
+
+msgid "Required user instruction for an append-only rollback"
+msgstr "Instrucción de usuario obligatoria para una reversión solo anexa"
+
+msgid "Reuse instruction"
+msgstr "Reutilizar instrucción"
+
+msgid "Rollback"
+msgstr "Reversión"
+
+msgid "Rollback recorded as a new revision"
+msgstr "Reversión registrada como nueva revisión"
+
+msgid "Rollback revision"
+msgstr "Revertir revisión"
+
+msgid "Rollback would not change the document"
+msgstr "La reversión no cambiaría el documento"
+
+msgid "Source id"
+msgstr "ID de origen"
+
+msgid "The document has no revision history"
+msgstr "El documento no tiene historial de revisiones"
+
+msgid "The selected document is no longer current"
+msgstr "El documento seleccionado ya no está activo"
+
+msgid "Only recorded revision actions appear here; manual edits, search/replace, undo/redo, and document loads are not assigned a rationale"
+msgstr "Solo las acciones de revisión registradas aparecen aquí; las ediciones manuales, buscar/reemplazar, deshacer/rehacer y cargar documentos no tienen una justificación asignada"
+
+msgid "Rule results recorded for the target revision"
+msgstr "Resultados de reglas registrados para la revisión de destino"
+
+msgid "The document has unrecorded edits; rollback is unavailable"
+msgstr "El documento tiene ediciones no registradas; la reversión no está disponible"
+
+msgid "These results belong to the target revision, not new rollback validation"
+msgstr "Estos resultados pertenecen a la revisión de destino, no a una nueva validación de reversión"

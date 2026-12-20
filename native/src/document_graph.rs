@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config_dir;
+use crate::rationale::Rationale;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DocumentNodeKind {
@@ -31,6 +32,10 @@ pub struct DocumentNode {
     pub kind: DocumentNodeKind,
     pub parents: Vec<String>,
     pub created_at: u64,
+    /// Optional AW-B11 write rationale. Old graph files omit this field and
+    /// remain valid; new nodes can carry it without changing graph lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<Rationale>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +76,9 @@ impl DocumentGraph {
             .all(|parent| unique_parents.insert(parent))
         {
             return Err("A document node cannot repeat a parent".to_string());
+        }
+        if let Some(rationale) = &node.rationale {
+            rationale.validate_for_content(&node.content)?;
         }
         self.nodes.push(node);
         Ok(())
@@ -146,6 +154,7 @@ impl DocumentGraph {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| format!("System clock is before the Unix epoch: {e}"))?
                 .as_secs(),
+            rationale: None,
         };
         self.add_node(node.clone())?;
         Ok(node)
@@ -162,10 +171,39 @@ impl DocumentGraph {
         content: &str,
         kind: DocumentNodeKind,
     ) -> Result<DocumentNode, String> {
+        self.add_identified_with_rationale(node_id, parent_ids, title, content, kind, None)
+    }
+
+    /// Add a caller-identified node with an optional write rationale. The
+    /// existing idempotency and parent checks are shared with all graph nodes;
+    /// a retry never rewrites an existing rationale or lineage.
+    pub fn add_identified_with_rationale(
+        &mut self,
+        node_id: &str,
+        parent_ids: &[String],
+        title: &str,
+        content: &str,
+        kind: DocumentNodeKind,
+        rationale: Option<Rationale>,
+    ) -> Result<DocumentNode, String> {
         if node_id.trim().is_empty() {
             return Err("A document node id cannot be empty".to_string());
         }
         if let Some(existing) = self.node(node_id) {
+            // No-rationale callers retain the original idempotent root and
+            // variant behavior. Once a rationale is involved, a retry must
+            // describe the same node; otherwise it could report a successful
+            // write while silently keeping different persisted content.
+            if (existing.rationale.is_some() || rationale.is_some())
+                && (existing.content != content
+                    || existing.kind != kind
+                    || existing.parents.as_slice() != parent_ids
+                    || existing.rationale.as_ref() != rationale.as_ref())
+            {
+                return Err(
+                    "The existing document node does not match the requested rationale".to_string(),
+                );
+            }
             return Ok(existing.clone());
         }
         let node = DocumentNode {
@@ -178,9 +216,74 @@ impl DocumentGraph {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| format!("System clock is before the Unix epoch: {e}"))?
                 .as_secs(),
+            rationale,
         };
         self.add_node(node.clone())?;
         Ok(node)
+    }
+
+    /// Append the one permitted rollback mutation to an in-memory graph.
+    /// The target must still be the current head and its original rationale
+    /// must still describe both snapshots. Rule results are copied from the
+    /// target; they are not presented as a new rollback validation.
+    pub fn append_rollback(
+        &mut self,
+        target_id: &str,
+        node_id: &str,
+        title: &str,
+        content: &str,
+        rationale: Rationale,
+    ) -> Result<DocumentNode, String> {
+        use crate::rationale::{RationaleDecision, RationaleSource};
+
+        if rationale.source != RationaleSource::Rollback
+            || rationale.decision != RationaleDecision::Rollback
+        {
+            return Err("A rollback node needs rollback source and decision".to_string());
+        }
+        rationale.validate_for_content(content)?;
+        if self.node(node_id).is_some() {
+            return Err("The rollback node id already exists".to_string());
+        }
+        let head = self
+            .latest_revision()
+            .ok_or_else(|| "The document has no current revision head".to_string())?;
+        if head.id != target_id {
+            return Err("Rollback target is not the current revision head".to_string());
+        }
+        let target = self
+            .node(target_id)
+            .ok_or_else(|| "The selected revision does not exist".to_string())?;
+        let original = target
+            .rationale
+            .as_ref()
+            .ok_or_else(|| "This revision has no rationale for rollback".to_string())?;
+        original.validate_for_content(&target.content)?;
+        if rationale.source_id != target_id {
+            return Err("The rollback source must identify the target revision".to_string());
+        }
+        if rationale.before != original.after || rationale.after != original.before {
+            return Err("The rollback snapshots do not match the target rationale".to_string());
+        }
+        if rationale.before == rationale.after {
+            return Err("A rollback cannot be a no-op".to_string());
+        }
+        if rationale.rules != original.rules {
+            return Err(
+                "Rollback rule results must be copied from the target revision".to_string(),
+            );
+        }
+        if rationale.model_explanation.is_some() {
+            return Err("A rollback cannot invent a model explanation".to_string());
+        }
+        self.add_identified_with_rationale(
+            node_id,
+            &[target_id.to_string()],
+            title,
+            content,
+            DocumentNodeKind::Revision,
+            Some(rationale),
+        )
     }
 
     pub fn node(&self, id: &str) -> Option<&DocumentNode> {
@@ -270,6 +373,13 @@ impl DocumentGraph {
             return Err("The document graph contains duplicate node ids".to_string());
         }
         for node in &self.nodes {
+            if let Some(rationale) = &node.rationale {
+                rationale
+                    .validate_for_content(&node.content)
+                    .map_err(|error| {
+                        format!("Node {} has an invalid rationale: {error}", node.id)
+                    })?;
+            }
             if node
                 .parents
                 .iter()
@@ -489,12 +599,60 @@ pub fn add_identified_node(
     content: &str,
     kind: DocumentNodeKind,
 ) -> Result<DocumentNode, String> {
+    add_identified_node_with_rationale(
+        document_key,
+        node_id,
+        parent_ids,
+        title,
+        content,
+        kind,
+        None,
+    )
+}
+
+/// Persist an identified node and its optional rationale in one locked
+/// read-modify-write transaction. Existing callers keep the no-rationale
+/// wrapper; revision writes use the explicit rationale variant.
+pub fn add_identified_node_with_rationale(
+    document_key: &str,
+    node_id: &str,
+    parent_ids: &[String],
+    title: &str,
+    content: &str,
+    kind: DocumentNodeKind,
+    rationale: Option<Rationale>,
+) -> Result<DocumentNode, String> {
     let path = graph_path().ok_or("No config dir resolvable")?;
     let _guard = graph_lock();
     let mut store = load_from(&path)?;
     let node = store
         .graph_mut(document_key)
-        .add_identified(node_id, parent_ids, title, content, kind)?;
+        .add_identified_with_rationale(node_id, parent_ids, title, content, kind, rationale)?;
+    save_to(&path, &store)?;
+    Ok(node)
+}
+
+/// Append a rollback while holding the graph lock. The target must still be
+/// the current revision head and its original rationale must still describe
+/// the same snapshots. The new node is the only mutation; the target and its
+/// ancestors remain untouched.
+pub fn append_rollback_node(
+    document_key: &str,
+    target_id: &str,
+    node_id: &str,
+    title: &str,
+    content: &str,
+    rationale: Rationale,
+) -> Result<DocumentNode, String> {
+    let path = graph_path().ok_or("No config dir resolvable")?;
+    let _guard = graph_lock();
+    let mut store = load_from(&path)?;
+    if store.graph(document_key).is_none() {
+        return Err("The document graph does not exist".to_string());
+    }
+    let node = store
+        .graph_mut(document_key)
+        .append_rollback(target_id, node_id, title, content, rationale)?;
     save_to(&path, &store)?;
     Ok(node)
 }
@@ -616,6 +774,7 @@ mod tests {
                     kind: DocumentNodeKind::Variant,
                     parents: vec![],
                     created_at: 1,
+                    rationale: None,
                 })
                 .unwrap();
         }
@@ -645,6 +804,7 @@ mod tests {
                 kind: DocumentNodeKind::Revision,
                 parents: vec![],
                 created_at: 1,
+                rationale: None,
             })
             .unwrap();
         let duplicate = DocumentNode {
@@ -654,6 +814,7 @@ mod tests {
             kind: DocumentNodeKind::Variant,
             parents: vec!["root".to_string(), "root".to_string()],
             created_at: 2,
+            rationale: None,
         };
         assert!(graph.add_node(duplicate).is_err());
     }
@@ -673,17 +834,101 @@ mod tests {
                 kind: DocumentNodeKind::Revision,
                 parents: vec![],
                 created_at: 1,
+                rationale: None,
             })
             .unwrap();
         graph.branch("root", "Branch", "branch").unwrap();
+        let rationale = crate::rationale::Rationale::new(
+            "proposal-1",
+            crate::rationale::RationaleSource::Proposal,
+            "Shorten the text",
+            crate::rationale::RationaleDecision::Accepted,
+            Vec::new(),
+            "root",
+            "accepted",
+        );
+        graph
+            .add_identified_with_rationale(
+                "revision-1",
+                &["root".to_string()],
+                "Accepted edit",
+                "accepted",
+                DocumentNodeKind::Revision,
+                Some(rationale),
+            )
+            .unwrap();
         let store = DocumentGraphStore {
             graphs: vec![graph],
         };
         save_to(&path, &store).unwrap();
-        assert_eq!(load_from(&path).unwrap(), store);
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(loaded, store);
+        assert_eq!(
+            loaded
+                .graph("doc:notes.md")
+                .unwrap()
+                .node("revision-1")
+                .unwrap()
+                .rationale
+                .as_ref()
+                .unwrap()
+                .source_id,
+            "proposal-1"
+        );
+        let mut damaged = loaded.clone();
+        damaged.graphs[0]
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == "revision-1")
+            .unwrap()
+            .rationale
+            .as_mut()
+            .unwrap()
+            .after = "damaged".to_string();
+        let damaged_json = serde_json::to_string_pretty(&damaged).unwrap();
+        std::fs::write(&path, &damaged_json).unwrap();
+        assert!(load_from(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged_json);
         std::fs::write(&path, "not json").unwrap();
         assert!(load_from(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn rationale_after_snapshot_must_match_the_node() {
+        let mut graph = graph();
+        graph
+            .add_node(DocumentNode {
+                id: "root".to_string(),
+                title: "Root".to_string(),
+                content: "root".to_string(),
+                kind: DocumentNodeKind::Revision,
+                parents: vec![],
+                created_at: 1,
+                rationale: None,
+            })
+            .unwrap();
+        let rationale = crate::rationale::Rationale::new(
+            "proposal-1",
+            crate::rationale::RationaleSource::Proposal,
+            "Revise",
+            crate::rationale::RationaleDecision::Accepted,
+            Vec::new(),
+            "root",
+            "different",
+        );
+        let error = graph
+            .add_identified_with_rationale(
+                "revision-1",
+                &["root".to_string()],
+                "Accepted edit",
+                "actual",
+                DocumentNodeKind::Revision,
+                Some(rationale),
+            )
+            .unwrap_err();
+        assert!(error.contains("after snapshot"));
+        assert_eq!(graph.nodes.len(), 1);
     }
 
     #[test]
@@ -744,6 +989,7 @@ mod tests {
                     kind: DocumentNodeKind::Revision,
                     parents: vec![],
                     created_at: 1,
+                    rationale: None,
                 })
                 .unwrap();
         }

@@ -1426,6 +1426,9 @@ pub struct EditorDoc {
     /// AW-B01: the Variants panel owns its widgets; each tab owns the actual
     /// branch book below, so switching documents cannot mix branch histories.
     variant_ui: VariantUi,
+    /// AW-B11: read-only rationale inspection and explicit revision/rollback
+    /// actions for the current document's persisted revision nodes.
+    rationale_ui: RationaleUi,
     // --- Search & replace (window-level like the AI surfaces: a tab
     // switch drops the state, the tags live per buffer) ---
     search_bar: gtk::Box,
@@ -1477,6 +1480,10 @@ struct Tab {
     /// A per-open-session identity prevents variant ids restarting at one
     /// from colliding with persisted graph nodes from an earlier session.
     graph_session: String,
+    /// True when the buffer has changed since the last recorded graph
+    /// revision. Content equality alone is not enough: an undo can restore
+    /// the same text after an unrecorded edit, so rollback must remain closed.
+    graph_stale: Cell<bool>,
     /// The latest prepared request body for this tab (AW-11). Keeping the
     /// snapshot here makes tab switches render this document's request,
     /// never the outgoing document's request.
@@ -1534,6 +1541,41 @@ struct VariantUi {
     stash_list: gtk::Box,
     status: gtk::Label,
     editor_variant: Cell<Option<(u64, u64)>>,
+}
+
+struct RationaleUi {
+    toggle: gtk::ToggleButton,
+    section: gtk::Box,
+    list: gtk::Box,
+    empty: gtk::Label,
+    detail: gtk::Box,
+    controls: gtk::Box,
+    context: gtk::Entry,
+    rollback_reason: gtk::Entry,
+    revise: gtk::Button,
+    rollback: gtk::Button,
+    status: gtk::Label,
+    /// The selected row belongs to a stable tab id, never a notebook index.
+    selected: Rc<RefCell<Option<(u64, String)>>>,
+}
+
+impl RationaleUi {
+    fn new() -> Self {
+        Self {
+            toggle: gtk::ToggleButton::new(),
+            section: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            list: gtk::Box::new(gtk::Orientation::Vertical, 2),
+            empty: gtk::Label::new(None),
+            detail: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            controls: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            context: gtk::Entry::new(),
+            rollback_reason: gtk::Entry::new(),
+            revise: gtk::Button::new(),
+            rollback: gtk::Button::new(),
+            status: gtk::Label::new(None),
+            selected: Rc::new(RefCell::new(None)),
+        }
+    }
 }
 
 impl VariantUi {
@@ -2078,13 +2120,26 @@ fn save_graph_node(
     content: &str,
     kind: crate::document_graph::DocumentNodeKind,
 ) -> Result<(), String> {
-    crate::document_graph::add_identified_node(
+    save_graph_node_with_rationale(tab, id, parents, title, content, kind, None)
+}
+
+fn save_graph_node_with_rationale(
+    tab: &Tab,
+    id: &str,
+    parents: &[String],
+    title: &str,
+    content: &str,
+    kind: crate::document_graph::DocumentNodeKind,
+    rationale: Option<crate::rationale::Rationale>,
+) -> Result<(), String> {
+    crate::document_graph::add_identified_node_with_rationale(
         &tab_graph_document_key(tab),
         id,
         parents,
         title,
         content,
         kind,
+        rationale,
     )
     .map(|_| ())
 }
@@ -2176,7 +2231,8 @@ fn record_graph_revision(
     title: &str,
     root_content: &str,
     content: &str,
-) {
+    rationale: crate::rationale::Rationale,
+) -> Result<(), String> {
     let root = ensure_graph_root(tab, root_content);
     let parents = if parents.is_empty() {
         vec![graph_head_id(tab, &root)]
@@ -2184,16 +2240,22 @@ fn record_graph_revision(
         parents
     };
     let id = format!("revision:{}:{}", tab.graph_session, uuid::Uuid::new_v4());
-    if let Err(error) = save_graph_node(
+    let result = save_graph_node_with_rationale(
         tab,
         &id,
         &parents,
         title,
         content,
         crate::document_graph::DocumentNodeKind::Revision,
-    ) {
-        eprintln!("[re-gestalt] editor: document graph revision: {error}");
+        Some(rationale),
+    );
+    if result.is_ok() {
+        // The buffer and its durable rationale now describe the same head.
+        // Until this succeeds, any earlier unrecorded edit remains visible to
+        // the rollback guard.
+        tab.graph_stale.set(false);
     }
+    result
 }
 
 /// The recovery cleanup: the tab's snapshot goes when the document is
@@ -2441,7 +2503,8 @@ fn land_opened(doc: &Rc<EditorDoc>, file: editor::OpenedFile) {
         }
         OpenTarget::InPlace => {
             if let Some(tab) = current_tab(doc) {
-                set_document(doc, &tab, Some(file.path), &file.content);
+                set_document(doc, &tab, Some(file.path), &file.content, false);
+                render_rationale(doc);
             }
         }
         OpenTarget::New => {
@@ -4041,6 +4104,7 @@ fn refresh_ai_controls(doc: &EditorDoc) {
     refresh_tournament_controls(doc);
     refresh_plan_busy_controls(doc);
     refresh_recipe_controls(doc);
+    refresh_rationale_controls(doc);
 }
 
 /// The source is a spanning selection when one exists, otherwise the whole
@@ -4464,12 +4528,20 @@ fn buffer_text(buffer: &gtk::TextBuffer) -> String {
 /// the signal cannot tell programmatic loads from typing); the explicit
 /// reset afterwards is what makes a LOAD clean (the load itself is the
 /// baseline).
-fn set_document(doc: &EditorDoc, tab: &Tab, path: Option<String>, content: &str) {
+fn set_document(
+    doc: &EditorDoc,
+    tab: &Tab,
+    path: Option<String>,
+    content: &str,
+    initial_load: bool,
+) {
     // The load gate: a load-over is a gate event — undo crosses
     // it back to the replaced text. applying keeps the buffer's
     // insert/delete signals from ALSO folding a burst snapshot.
     let before = buffer_text(&tab.buffer);
-    if before != content {
+    let content_changed = before != content;
+    let stale_before = tab.graph_stale.get();
+    if content_changed {
         tab.snapshots.borrow_mut().gate(before);
     }
     doc.applying.set(true);
@@ -4485,7 +4557,31 @@ fn set_document(doc: &EditorDoc, tab: &Tab, path: Option<String>, content: &str)
     *tab.path.borrow_mut() = path;
     tab.dirty.set(false);
     apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), false);
+    sync_graph_stale_after_load(tab);
+    if !initial_load && (stale_before || content_changed) {
+        // A replacement load is an unrecorded write too. Matching head text
+        // must not reopen rollback after an earlier edit or a prior stale
+        // load; only a fresh tab load can establish the persisted baseline.
+        tab.graph_stale.set(true);
+    }
     update_title(doc);
+}
+
+/// A loaded buffer is current only when the persisted head describes the
+/// same text. A missing graph is not an error: the first explicit revision
+/// will create it. A damaged graph fails closed instead of enabling rollback.
+fn sync_graph_stale_after_load(tab: &Tab) {
+    let content = buffer_text(&tab.buffer);
+    let stale = match crate::document_graph::load() {
+        Ok(store) => match store.graph(&tab_graph_document_key(tab)) {
+            None => false,
+            Some(graph) => graph
+                .latest_revision()
+                .is_none_or(|head| head.content != content),
+        },
+        Err(_) => true,
+    };
+    tab.graph_stale.set(stale);
 }
 
 /// Update title + tab label + dirty after a successful write.
@@ -4577,6 +4673,7 @@ fn present_save_as(doc: &Rc<EditorDoc>, content: String) {
                     }
                 }
                 mark_saved(&doc_for_result);
+                render_rationale(&doc_for_result);
             }
             Ok(None) => {} // the user stepped back — the document stays as it is
             Err(e) => present_error(&doc_for_result.window, "Could not save", &e),
@@ -4648,6 +4745,7 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         snapshots: RefCell::new(SnapshotStack::default()),
         id,
         graph_session: uuid::Uuid::new_v4().to_string(),
+        graph_stale: Cell::new(false),
         proposal: Rc::new(RefCell::new(None)),
         request_snapshot: Rc::new(RefCell::new(None)),
         request_generation: Cell::new(0),
@@ -4681,7 +4779,7 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
     // and an argument `borrow()` temporary lives across the whole call —
     // overlapping panics "RefCell already borrowed" (caught live 2026-12-16).
     let loaded_path = tab.path.borrow().clone();
-    set_document(doc, &tab, loaded_path, content);
+    set_document(doc, &tab, loaded_path, content, true);
     placeholder.set_visible(content.is_empty());
 
     // The tab's buffer (the old single-document changed handler, per tab
@@ -4717,6 +4815,14 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
             clear_tournament(doc);
         }
         if !doc.applying.get() {
+            // Any edit outside a recorded graph write makes the current
+            // head unsuitable for rollback, even if a later undo restores
+            // the same text. Keep the ledger inspection available, but
+            // close the destructive action until a new revision is recorded.
+            tab_for_changed.graph_stale.set(true);
+            if current_tab(doc).is_some_and(|current| current.id == tab_for_changed.id) {
+                doc.rationale_ui.rollback.set_sensitive(false);
+            }
             // UX-F3: the edit abandons THIS tab's pending proposal
             // (UX-07: the turn records as never answered — not a
             // reject). The staleness rule is per document: this
@@ -4862,6 +4968,7 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
     );
     render_inspector_for_tab(doc, Some(&tab));
     render_variant_ui(doc);
+    render_rationale(doc);
     tab
 }
 
@@ -4928,6 +5035,10 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
     if was_current {
         clear_turn_detail(doc);
         render_thread_list(doc);
+        // The switch-page signal can run before the tabs vector is updated.
+        // Re-render after both structures changed so the Ledger cannot retain
+        // the closed tab's rows or rollback controls.
+        render_rationale(doc);
     }
     // `remove_page` can emit `switch-page` before the tabs vector is
     // updated. Re-read the surviving CURRENT tab after both structures have
@@ -6208,14 +6319,31 @@ fn insert_stash_at_caret(doc: &Rc<EditorDoc>, tab_id: u64, entry_id: u64) {
     let mut caret = tab.buffer.iter_at_offset(tab.buffer.cursor_position());
     tab.buffer.insert(&mut caret, &insertion);
     tab.buffer.place_cursor(&caret);
-    record_graph_revision(
+    let after = buffer_text(&tab.buffer);
+    tab.graph_stale.set(true);
+    let rationale = crate::rationale::Rationale::new(
+        format!("stash:{}:{}", tab.graph_session, entry_id),
+        crate::rationale::RationaleSource::StashedFragment,
+        "Insert stashed fragment",
+        crate::rationale::RationaleDecision::Inserted,
+        Vec::new(),
+        document.clone(),
+        after.clone(),
+    );
+    if let Err(error) = record_graph_revision(
         &tab,
         Vec::new(),
         "Stashed fragment",
         &document,
-        &buffer_text(&tab.buffer),
-    );
+        &after,
+        rationale,
+    ) {
+        set_variant_status(doc, &error, true);
+        render_rationale(doc);
+        return;
+    }
     set_variant_status(doc, "Inserted at caret", false);
+    render_rationale_after_write(doc);
 }
 
 /// Build the AW-11 read-only pre-send inspector. The toggle lives in the AI
@@ -7571,42 +7699,48 @@ fn append_contract_report(parent: &gtk::Box, report: &contracts::ContractReport)
         parent.append(&budget_label);
     }
     for result in contract_report_rows(report) {
-        let status_msgid = match result.status {
-            RuleStatus::Passed => i18n::msgid("Passed"),
-            RuleStatus::Violated => i18n::msgid("Violated"),
-            RuleStatus::IntentNotVerified => i18n::msgid("Intent \u{2014} not verified"),
-        };
-        let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let rule_label = gtk::Label::new(None);
-        i18n::label(&rule_label, &result.label);
-        rule_label.set_xalign(0.0);
-        rule_label.set_hexpand(true);
-        rule_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        rule_label.set_selectable(true);
-        head.append(&rule_label);
-        let status_label = gtk::Label::new(None);
-        i18n::label(&status_label, status_msgid);
-        status_label.add_css_class(match result.status {
-            RuleStatus::Passed => "success",
-            RuleStatus::Violated => "error",
-            RuleStatus::IntentNotVerified => "dim-label",
-        });
-        head.append(&status_label);
-        row.append(&head);
-        let detail_label = gtk::Label::new(None);
-        let args: Vec<(String, String)> = result
-            .detail_args
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        i18n::label_fmt(&detail_label, &result.detail, args);
-        detail_label.set_xalign(0.0);
-        detail_label.set_wrap(true);
-        detail_label.set_selectable(true);
-        row.append(&detail_label);
-        parent.append(&row);
+        append_rule_result(parent, result);
     }
+}
+
+/// Render one persisted rule without turning its status into a new validation
+/// claim. The ledger uses this same row for recorded contract results.
+fn append_rule_result(parent: &gtk::Box, result: &contracts::RuleResult) {
+    let status_msgid = match result.status {
+        RuleStatus::Passed => i18n::msgid("Passed"),
+        RuleStatus::Violated => i18n::msgid("Violated"),
+        RuleStatus::IntentNotVerified => i18n::msgid("Intent \u{2014} not verified"),
+    };
+    let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let rule_label = gtk::Label::new(None);
+    i18n::label(&rule_label, &result.label);
+    rule_label.set_xalign(0.0);
+    rule_label.set_hexpand(true);
+    rule_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    rule_label.set_selectable(true);
+    head.append(&rule_label);
+    let status_label = gtk::Label::new(None);
+    i18n::label(&status_label, status_msgid);
+    status_label.add_css_class(match result.status {
+        RuleStatus::Passed => "success",
+        RuleStatus::Violated => "error",
+        RuleStatus::IntentNotVerified => "dim-label",
+    });
+    head.append(&status_label);
+    row.append(&head);
+    let detail_label = gtk::Label::new(None);
+    let args: Vec<(String, String)> = result
+        .detail_args
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    i18n::label_fmt(&detail_label, &result.detail, args);
+    detail_label.set_xalign(0.0);
+    detail_label.set_wrap(true);
+    detail_label.set_selectable(true);
+    row.append(&detail_label);
+    parent.append(&row);
 }
 
 fn review_decision_msgid(decision: ChangeDecision) -> &'static str {
@@ -8181,13 +8315,39 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
         "[re-gestalt] editor: proposal accepted ({} characters replaced)",
         pending.proposal.replacement.chars().count()
     );
-    record_graph_revision(
+    let after = buffer_text(&tab.buffer);
+    if after == root_content {
+        set_instruct_status(doc, "Approved changes produce no document change", false);
+        return;
+    }
+    tab.graph_stale.set(true);
+    let rationale = crate::rationale::Rationale::new(
+        pending.id.clone(),
+        crate::rationale::RationaleSource::Proposal,
+        pending.instruction.clone(),
+        crate::rationale::RationaleDecision::Accepted,
+        pending
+            .proposal
+            .contract_report
+            .as_ref()
+            .map(|report| report.rules.clone())
+            .unwrap_or_default(),
+        root_content.clone(),
+        after.clone(),
+    );
+    if let Err(error) = record_graph_revision(
         &tab,
         pending.graph_parents.clone(),
         &pending.instruction,
         &root_content,
-        &buffer_text(&tab.buffer),
-    );
+        &after,
+        rationale,
+    ) {
+        set_instruct_status(doc, &error, true);
+        render_rationale(doc);
+    } else {
+        render_rationale_after_write(doc);
+    }
     drop_proposal(doc, &tab, Outcome::Accepted);
 }
 
@@ -8266,13 +8426,49 @@ fn apply_approved_proposal(doc: &Rc<EditorDoc>) {
     if let Some(true) = recipe_selection {
         restore_recipe_selection(&tab, pending.start, &approved, true);
     }
-    record_graph_revision(
+    let after = buffer_text(&tab.buffer);
+    tab.graph_stale.set(true);
+    let rules = if partial {
+        applied
+            .as_ref()
+            .and_then(|proposal| proposal.contract_report.as_ref())
+            .map(|report| report.rules.clone())
+            .unwrap_or_default()
+    } else {
+        pending
+            .proposal
+            .contract_report
+            .as_ref()
+            .map(|report| report.rules.clone())
+            .unwrap_or_default()
+    };
+    let decision = if partial {
+        crate::rationale::RationaleDecision::PartiallyAccepted
+    } else {
+        crate::rationale::RationaleDecision::Accepted
+    };
+    let rationale = crate::rationale::Rationale::new(
+        pending.id.clone(),
+        crate::rationale::RationaleSource::Proposal,
+        pending.instruction.clone(),
+        decision,
+        rules,
+        root_content.clone(),
+        after.clone(),
+    );
+    if let Err(error) = record_graph_revision(
         &tab,
         pending.graph_parents.clone(),
         &pending.instruction,
         &root_content,
-        &buffer_text(&tab.buffer),
-    );
+        &after,
+        rationale,
+    ) {
+        set_instruct_status(doc, &error, true);
+        render_rationale(doc);
+    } else {
+        render_rationale_after_write(doc);
+    }
     if partial {
         drop_proposal_with_applied(doc, &tab, Outcome::PartiallyAccepted, applied);
     } else {
@@ -8575,6 +8771,644 @@ fn chat_context(selection: Option<(&str, &str, &str)>, document: &str) -> String
 /// close_response) never does.
 fn clear_history_confirmed(response: &str) -> bool {
     response == "clear"
+}
+
+fn set_rationale_status(doc: &EditorDoc, msgid: &str, error: bool) {
+    let status = &doc.rationale_ui.status;
+    i18n::label(status, msgid);
+    status.set_visible(true);
+    if error {
+        status.add_css_class("error");
+    } else {
+        status.remove_css_class("error");
+    }
+}
+
+fn clear_rationale_status(doc: &EditorDoc) {
+    let status = &doc.rationale_ui.status;
+    status.set_text("");
+    status.set_visible(false);
+    status.remove_css_class("error");
+}
+
+fn set_rationale_error(doc: &EditorDoc, error: &str) {
+    let status = &doc.rationale_ui.status;
+    status.set_text(error);
+    status.add_css_class("error");
+    status.set_visible(true);
+}
+
+fn append_rationale_source(label: &gtk::Label, source: crate::rationale::RationaleSource) {
+    use crate::rationale::RationaleSource;
+    match source {
+        RationaleSource::Proposal => i18n::label(label, "AI proposal"),
+        RationaleSource::Plan => i18n::label(label, "Plan"),
+        RationaleSource::StashedFragment => i18n::label(label, "Stashed fragment"),
+        RationaleSource::ConversationAnswer => i18n::label(label, "Conversation answer"),
+        RationaleSource::Rollback => i18n::label(label, "Rollback"),
+    }
+}
+
+fn append_rationale_decision(label: &gtk::Label, decision: crate::rationale::RationaleDecision) {
+    use crate::rationale::RationaleDecision;
+    match decision {
+        RationaleDecision::Accepted => i18n::label(label, "Accepted"),
+        RationaleDecision::PartiallyAccepted => i18n::label(label, "Partially accepted"),
+        RationaleDecision::PlanApplied => i18n::label(label, "Plan applied"),
+        RationaleDecision::Inserted => i18n::label(label, "Inserted"),
+        RationaleDecision::Rollback => i18n::label(label, "Rollback"),
+    }
+}
+
+fn append_rationale_value(parent: &gtk::Box, heading_msgid: &str, value: &str) {
+    let heading = gtk::Label::new(None);
+    i18n::label(&heading, heading_msgid);
+    heading.set_xalign(0.0);
+    heading.add_css_class("dim-label");
+    parent.append(&heading);
+    let value = gtk::Label::new(Some(value));
+    value.set_xalign(0.0);
+    value.set_wrap(true);
+    value.set_selectable(true);
+    parent.append(&value);
+}
+
+fn append_readonly_rationale_text(parent: &gtk::Box, heading_msgid: &str, text: &str) {
+    let heading = gtk::Label::new(None);
+    i18n::label(&heading, heading_msgid);
+    heading.set_xalign(0.0);
+    heading.add_css_class("dim-label");
+    parent.append(&heading);
+    let view = gtk::TextView::new();
+    view.buffer().set_text(text);
+    view.set_editable(false);
+    view.set_cursor_visible(false);
+    view.set_wrap_mode(gtk::WrapMode::WordChar);
+    view.set_top_margin(4);
+    view.set_bottom_margin(4);
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_max_content_height(140);
+    scroller.set_propagate_natural_height(true);
+    scroller.set_child(Some(&view));
+    parent.append(&scroller);
+}
+
+/// The AW-B11 ledger is a read-only inspection surface. Its two actions are
+/// deliberately separate: prefill never sends a request, and rollback never
+/// rewrites an existing graph node.
+fn build_rationale_ui(doc: &Rc<EditorDoc>) {
+    let ui = &doc.rationale_ui;
+    i18n::toggle(&ui.toggle, "Ledger");
+    i18n::tooltip(&ui.toggle, "Inspect why document revisions were made");
+    ui.section.set_margin_start(12);
+    ui.section.set_margin_end(12);
+    ui.section.set_margin_bottom(8);
+    ui.section.set_visible(false);
+
+    let heading = gtk::Label::new(None);
+    i18n::label(&heading, "Rationale ledger");
+    heading.set_xalign(0.0);
+    heading.add_css_class("heading");
+    ui.section.append(&heading);
+
+    let caveat = gtk::Label::new(None);
+    let caveat_msgid = i18n::msgid("Model explanation — not verified reasoning");
+    debug_assert_eq!(caveat_msgid, crate::rationale::MODEL_EXPLANATION_CAVEAT);
+    i18n::label(&caveat, caveat_msgid);
+    caveat.set_xalign(0.0);
+    caveat.set_wrap(true);
+    caveat.add_css_class("dim-label");
+    ui.section.append(&caveat);
+
+    let coverage = gtk::Label::new(None);
+    i18n::label(
+        &coverage,
+        "Only recorded revision actions appear here; manual edits, search/replace, undo/redo, and document loads are not assigned a rationale",
+    );
+    coverage.set_xalign(0.0);
+    coverage.set_wrap(true);
+    coverage.add_css_class("dim-label");
+    ui.section.append(&coverage);
+
+    i18n::label(
+        &ui.empty,
+        "No revision rationale has been recorded for this document.",
+    );
+    ui.empty.set_xalign(0.0);
+    ui.empty.set_wrap(true);
+    ui.empty.add_css_class("dim-label");
+    ui.section.append(&ui.empty);
+
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_max_content_height(180);
+    scroller.set_min_content_height(36);
+    scroller.set_propagate_natural_height(true);
+    scroller.set_child(Some(&ui.list));
+    ui.section.append(&scroller);
+
+    ui.detail.set_visible(false);
+    ui.section.append(&ui.detail);
+
+    i18n::placeholder(&ui.context, "Additional context for the revision\u{2026}");
+    i18n::tooltip(
+        &ui.context,
+        "Only this new context is appended to the prefill; no request is sent automatically",
+    );
+    ui.controls.append(&ui.context);
+    i18n::placeholder(&ui.rollback_reason, "Reason for rollback\u{2026}");
+    i18n::tooltip(
+        &ui.rollback_reason,
+        "Required user instruction for an append-only rollback",
+    );
+    ui.controls.append(&ui.rollback_reason);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    i18n::button(&ui.revise, "Reuse instruction");
+    i18n::tooltip(
+        &ui.revise,
+        "Prefill Propose and Plan without sending a request",
+    );
+    actions.append(&ui.revise);
+    i18n::button(&ui.rollback, "Rollback revision");
+    i18n::tooltip(
+        &ui.rollback,
+        "Append a new revision restoring the target's before snapshot",
+    );
+    actions.append(&ui.rollback);
+    ui.controls.append(&actions);
+
+    ui.status.set_xalign(0.0);
+    ui.status.set_wrap(true);
+    ui.status.add_css_class("dim-label");
+    ui.status.set_visible(false);
+    ui.controls.append(&ui.status);
+    ui.controls.set_visible(false);
+    ui.section.append(&ui.controls);
+
+    let doc_for_toggle = doc.clone();
+    ui.toggle.connect_toggled(move |toggle| {
+        let active = toggle.is_active();
+        doc_for_toggle.rationale_ui.section.set_visible(active);
+        if active {
+            reveal_panel(&doc_for_toggle);
+            render_rationale(&doc_for_toggle);
+        }
+    });
+}
+
+fn render_rationale(doc: &Rc<EditorDoc>) {
+    let tab = current_tab(doc);
+    render_rationale_for_tab(doc, tab.as_deref());
+}
+
+fn render_rationale_after_write(doc: &Rc<EditorDoc>) {
+    *doc.rationale_ui.selected.borrow_mut() = None;
+    render_rationale(doc);
+}
+
+fn render_rationale_for_tab(doc: &Rc<EditorDoc>, tab: Option<&Tab>) {
+    let ui = &doc.rationale_ui;
+    while let Some(old) = ui.list.first_child() {
+        ui.list.remove(&old);
+    }
+    while let Some(old) = ui.detail.first_child() {
+        ui.detail.remove(&old);
+    }
+    ui.detail.set_visible(false);
+    ui.controls.set_visible(false);
+    // Every early return (no tab, a damaged graph, or a missing selection)
+    // must fail closed rather than retain the previous tab's button state.
+    ui.revise.set_sensitive(false);
+    ui.rollback.set_sensitive(false);
+
+    let Some(tab) = tab else {
+        *ui.selected.borrow_mut() = None;
+        ui.empty.set_visible(true);
+        clear_rationale_status(doc);
+        return;
+    };
+
+    let nodes = match crate::document_graph::load() {
+        Ok(store) => store
+            .graph(&tab_graph_document_key(tab))
+            .map(|graph| {
+                graph
+                    .nodes
+                    .iter()
+                    .rev()
+                    .filter(|node| {
+                        node.kind == crate::document_graph::DocumentNodeKind::Revision
+                            && (!node.parents.is_empty() || node.rationale.is_some())
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+        Err(error) => {
+            ui.empty.set_visible(true);
+            set_rationale_error(doc, &error);
+            *ui.selected.borrow_mut() = None;
+            return;
+        }
+    };
+    ui.empty.set_visible(nodes.is_empty());
+
+    let previous = ui.selected.borrow().clone();
+    if previous
+        .as_ref()
+        .is_some_and(|(tab_id, _)| *tab_id != tab.id)
+    {
+        ui.context.set_text("");
+        ui.rollback_reason.set_text("");
+        clear_rationale_status(doc);
+    }
+    let selected = previous
+        .as_ref()
+        .filter(|(tab_id, node_id)| {
+            *tab_id == tab.id && nodes.iter().any(|node| &node.id == node_id)
+        })
+        .cloned()
+        .or_else(|| nodes.first().map(|node| (tab.id, node.id.clone())));
+    *ui.selected.borrow_mut() = selected.clone();
+
+    for node in &nodes {
+        ui.list.append(&rationale_row(doc, tab.id, node));
+    }
+    if let Some((_, node_id)) = selected
+        && let Some(node) = nodes.iter().find(|node| node.id == node_id)
+    {
+        render_rationale_detail(doc, tab, node);
+    }
+    refresh_rationale_controls(doc);
+}
+
+fn rationale_row(
+    doc: &Rc<EditorDoc>,
+    tab_id: u64,
+    node: &crate::document_graph::DocumentNode,
+) -> gtk::Button {
+    let row = gtk::Button::new();
+    row.add_css_class("flat");
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let title = gtk::Label::new(Some(&node.title));
+    title.set_xalign(0.0);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title.set_selectable(true);
+    content.append(&title);
+    if let Some(rationale) = &node.rationale {
+        let meta = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let source = gtk::Label::new(None);
+        append_rationale_source(&source, rationale.source);
+        source.add_css_class("dim-label");
+        meta.append(&source);
+        let decision = gtk::Label::new(None);
+        append_rationale_decision(&decision, rationale.decision);
+        decision.add_css_class("dim-label");
+        meta.append(&decision);
+        content.append(&meta);
+    }
+    row.set_child(Some(&content));
+    let node_id = node.id.clone();
+    let doc_for_click = doc.clone();
+    row.connect_clicked(move |_| {
+        select_rationale(&doc_for_click, tab_id, node_id.clone());
+    });
+    row
+}
+
+fn select_rationale(doc: &Rc<EditorDoc>, tab_id: u64, node_id: String) {
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    if tab.id != tab_id {
+        return;
+    }
+    *doc.rationale_ui.selected.borrow_mut() = Some((tab_id, node_id));
+    doc.rationale_ui.context.set_text("");
+    doc.rationale_ui.rollback_reason.set_text("");
+    clear_rationale_status(doc);
+    render_rationale_for_tab(doc, Some(&tab));
+}
+
+fn render_rationale_detail(
+    doc: &Rc<EditorDoc>,
+    _tab: &Tab,
+    node: &crate::document_graph::DocumentNode,
+) {
+    let ui = &doc.rationale_ui;
+    while let Some(old) = ui.detail.first_child() {
+        ui.detail.remove(&old);
+    }
+    let Some(rationale) = node.rationale.clone() else {
+        let missing = gtk::Label::new(None);
+        i18n::label(&missing, "No rationale was recorded for this revision.");
+        missing.set_xalign(0.0);
+        missing.set_wrap(true);
+        missing.add_css_class("dim-label");
+        ui.detail.append(&missing);
+        ui.detail.set_visible(true);
+        return;
+    };
+
+    let source_heading = gtk::Label::new(None);
+    i18n::label(&source_heading, "Source");
+    source_heading.set_xalign(0.0);
+    source_heading.add_css_class("dim-label");
+    ui.detail.append(&source_heading);
+    let source = gtk::Label::new(None);
+    append_rationale_source(&source, rationale.source);
+    source.set_xalign(0.0);
+    source.set_selectable(true);
+    ui.detail.append(&source);
+    append_rationale_value(&ui.detail, "Source id", &rationale.source_id);
+    append_rationale_value(&ui.detail, "Instruction", &rationale.instruction);
+
+    let decision_heading = gtk::Label::new(None);
+    i18n::label(&decision_heading, "Decision");
+    decision_heading.set_xalign(0.0);
+    decision_heading.add_css_class("dim-label");
+    ui.detail.append(&decision_heading);
+    let decision = gtk::Label::new(None);
+    append_rationale_decision(&decision, rationale.decision);
+    decision.set_xalign(0.0);
+    decision.set_selectable(true);
+    ui.detail.append(&decision);
+
+    let rules_heading = gtk::Label::new(None);
+    let rollback = rationale.source == crate::rationale::RationaleSource::Rollback;
+    let rules_msgid = if rollback {
+        i18n::msgid("Rule results recorded for the target revision")
+    } else {
+        i18n::msgid("Recorded rule results")
+    };
+    i18n::label(&rules_heading, rules_msgid);
+    rules_heading.set_xalign(0.0);
+    rules_heading.add_css_class("heading");
+    ui.detail.append(&rules_heading);
+    if rollback {
+        let note = gtk::Label::new(None);
+        i18n::label(
+            &note,
+            "These results belong to the target revision, not new rollback validation",
+        );
+        note.set_xalign(0.0);
+        note.set_wrap(true);
+        note.add_css_class("dim-label");
+        ui.detail.append(&note);
+    }
+    if rationale.rules.is_empty() {
+        let none = gtk::Label::new(None);
+        i18n::label(&none, "No rule results were recorded.");
+        none.set_xalign(0.0);
+        none.set_wrap(true);
+        none.add_css_class("dim-label");
+        ui.detail.append(&none);
+    } else {
+        for result in &rationale.rules {
+            append_rule_result(&ui.detail, result);
+        }
+    }
+
+    if let Some(explanation) = rationale.model_explanation {
+        append_readonly_rationale_text(&ui.detail, "Model explanation", &explanation);
+    } else {
+        let none = gtk::Label::new(None);
+        i18n::label(&none, "No model explanation was recorded.");
+        none.set_xalign(0.0);
+        none.set_wrap(true);
+        none.add_css_class("dim-label");
+        ui.detail.append(&none);
+    }
+    append_readonly_rationale_text(&ui.detail, "Before", &rationale.before);
+    append_readonly_rationale_text(&ui.detail, "After", &rationale.after);
+    ui.detail.set_visible(true);
+    ui.controls.set_visible(true);
+}
+
+fn refresh_rationale_controls(doc: &EditorDoc) {
+    let ui = &doc.rationale_ui;
+    let selected = ui.selected.borrow().clone();
+    let Some((tab_id, node_id)) = selected else {
+        ui.revise.set_sensitive(false);
+        ui.rollback.set_sensitive(false);
+        return;
+    };
+    let Some(tab) = tab_by_id(doc, tab_id) else {
+        ui.revise.set_sensitive(false);
+        ui.rollback.set_sensitive(false);
+        return;
+    };
+    if editor_ai_busy(doc) {
+        ui.revise.set_sensitive(false);
+        ui.rollback.set_sensitive(false);
+        return;
+    }
+    let Ok(store) = crate::document_graph::load() else {
+        ui.revise.set_sensitive(false);
+        ui.rollback.set_sensitive(false);
+        return;
+    };
+    let Some(graph) = store.graph(&tab_graph_document_key(&tab)) else {
+        ui.revise.set_sensitive(false);
+        ui.rollback.set_sensitive(false);
+        return;
+    };
+    let Some(node) = graph.node(&node_id) else {
+        ui.revise.set_sensitive(false);
+        ui.rollback.set_sensitive(false);
+        return;
+    };
+    let Some(rationale) = node.rationale.as_ref() else {
+        ui.revise.set_sensitive(false);
+        ui.rollback.set_sensitive(false);
+        return;
+    };
+    ui.revise.set_sensitive(true);
+    let current_buffer = buffer_text(&tab.buffer);
+    ui.rollback.set_sensitive(
+        !tab.graph_stale.get()
+            && graph
+                .latest_revision()
+                .is_some_and(|head| head.id == node.id)
+            && node.content == rationale.after
+            && current_buffer == rationale.after
+            && rationale.before != rationale.after,
+    );
+}
+
+fn prefill_rationale_revision(doc: &Rc<EditorDoc>) {
+    if editor_ai_busy(doc) {
+        return;
+    }
+    let Some((tab_id, node_id)) = doc.rationale_ui.selected.borrow().clone() else {
+        return;
+    };
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    if tab.id != tab_id {
+        return;
+    }
+    let Ok(store) = crate::document_graph::load() else {
+        return;
+    };
+    let Some(rationale) = store
+        .graph(&tab_graph_document_key(&tab))
+        .and_then(|graph| graph.node(&node_id))
+        .and_then(|node| node.rationale.clone())
+    else {
+        return;
+    };
+    let prefill = crate::rationale::revision_prefill(
+        &rationale.instruction,
+        &doc.rationale_ui.context.text(),
+    );
+    // Both existing surfaces receive the same explicit prefill. The user
+    // still chooses Propose or Plan; this action never starts a round.
+    doc.instruct_entry.set_text(&prefill);
+    doc.plan_input.set_text(&prefill);
+    if doc.plan_mode.get() {
+        doc.plan_bar.set_visible(true);
+        reveal_panel(doc);
+        doc.plan_input.grab_focus();
+    } else {
+        doc.instruct_bar.set_visible(true);
+        refresh_intent_menu_state(doc, current_has_selection(doc));
+        reveal_panel(doc);
+        doc.instruct_entry.grab_focus();
+    }
+    set_rationale_status(
+        doc,
+        "Prefilled revision — choose Propose or Plan; nothing was sent",
+        false,
+    );
+}
+
+/// Rollback is an explicit, append-only document write. The pure plan checks
+/// the live buffer and graph; the graph transaction checks the head again
+/// under its lock before the new node is saved.
+fn rollback_rationale_revision(doc: &Rc<EditorDoc>) {
+    if editor_ai_busy(doc) {
+        set_rationale_status(doc, "Another editor flow is active", true);
+        return;
+    }
+    let Some((tab_id, node_id)) = doc.rationale_ui.selected.borrow().clone() else {
+        return;
+    };
+    let Some(tab) = current_tab(doc) else {
+        return;
+    };
+    if tab.id != tab_id {
+        set_rationale_status(doc, "The selected document is no longer current", true);
+        return;
+    }
+    if tab.graph_stale.get() {
+        set_rationale_status(
+            doc,
+            "The document has unrecorded edits; rollback is unavailable",
+            true,
+        );
+        return;
+    }
+    let instruction = doc.rationale_ui.rollback_reason.text().to_string();
+    let current = buffer_text(&tab.buffer);
+    let graph = match crate::document_graph::load() {
+        Ok(store) => store,
+        Err(error) => {
+            set_rationale_error(doc, &error);
+            return;
+        }
+    };
+    let Some(graph_ref) = graph.graph(&tab_graph_document_key(&tab)) else {
+        set_rationale_status(doc, "The document has no revision history", true);
+        return;
+    };
+    let plan = match crate::rationale::plan_rollback(graph_ref, &node_id, &current, &instruction) {
+        Ok(plan) => plan,
+        Err(error) => {
+            set_rationale_error(doc, &error);
+            return;
+        }
+    };
+    if plan.content == current {
+        set_rationale_status(doc, "Rollback would not change the document", true);
+        return;
+    }
+
+    let target_id = plan.target_id.clone();
+    let content = plan.content.clone();
+    let rationale = plan.rationale.clone();
+    let node_id = format!("revision:{}:{}", tab.graph_session, uuid::Uuid::new_v4());
+    let was_dirty = tab.dirty.get();
+    let graph_stale_before = tab.graph_stale.get();
+    let snapshots_before = {
+        let snapshots = tab.snapshots.borrow();
+        (snapshots.undo.clone(), snapshots.redo.clone())
+    };
+
+    doc.applying.set(true);
+    tab.snapshots.borrow_mut().gate(current.clone());
+    tab.buffer.set_text(&content);
+    tab.graph_stale.set(true);
+    let written = buffer_text(&tab.buffer);
+    let appended = if written == content && written != current {
+        crate::document_graph::append_rollback_node(
+            &tab_graph_document_key(&tab),
+            &target_id,
+            &node_id,
+            "Rollback revision",
+            &content,
+            rationale,
+        )
+    } else {
+        Err("The rollback buffer write did not produce the planned text".to_string())
+    };
+    doc.applying.set(false);
+
+    match appended {
+        Ok(_) => {
+            // `applying` suppresses the changed handler's stale-state cleanup;
+            // perform that cleanup explicitly after the real write.
+            if tab.proposal.borrow().is_some() {
+                drop_proposal(doc, &tab, Outcome::Unanswered);
+            }
+            if !doc.plan_edits.borrow().is_empty() {
+                doc.plan_edits.borrow_mut().clear();
+                render_plan(doc);
+            }
+            tab.graph_stale.set(false);
+            tab.dirty.set(true);
+            apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), true);
+            update_title(doc);
+            refresh_undo_ui(doc);
+            doc.rationale_ui.rollback_reason.set_text("");
+            render_rationale_after_write(doc);
+            set_rationale_status(doc, "Rollback recorded as a new revision", false);
+        }
+        Err(error) => {
+            // Do not leave a document write without its rationale. Restore the
+            // exact pre-rollback buffer and snapshot stack, then report the
+            // graph failure instead of claiming a successful rollback.
+            if written != current {
+                doc.applying.set(true);
+                tab.buffer.set_text(&current);
+                doc.applying.set(false);
+            }
+            *tab.snapshots.borrow_mut() = SnapshotStack {
+                undo: snapshots_before.0,
+                redo: snapshots_before.1,
+            };
+            tab.graph_stale.set(graph_stale_before);
+            tab.dirty.set(was_dirty);
+            apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), was_dirty);
+            update_title(doc);
+            refresh_undo_ui(doc);
+            render_rationale(doc);
+            set_rationale_error(doc, &format!("Rollback was not recorded: {error}"));
+        }
+    }
 }
 
 /// The thread section's scaffolding (UX-08): the title row (+ Clear
@@ -8924,6 +9758,7 @@ fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn, tab_id: u64) {
             let text_for_insert = doc.thread_answer_text.clone();
             let status_for_insert = status.clone();
             let doc_for_insert = doc.clone();
+            let answer_instruction = turn.instruction.clone();
             insert.connect_clicked(move |_| {
                 let Some(tab) = current_tab(&doc_for_insert) else {
                     return;
@@ -8954,9 +9789,44 @@ fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn, tab_id: u64) {
                         (TYPING_BURST_MS + 10) as u64,
                     ))
                     .unwrap_or_else(std::time::Instant::now);
+                let document = buffer_text(&tab.buffer);
                 let mut caret = tab.buffer.iter_at_offset(tab.buffer.cursor_position());
                 tab.buffer.insert(&mut caret, &answer);
                 tab.buffer.place_cursor(&caret);
+                let after = buffer_text(&tab.buffer);
+                tab.graph_stale.set(true);
+                let rationale = crate::rationale::Rationale::new(
+                    format!(
+                        "answer:{}:{}:{}",
+                        tab.graph_session,
+                        tab.id,
+                        uuid::Uuid::new_v4()
+                    ),
+                    crate::rationale::RationaleSource::ConversationAnswer,
+                    if answer_instruction.trim().is_empty() {
+                        "Insert answer at caret".to_string()
+                    } else {
+                        answer_instruction.clone()
+                    },
+                    crate::rationale::RationaleDecision::Inserted,
+                    Vec::new(),
+                    document.clone(),
+                    after.clone(),
+                );
+                if let Err(error) = record_graph_revision(
+                    &tab,
+                    Vec::new(),
+                    "Inserted answer",
+                    &document,
+                    &after,
+                    rationale,
+                ) {
+                    i18n::label(&status_for_insert, &error);
+                    status_for_insert.add_css_class("error");
+                    status_for_insert.set_visible(true);
+                    render_rationale(&doc_for_insert);
+                    return;
+                }
                 i18n::label(&status_for_insert, "Inserted at caret");
                 status_for_insert.remove_css_class("error");
                 status_for_insert.set_visible(true);
@@ -8964,6 +9834,7 @@ fn show_turn_detail(doc: &Rc<EditorDoc>, turn: &history::Turn, tab_id: u64) {
                     "[re-gestalt] editor: answer inserted at caret ({} characters)",
                     answer.chars().count()
                 );
+                render_rationale_after_write(&doc_for_insert);
             });
         }
         Some(history::ResultShape::Error) => {
@@ -9016,19 +9887,58 @@ fn write_document_text(doc: &EditorDoc, text: &str) -> bool {
     if editor_ai_busy(doc) {
         return false;
     }
-    doc.applying.set(true);
-    if let Some(tab) = current_tab(doc) {
-        // Every programmatic apply is a gate event: undo crosses it.
-        tab.snapshots.borrow_mut().gate(buffer_text(&tab.buffer));
-        tab.buffer.set_text(text);
+    let Some(tab) = current_tab(doc) else {
+        return false;
+    };
+    let before = buffer_text(&tab.buffer);
+    if before == text {
+        return false;
     }
+    doc.applying.set(true);
+    // Every programmatic apply is a gate event: undo crosses it.
+    tab.snapshots.borrow_mut().gate(before);
+    tab.buffer.set_text(text);
     doc.applying.set(false);
+    // The changed handler is deliberately suppressed for this programmatic
+    // write. Search/replace remains unrecorded; plan callers clear this flag
+    // only after their rationale has been appended successfully.
+    tab.graph_stale.set(true);
+    if current_tab(doc).is_some_and(|current| current.id == tab.id) {
+        doc.rationale_ui.rollback.set_sensitive(false);
+    }
     true
 }
 
-fn record_plan_revision(doc: &EditorDoc, root_content: &str, content: &str) {
+fn record_plan_revision(doc: &Rc<EditorDoc>, root_content: &str, content: &str) {
     if let Some(tab) = current_tab(doc) {
-        record_graph_revision(&tab, Vec::new(), "Plan edit", root_content, content);
+        let rationale = crate::rationale::Rationale::new(
+            format!(
+                "plan:{}:{}:{}",
+                tab.graph_session,
+                tab.id,
+                uuid::Uuid::new_v4()
+            ),
+            crate::rationale::RationaleSource::Plan,
+            doc.plan_input.text().to_string(),
+            crate::rationale::RationaleDecision::PlanApplied,
+            Vec::new(),
+            root_content,
+            content,
+        );
+        if let Err(error) = record_graph_revision(
+            &tab,
+            Vec::new(),
+            "Plan edit",
+            root_content,
+            content,
+            rationale,
+        ) {
+            eprintln!("[re-gestalt] editor: document graph plan revision: {error}");
+            set_rationale_error(doc, &error);
+            render_rationale(doc);
+        } else {
+            render_rationale_after_write(doc);
+        }
     }
 }
 
@@ -9111,6 +10021,10 @@ fn write_history_text(doc: &Rc<EditorDoc>, tab: &Tab, text: &str) {
     doc.applying.set(true);
     tab.buffer.set_text(text);
     doc.applying.set(false);
+    // Undo/redo are real buffer changes but do not carry a new user
+    // instruction. Never let them masquerade as a recorded graph head.
+    tab.graph_stale.set(true);
+    doc.rationale_ui.rollback.set_sensitive(false);
     // UX-F3: the programmatic text change abandons THIS tab's pending
     // proposal (UX-07: never answered, not a reject).
     if tab.proposal.borrow().is_some() {
@@ -9470,6 +10384,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             thread_detail: gtk::Box::new(gtk::Orientation::Vertical, 6),
             thread_answer_text: gtk::TextView::new(),
             variant_ui: VariantUi::new(),
+            rationale_ui: RationaleUi::new(),
             search_bar: gtk::Box::new(gtk::Orientation::Vertical, 4),
             search_entry: gtk::Entry::new(),
             replace_entry: gtk::Entry::new(),
@@ -9504,6 +10419,17 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         build_critique_ui(&doc);
         build_recipe_ui(&doc);
         build_variant_ui(&doc);
+        build_rationale_ui(&doc);
+        {
+            let doc_for_revise = doc.clone();
+            doc.rationale_ui
+                .revise
+                .connect_clicked(move |_| prefill_rationale_revision(&doc_for_revise));
+            let doc_for_rollback = doc.clone();
+            doc.rationale_ui
+                .rollback
+                .connect_clicked(move |_| rollback_rationale_revision(&doc_for_rollback));
+        }
 
         // The struct-built action buttons carry their translated,
         // registered labels right after construction.
@@ -10235,6 +11161,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         panel_header.append(&doc.context_ui.toggle);
         panel_header.append(&doc.critique_ui.toggle);
         panel_header.append(&doc.recipe_ui.toggle);
+        panel_header.append(&doc.rationale_ui.toggle);
         panel_header.append(&doc.inspector_toggle);
         panel.append(&panel_header);
         panel.append(&doc.inspector_panel);
@@ -10242,6 +11169,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
         panel.append(&doc.critique_ui.section);
         panel.append(&doc.recipe_ui.section);
         panel.append(&doc.variant_ui.section);
+        panel.append(&doc.rationale_ui.section);
         let intent_menu = build_instruct_bar(&doc);
         panel.append(&doc.instruct_bar);
         let (accept_button, reject_button) = build_diff_panel(&doc);
@@ -10333,6 +11261,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
                 // conversation (the lazy disk load — the re-entry after
                 // a restart re-offers the thread).
                 render_thread_list(&doc_n);
+                render_rationale(&doc_n);
             });
         }
 
@@ -11768,6 +12697,7 @@ pub fn open_editor(app: &gtk::Application, state: &EditorState) {
             // incoming document, never the outgoing tab's selection. Inside
             // switch-page `current_page()` still names the outgoing page.
             render_variant_ui_for_tab(doc, incoming_tab.as_deref());
+            render_rationale_for_tab(doc, incoming_tab.as_deref());
         });
 
         // The first tab: the window always shows at least one document
