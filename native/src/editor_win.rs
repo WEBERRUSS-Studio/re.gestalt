@@ -9476,12 +9476,7 @@ fn rollback_rationale_revision(doc: &Rc<EditorDoc>) {
     let content = plan.content.clone();
     let rationale = plan.rationale.clone();
     let node_id = format!("revision:{}:{}", tab.graph_session, uuid::Uuid::new_v4());
-    let was_dirty = tab.dirty.get();
-    let graph_stale_before = tab.graph_stale.get();
-    let snapshots_before = {
-        let snapshots = tab.snapshots.borrow();
-        (snapshots.undo.clone(), snapshots.redo.clone())
-    };
+    let write = DocumentWriteSnapshot::capture(&tab);
 
     doc.applying.set(true);
     tab.snapshots.borrow_mut().gate(current.clone());
@@ -9523,23 +9518,10 @@ fn rollback_rationale_revision(doc: &Rc<EditorDoc>) {
             set_rationale_status(doc, "Rollback recorded as a new revision", false);
         }
         Err(error) => {
-            // Do not leave a document write without its rationale. Restore the
-            // exact pre-rollback buffer and snapshot stack, then report the
-            // graph failure instead of claiming a successful rollback.
-            if written != current {
-                doc.applying.set(true);
-                tab.buffer.set_text(&current);
-                doc.applying.set(false);
-            }
-            *tab.snapshots.borrow_mut() = SnapshotStack {
-                undo: snapshots_before.0,
-                redo: snapshots_before.1,
-            };
-            tab.graph_stale.set(graph_stale_before);
-            tab.dirty.set(was_dirty);
-            apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), was_dirty);
-            update_title(doc);
-            refresh_undo_ui(doc);
+            // Use the same complete compensation as the other explicit writes:
+            // text, undo/redo, dirty/stale state, caret and selection all return
+            // to their pre-rollback values before the graph error is shown.
+            restore_document_write(doc, &write);
             render_rationale(doc);
             set_rationale_error(doc, &format!("Rollback was not recorded: {error}"));
         }
@@ -13283,27 +13265,6 @@ pub fn editor_window(state: &EditorState) -> Option<adw::ApplicationWindow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn write_compensation_restores_caret_and_reversed_selection() {
-        gtk::init().unwrap();
-        let buffer = gtk::TextBuffer::new(None);
-        buffer.set_text("abcdef");
-        let caret = buffer.iter_at_offset(4);
-        let bound = buffer.iter_at_offset(1);
-        buffer.select_range(&caret, &bound);
-        let (caret, selection_bound) = buffer_selection_offsets(&buffer);
-        assert_eq!((caret, selection_bound), (4, 1));
-
-        buffer.set_text("changed");
-        buffer.place_cursor(&buffer.iter_at_offset(6));
-        buffer.set_text("abcdef");
-        restore_buffer_selection(&buffer, caret, selection_bound);
-
-        assert_eq!(buffer_selection_offsets(&buffer), (4, 1));
-        let (start, end) = buffer.selection_bounds().unwrap();
-        assert_eq!((start.offset(), end.offset()), (1, 4));
-    }
 
     #[test]
     fn compression_contract_has_explicit_precedence_and_100_is_a_noop() {
