@@ -4675,6 +4675,18 @@ fn present_save_as(doc: &Rc<EditorDoc>, content: String) {
                         &new_graph_root,
                     ) {
                         eprintln!("[re-gestalt] editor: document graph key move failed: {error}");
+                        // The chooser has already written the new file, but the
+                        // tab must not adopt a destination graph that belongs
+                        // to another document. Keep the old identity and make
+                        // the unsaved state explicit instead of rendering the
+                        // destination ledger.
+                        tab.graph_stale.set(true);
+                        tab.dirty.set(true);
+                        apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), true);
+                        update_title(&doc_for_result);
+                        refresh_rationale_controls(&doc_for_result);
+                        present_error(&doc_for_result.window, "Could not save", &error);
+                        return;
                     }
                     *tab.path.borrow_mut() = Some(path);
                     if let Some(dir) = recovery::recovery_dir() {
@@ -8362,6 +8374,12 @@ fn accept_proposal(doc: &Rc<EditorDoc>) {
     );
     let after = buffer_text(&tab.buffer);
     if after == root_content {
+        // The splice and its recipe-source update are still a write attempt.
+        // Restore every piece of editor state before reporting the no-op;
+        // otherwise a replacement identical to the source leaves a false
+        // dirty marker, an extra undo entry, and advanced recipe state.
+        *doc.recipe_session.borrow_mut() = recipe_session_before;
+        restore_document_write(doc, &write);
         set_instruct_status(doc, "Approved changes produce no document change", false);
         return;
     }
@@ -9117,7 +9135,10 @@ fn render_rationale_for_tab(doc: &Rc<EditorDoc>, tab: Option<&Tab>) {
     {
         render_rationale_detail(doc, tab, node);
     }
-    refresh_rationale_controls(doc);
+    // switch-page still reports the outgoing page through current_page().
+    // Use the page resolved by the caller so the incoming tab's actions are
+    // evaluated against the incoming document identity.
+    refresh_rationale_controls_for_tab(doc, Some(tab));
 }
 
 fn rationale_row(
@@ -9273,6 +9294,11 @@ fn render_rationale_detail(
 }
 
 fn refresh_rationale_controls(doc: &EditorDoc) {
+    let tab = current_tab(doc);
+    refresh_rationale_controls_for_tab(doc, tab.as_deref());
+}
+
+fn refresh_rationale_controls_for_tab(doc: &EditorDoc, tab: Option<&Tab>) {
     let ui = &doc.rationale_ui;
     let selected = ui.selected.borrow().clone();
     let Some(RationaleSelection {
@@ -9285,12 +9311,12 @@ fn refresh_rationale_controls(doc: &EditorDoc) {
         ui.rollback.set_sensitive(false);
         return;
     };
-    let Some(tab) = current_tab(doc) else {
+    let Some(tab) = tab else {
         ui.revise.set_sensitive(false);
         ui.rollback.set_sensitive(false);
         return;
     };
-    if tab.id != tab_id || tab_graph_document_key(&tab) != document_key {
+    if tab.id != tab_id || tab_graph_document_key(tab) != document_key {
         ui.revise.set_sensitive(false);
         ui.rollback.set_sensitive(false);
         return;
@@ -10005,6 +10031,19 @@ fn show_transient_answer(doc: &Rc<EditorDoc>, turn: &history::Turn, target: &Tab
     doc.thread_detail.append(&add);
 }
 
+fn buffer_selection_offsets(buffer: &gtk::TextBuffer) -> (i32, i32) {
+    (
+        buffer.iter_at_mark(&buffer.get_insert()).offset(),
+        buffer.iter_at_mark(&buffer.selection_bound()).offset(),
+    )
+}
+
+fn restore_buffer_selection(buffer: &gtk::TextBuffer, caret: i32, selection_bound: i32) {
+    let caret = buffer.iter_at_offset(caret);
+    let selection_bound = buffer.iter_at_offset(selection_bound);
+    buffer.select_range(&caret, &selection_bound);
+}
+
 /// The exact pre-write state needed to compensate a failed explicit revision.
 /// The graph and GTK buffer are separate stores, so a failed persistence write
 /// must not leave an unrecorded buffer edit behind.
@@ -10016,11 +10055,16 @@ struct DocumentWriteSnapshot {
     graph_stale: bool,
     undo: Vec<String>,
     redo: Vec<String>,
+    /// GTK's insert and selection-bound marks are character offsets. Keeping
+    /// both preserves a reversed selection as well as a collapsed caret.
+    caret: i32,
+    selection_bound: i32,
 }
 
 impl DocumentWriteSnapshot {
     fn capture(tab: &Tab) -> Self {
         let snapshots = tab.snapshots.borrow();
+        let (caret, selection_bound) = buffer_selection_offsets(&tab.buffer);
         Self {
             tab_id: tab.id,
             document_key: tab_graph_document_key(tab),
@@ -10029,6 +10073,8 @@ impl DocumentWriteSnapshot {
             graph_stale: tab.graph_stale.get(),
             undo: snapshots.undo.clone(),
             redo: snapshots.redo.clone(),
+            caret,
+            selection_bound,
         }
     }
 }
@@ -10051,6 +10097,7 @@ fn restore_document_write(doc: &EditorDoc, snapshot: &DocumentWriteSnapshot) {
         undo: snapshot.undo.clone(),
         redo: snapshot.redo.clone(),
     };
+    restore_buffer_selection(&tab.buffer, snapshot.caret, snapshot.selection_bound);
     tab.graph_stale.set(snapshot.graph_stale);
     tab.dirty.set(snapshot.dirty);
     apply_tab_label(
@@ -13236,6 +13283,27 @@ pub fn editor_window(state: &EditorState) -> Option<adw::ApplicationWindow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_compensation_restores_caret_and_reversed_selection() {
+        gtk::init().unwrap();
+        let buffer = gtk::TextBuffer::new(None);
+        buffer.set_text("abcdef");
+        let caret = buffer.iter_at_offset(4);
+        let bound = buffer.iter_at_offset(1);
+        buffer.select_range(&caret, &bound);
+        let (caret, selection_bound) = buffer_selection_offsets(&buffer);
+        assert_eq!((caret, selection_bound), (4, 1));
+
+        buffer.set_text("changed");
+        buffer.place_cursor(&buffer.iter_at_offset(6));
+        buffer.set_text("abcdef");
+        restore_buffer_selection(&buffer, caret, selection_bound);
+
+        assert_eq!(buffer_selection_offsets(&buffer), (4, 1));
+        let (start, end) = buffer.selection_bounds().unwrap();
+        assert_eq!((start.offset(), end.offset()), (1, 4));
+    }
 
     #[test]
     fn compression_contract_has_explicit_precedence_and_100_is_a_noop() {

@@ -518,6 +518,11 @@ impl DocumentGraphStore {
             .iter()
             .position(|graph| graph.document_key == old_key)
         else {
+            if self.graph(new_key).is_some() {
+                return Err(format!(
+                    "Cannot move a missing source graph onto the existing destination {new_key}"
+                ));
+            }
             return Ok(());
         };
         if self.graph(new_key).is_some() {
@@ -727,7 +732,15 @@ pub fn move_graph(
     let path = graph_path().ok_or("No config dir resolvable")?;
     let _guard = graph_lock();
     let mut store = load_from(&path)?;
-    if old_key == new_key || store.graph(old_key).is_none() {
+    if old_key == new_key {
+        return Ok(());
+    }
+    if store.graph(old_key).is_none() {
+        if store.graph(new_key).is_some() {
+            return Err(format!(
+                "Cannot move a missing source graph onto the existing destination {new_key}"
+            ));
+        }
         return Ok(());
     }
     store.move_graph(old_key, new_key, old_root_id, new_root_id)?;
@@ -819,6 +832,20 @@ mod tests {
                 .move_graph("doc:other.md", &new_key, "other-root", &new_root_id)
                 .is_err()
         );
+
+        // A missing source must not silently adopt an existing destination's
+        // graph. Save-As treats that as an identity conflict, not a successful
+        // move, so the editor never renders or writes into the other document.
+        let mut missing_source = DocumentGraphStore {
+            graphs: vec![DocumentGraph::new(&new_key)],
+        };
+        assert!(
+            missing_source
+                .move_graph("doc:missing.md", &new_key, "missing-root", &new_root_id)
+                .is_err()
+        );
+        assert!(missing_source.graph(&new_key).is_some());
+        assert!(missing_source.graph("doc:missing.md").is_none());
     }
 
     #[test]
