@@ -5420,12 +5420,27 @@ fn render_tone_preview(doc: &EditorDoc) {
     }
 }
 
+/// A background tab may invalidate its own state, but only the CURRENT tab's
+/// change may repaint the shared preview (UX-14).
+fn should_repaint_preview_for_changed_tab(
+    invalidated: bool,
+    changed_tab_id: u64,
+    current_tab_id: Option<u64>,
+) -> bool {
+    invalidated && target_matches_current_id(changed_tab_id, current_tab_id)
+}
+
 fn invalidate_tone_for_document(doc: &EditorDoc, tab_id: u64) -> bool {
     let invalidated = doc
         .tone_preview_state
         .borrow_mut()
         .invalidate_detected_for_source(tab_id);
-    if invalidated && let Some(ui) = doc.tone_preview_ui.borrow().clone() {
+    if should_repaint_preview_for_changed_tab(
+        invalidated,
+        tab_id,
+        current_tab(doc).map(|tab| tab.id),
+    ) && let Some(ui) = doc.tone_preview_ui.borrow().clone()
+    {
         ui.explanation.set_text("");
         i18n::label(&ui.status, "The tone preview changed — estimate discarded");
         ui.render();
@@ -12214,12 +12229,20 @@ mod tests {
     }
 
     #[test]
-    fn result_target_requires_the_same_current_tab_identity() {
+    fn tab_identity_scopes_result_landing_and_preview_repaint() {
         assert!(target_matches_current_id(22, Some(22)));
         // A different tab at the old index is not the source document.
         assert!(!target_matches_current_id(22, Some(33)));
         // Close-before-result: no current source tab means no landing.
         assert!(!target_matches_current_id(22, None));
+
+        // UX-14: invalidating a background tab's state must not repaint the
+        // current tab's tone preview. The current tab still repaints, and an
+        // unchanged state remains a no-op.
+        assert!(should_repaint_preview_for_changed_tab(true, 22, Some(22)));
+        assert!(!should_repaint_preview_for_changed_tab(true, 22, Some(33)));
+        assert!(!should_repaint_preview_for_changed_tab(true, 22, None));
+        assert!(!should_repaint_preview_for_changed_tab(false, 22, Some(22)));
     }
 
     #[test]
