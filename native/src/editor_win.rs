@@ -4905,9 +4905,9 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
 }
 
 /// Tear a tab down (after its dirty guard ran): notebook page and tabs
-/// list in lockstep, the window-level AI state dropped (it belonged to
-/// closed text), and a fresh blank tab when the last one went — the
-/// editor never shows an empty shell.
+/// list in lockstep, the CURRENT tab's window-level AI state is reset as
+/// needed (a background close leaves it untouched), and a fresh blank tab
+/// when the last one went — the editor never shows an empty shell.
 fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
     // NR-43: the closed document is gone by user choice (clean, or
     // discarded past the guard) — its recovery snapshot goes with it.
@@ -4957,8 +4957,12 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
         clear_plan_edits(&doc.plan_edits, true);
         render_plan(doc);
     }
-    // The search state belonged to the closed document.
-    close_search(doc);
+    // UX-12: the search belongs to the CURRENT document. Closing a background
+    // tab must not hide the current tab's search or clear its match state;
+    // closing the current tab keeps the existing close-and-clear rule.
+    if was_current {
+        close_search(doc);
+    }
     if doc.tabs.borrow().is_empty() {
         add_tab(doc, None, "");
     }
