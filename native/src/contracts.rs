@@ -396,7 +396,7 @@ pub enum RuleStatus {
 /// The persisted outcome of one rule. `detail` is a gettext msgid and
 /// `detail_args` carries the data behind a violation, so the result surface
 /// can translate it without losing the evidence.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleResult {
     pub rule_id: String,
     pub label: String,
