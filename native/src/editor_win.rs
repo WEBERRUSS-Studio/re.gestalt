@@ -5420,11 +5420,25 @@ fn render_tone_preview(doc: &EditorDoc) {
     }
 }
 
+/// Invalidate only the CURRENT tab's detected preview. The same identity
+/// check scopes both the shared state and its repaint (UX-14).
+fn invalidate_tone_state_for_changed_tab(
+    state: &mut crate::tone::TonePreviewState,
+    changed_tab_id: u64,
+    current_tab_id: Option<u64>,
+) -> bool {
+    if !target_matches_current_id(changed_tab_id, current_tab_id) {
+        return false;
+    }
+    state.invalidate_detected_for_source(changed_tab_id)
+}
+
 fn invalidate_tone_for_document(doc: &EditorDoc, tab_id: u64) -> bool {
-    let invalidated = doc
-        .tone_preview_state
-        .borrow_mut()
-        .invalidate_detected_for_source(tab_id);
+    let current_tab_id = current_tab(doc).map(|tab| tab.id);
+    let invalidated = {
+        let mut state = doc.tone_preview_state.borrow_mut();
+        invalidate_tone_state_for_changed_tab(&mut state, tab_id, current_tab_id)
+    };
     if invalidated && let Some(ui) = doc.tone_preview_ui.borrow().clone() {
         ui.explanation.set_text("");
         i18n::label(&ui.status, "The tone preview changed — estimate discarded");
@@ -12214,12 +12228,47 @@ mod tests {
     }
 
     #[test]
-    fn result_target_requires_the_same_current_tab_identity() {
+    fn tab_identity_scopes_result_landing_and_preview_invalidation() {
         assert!(target_matches_current_id(22, Some(22)));
         // A different tab at the old index is not the source document.
         assert!(!target_matches_current_id(22, Some(33)));
         // Close-before-result: no current source tab means no landing.
         assert!(!target_matches_current_id(22, None));
+
+        // UX-14: a background invalidation must preserve the shared target as
+        // well as its UI; the current tab still invalidates and repaints.
+        let detected = || {
+            let mut state = crate::tone::TonePreviewState::default();
+            let revision = state.begin_detection(22, "source");
+            assert!(state.accept_estimate(revision, crate::tone::ToneTarget::from_ui(20, -30)));
+            state
+        };
+        let mut background = detected();
+        assert!(!invalidate_tone_state_for_changed_tab(
+            &mut background,
+            22,
+            Some(33),
+        ));
+        assert!(background.target.is_some());
+        let mut no_current = detected();
+        assert!(!invalidate_tone_state_for_changed_tab(
+            &mut no_current,
+            22,
+            None,
+        ));
+        assert!(no_current.target.is_some());
+        let mut current = detected();
+        assert!(invalidate_tone_state_for_changed_tab(
+            &mut current,
+            22,
+            Some(22),
+        ));
+        assert!(current.target.is_none());
+        assert!(!invalidate_tone_state_for_changed_tab(
+            &mut crate::tone::TonePreviewState::default(),
+            22,
+            Some(22),
+        ));
     }
 
     #[test]
