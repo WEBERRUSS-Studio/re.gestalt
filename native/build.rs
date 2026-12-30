@@ -50,6 +50,46 @@ fn main() {
         }
     }
 
+    // Compile the Lucide symbolic icons into a GResource bundle. GTK's
+    // icon theme can then recolor them for the active color scheme.
+    let resource_xml = Path::new(&manifest)
+        .join("data")
+        .join("re-gestalt.gresource.xml");
+    let resource_bundle = Path::new(&out_dir).join("re-gestalt.gresource");
+    println!("cargo:rerun-if-changed=data/re-gestalt.gresource.xml");
+    for icon in [
+        "re-gestalt-scan-search-symbolic.svg",
+        "re-gestalt-message-square-text-symbolic.svg",
+        "re-gestalt-eraser-symbolic.svg",
+    ] {
+        println!("cargo:rerun-if-changed=data/icons/{icon}");
+    }
+    let resource_ready = match Command::new("glib-compile-resources")
+        .arg("--sourcedir")
+        .arg(Path::new(&manifest).join("data"))
+        .arg("--target")
+        .arg(&resource_bundle)
+        .arg(&resource_xml)
+        .status()
+    {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            println!(
+                "cargo:warning=glib-compile-resources failed ({status}); using fallback icons"
+            );
+            false
+        }
+        Err(error) => {
+            println!(
+                "cargo:warning=glib-compile-resources not runnable ({error}); using fallback icons"
+            );
+            false
+        }
+    };
+    if !resource_ready {
+        fs::write(&resource_bundle, b"").expect("write empty icon resource bundle");
+    }
+
     // Compile the gettext catalogs (data/po/<lang>.po ->
     // OUT_DIR/po/<lang>.mo) and extract the source pot for the coverage
     // test (xgettext over the UI sources, keywords = the i18n helpers).
