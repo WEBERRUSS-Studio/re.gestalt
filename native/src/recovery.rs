@@ -82,13 +82,13 @@ pub struct RecoverySnapshot {
     pub content: String,
 }
 
-/// Write one snapshot (atomic — temp + rename, the settings pattern):
-/// `{"path": ..., "content": ...}`. Evicts the oldest snapshots past
-/// the cap. A failure is the caller's to log — recovery never fails
-/// the editor.
-pub fn write_recovery(
+/// Write one snapshot atomically (temp + rename, the settings pattern):
+/// `{"path": ..., "content": ...}`. The caller chooses the concrete filename
+/// so a restored tab can retain a unique name instead of reusing an untitled
+/// tab id that may still belong to another snapshot.
+fn write_recovery_atomic(
     dir: &Path,
-    key: &str,
+    name: &str,
     path: Option<&str>,
     content: &str,
 ) -> Result<(), String> {
@@ -97,13 +97,58 @@ pub fn write_recovery(
         "path": path,
         "content": content,
     });
-    let name = recovery_filename(key);
-    let target = dir.join(&name);
+    let target = dir.join(name);
     let tmp = dir.join(format!("{name}.tmp"));
     std::fs::write(&tmp, snapshot.to_string()).map_err(|e| format!("recovery write: {e}"))?;
     std::fs::rename(&tmp, &target).map_err(|e| format!("recovery rename: {e}"))?;
+    Ok(())
+}
+
+/// Write one snapshot to a concrete filename and keep the directory bounded.
+pub fn write_recovery_file(
+    dir: &Path,
+    name: &str,
+    path: Option<&str>,
+    content: &str,
+) -> Result<(), String> {
+    write_recovery_atomic(dir, name, path, content)?;
     evict_over_cap(dir);
     Ok(())
+}
+
+/// Write one snapshot (atomic — temp + rename, the settings pattern).
+/// Evicts the oldest snapshots past the cap. A failure is the caller's to log
+/// — recovery never fails the editor.
+pub fn write_recovery(
+    dir: &Path,
+    key: &str,
+    path: Option<&str>,
+    content: &str,
+) -> Result<(), String> {
+    write_recovery_file(dir, &recovery_filename(key), path, content)
+}
+
+/// Write a restored snapshot under a fresh, non-key-derived filename without
+/// eviction. The caller removes the old name only after this write and the
+/// restored tab are both ready; the old snapshot therefore survives failures.
+pub fn write_recovery_unique(
+    dir: &Path,
+    path: Option<&str>,
+    content: &str,
+) -> Result<String, String> {
+    loop {
+        let name = format!("restored-{}.json", uuid::Uuid::new_v4());
+        if dir.join(&name).exists() {
+            continue;
+        }
+        write_recovery_atomic(dir, &name, path, content)?;
+        return Ok(name);
+    }
+}
+
+/// Delete one concrete snapshot filename. A missing file is fine.
+pub fn delete_recovery_file(dir: &Path, name: &str) {
+    let _ = std::fs::remove_file(dir.join(name));
 }
 
 /// Evict the oldest snapshots past the cap (the write keeps the dir
@@ -230,6 +275,41 @@ mod tests {
         let snapshot = read_recovery(&dir, &files[0].0).unwrap();
         assert_eq!(snapshot.path, None);
         assert_eq!(snapshot.content, "fresh text");
+    }
+
+    #[test]
+    fn unique_restore_files_do_not_consume_or_alias_old_snapshots() {
+        let dir = scratch("unique-restore");
+        let old_name = recovery_filename("untitled:7");
+        write_recovery(&dir, "untitled:7", None, "fresh text").unwrap();
+        let first = write_recovery_unique(&dir, None, "fresh text").unwrap();
+        let second = write_recovery_unique(&dir, Some("/a.md"), "path text").unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, old_name);
+        assert_ne!(second, old_name);
+        assert!(dir.join(&old_name).exists());
+        assert_eq!(read_recovery(&dir, &first).unwrap().content, "fresh text");
+        assert_eq!(
+            read_recovery(&dir, &second).unwrap().path.as_deref(),
+            Some("/a.md")
+        );
+        delete_recovery_file(&dir, &old_name);
+        assert!(!dir.join(old_name).exists());
+        assert!(dir.join(first).exists());
+        assert!(dir.join(second).exists());
+    }
+
+    #[test]
+    fn a_failed_snapshot_write_keeps_the_original_snapshot() {
+        let dir = scratch("write-failure");
+        let old_name = recovery_filename("untitled:7");
+        write_recovery(&dir, "untitled:7", None, "fresh text").unwrap();
+        // A directory at the destination makes the atomic rename fail while
+        // leaving the original snapshot available for the next offer.
+        let new_name = recovery_filename("untitled:8");
+        std::fs::create_dir(dir.join(&new_name)).unwrap();
+        assert!(write_recovery_file(&dir, &new_name, None, "fresh text").is_err());
+        assert!(read_recovery(&dir, &old_name).is_some());
     }
 
     #[test]

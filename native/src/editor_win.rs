@@ -1462,6 +1462,10 @@ struct Tab {
     placeholder: gtk::Label,
     path: RefCell<Option<String>>,
     dirty: Cell<bool>,
+    /// Concrete recovery filenames for a restored tab. Empty means the normal
+    /// path/id key; restored tabs keep their replacement and original names
+    /// so save/close cleanup cannot leave a stale recovery offer behind.
+    recovery_files: RefCell<Vec<String>>,
     /// This document's undo/redo history (gate snapshots +
     /// typing bursts) and when the typing burst last fired.
     snapshots: RefCell<SnapshotStack>,
@@ -2201,7 +2205,14 @@ fn record_graph_revision(
 /// source of truth again.
 fn clear_recovery(tab: &Tab) {
     if let Some(dir) = recovery::recovery_dir() {
-        recovery::delete_recovery(&dir, &tab_recovery_key(tab));
+        let files = tab.recovery_files.borrow().clone();
+        if files.is_empty() {
+            recovery::delete_recovery(&dir, &tab_recovery_key(tab));
+        } else {
+            for name in files {
+                recovery::delete_recovery_file(&dir, &name);
+            }
+        }
     }
 }
 
@@ -2224,25 +2235,62 @@ fn autosave_tab(tab: &Rc<Tab>) {
     let Some(dir) = recovery::recovery_dir() else {
         return;
     };
-    if let Err(e) = recovery::write_recovery(
-        &dir,
-        &tab_recovery_key(tab),
-        tab.path.borrow().as_deref(),
-        &buffer_text(&tab.buffer),
-    ) {
+    let recovery_file = tab.recovery_files.borrow().first().cloned();
+    let path = tab.path.borrow().clone();
+    let content = buffer_text(&tab.buffer);
+    let result = match recovery_file {
+        Some(name) => recovery::write_recovery_file(&dir, &name, path.as_deref(), &content),
+        None => recovery::write_recovery(&dir, &tab_recovery_key(tab), path.as_deref(), &content),
+    };
+    if let Err(e) = result {
         eprintln!("[re-gestalt] editor: autosave: {e}");
     }
 }
 
+/// Restore one snapshot without making its unsaved text look saved. A fresh
+/// snapshot file is written before the UI changes; a conflict or failed write
+/// leaves the original file available and removes only the unused new file.
+fn restore_recovery_snapshot(
+    doc: &Rc<EditorDoc>,
+    dir: &std::path::Path,
+    name: &str,
+    snapshot: recovery::RecoverySnapshot,
+) -> bool {
+    let recovery::RecoverySnapshot { path, content } = snapshot;
+    let new_name = match recovery::write_recovery_unique(dir, path.as_deref(), &content) {
+        Ok(name) => name,
+        Err(error) => {
+            eprintln!("[re-gestalt] editor: recovery: could not preserve snapshot {name}: {error}");
+            return false;
+        }
+    };
+    let tab = match path {
+        Some(path) => land_opened_mode(doc, editor::OpenedFile { path, content }, true),
+        None => Some(add_tab(doc, None, &content)),
+    };
+    let Some(tab) = tab else {
+        recovery::delete_recovery_file(dir, &new_name);
+        eprintln!(
+            "[re-gestalt] editor: recovery: snapshot {name} kept; target has unsaved changes"
+        );
+        return false;
+    };
+    *tab.recovery_files.borrow_mut() = vec![new_name, name.to_string()];
+    tab.dirty.set(true);
+    apply_tab_label(&tab.title_label, tab.path.borrow().as_deref(), true);
+    update_title(doc);
+    recovery::delete_recovery_file(dir, name);
+    true
+}
+
 /// The crash-recovery offer (NR-43): the snapshots of the last
-/// unexpected exit, offered as ONE dialog (NR-16 shape). Restore
-/// lands each through the decision table (the first rides the blank
-/// tab in place, the rest open as tabs); Discard deletes them —
-/// either way the snapshots are consumed, no third state. A damaged
-/// snapshot is logged and skipped (one bad file never blocks the
-/// rest). The dialog deliberately carries NO close response: a
-/// destructive choice asks for an explicit click (Escape leaves the
-/// snapshots for the next start).
+/// unexpected exit, offered as ONE dialog (NR-16 shape). Restore lands each
+/// through the decision table (the first rides the blank tab in place, the
+/// rest open as tabs) and consumes it only after a safe restore. Discard
+/// deletes them explicitly. A damaged snapshot is logged and left for the
+/// next explicit Discard choice (one bad file never blocks the rest). The
+/// dialog deliberately carries NO close response: Escape leaves the
+/// snapshots for the next start.
 fn offer_recovery(doc: &Rc<EditorDoc>) {
     let Some(dir) = recovery::recovery_dir() else {
         return;
@@ -2278,30 +2326,24 @@ fn offer_recovery(doc: &Rc<EditorDoc>) {
             return;
         };
         if response == "restore" {
+            let mut restored = 0;
             for (name, _) in &files {
                 match recovery::read_recovery(&dir, name) {
-                    Some(snapshot) => match snapshot.path {
-                        Some(path) => land_opened(
-                            &doc,
-                            editor::OpenedFile {
-                                path,
-                                content: snapshot.content,
-                            },
-                        ),
-                        None => {
-                            add_tab(&doc, None, &snapshot.content);
-                        }
-                    },
+                    Some(snapshot) => {
+                        restored +=
+                            usize::from(restore_recovery_snapshot(&doc, &dir, name, snapshot));
+                    }
                     None => {
-                        eprintln!("[re-gestalt] editor: recovery: damaged snapshot {name} skipped");
+                        eprintln!(
+                            "[re-gestalt] editor: recovery: damaged snapshot {name} left in place"
+                        );
                     }
                 }
-                let _ = std::fs::remove_file(dir.join(name));
             }
-            eprintln!("[re-gestalt] editor: recovery: restored");
-        } else {
+            eprintln!("[re-gestalt] editor: recovery: restored {restored} snapshot(s)");
+        } else if response == "discard" {
             for (name, _) in &files {
-                let _ = std::fs::remove_file(dir.join(name));
+                recovery::delete_recovery_file(&dir, name);
             }
             eprintln!(
                 "[re-gestalt] editor: recovery: {} snapshot(s) discarded",
@@ -2426,6 +2468,17 @@ fn handoff_to_assistant(doc: &EditorDoc) {
 /// a dirty document is never overwritten (the confirmDiscard contract
 /// survives as the tab close + window close guards).
 fn land_opened(doc: &Rc<EditorDoc>, file: editor::OpenedFile) {
+    let _ = land_opened_mode(doc, file, false);
+}
+
+/// The landing mode also lets recovery replace a CLEAN already-open tab with
+/// its recovered text. A dirty existing tab is never overwritten; the caller
+/// keeps that snapshot for a later explicit choice.
+fn land_opened_mode(
+    doc: &Rc<EditorDoc>,
+    file: editor::OpenedFile,
+    recovery_restore: bool,
+) -> Option<Rc<Tab>> {
     eprintln!(
         "[re-gestalt] editor: opened {} ({} characters)",
         file.path,
@@ -2444,16 +2497,27 @@ fn land_opened(doc: &Rc<EditorDoc>, file: editor::OpenedFile) {
         current_tab(doc).is_some_and(|t| t.path.borrow().is_none() && !t.dirty.get());
     match open_target(&paths, &file.path, current_blank) {
         OpenTarget::Switch(index) => {
-            doc.notebook.set_current_page(Some(index as u32));
+            let tab = {
+                let tabs = doc.tabs.borrow();
+                tabs.get(index)?.clone()
+            };
+            if recovery_restore {
+                if tab.dirty.get() {
+                    return None;
+                }
+                doc.notebook.set_current_page(Some(index as u32));
+                set_document(doc, &tab, Some(file.path), &file.content);
+            } else {
+                doc.notebook.set_current_page(Some(index as u32));
+            }
+            Some(tab)
         }
         OpenTarget::InPlace => {
-            if let Some(tab) = current_tab(doc) {
-                set_document(doc, &tab, Some(file.path), &file.content);
-            }
+            let tab = current_tab(doc)?;
+            set_document(doc, &tab, Some(file.path), &file.content);
+            Some(tab)
         }
-        OpenTarget::New => {
-            add_tab(doc, Some(file.path), &file.content);
-        }
+        OpenTarget::New => Some(add_tab(doc, Some(file.path), &file.content)),
     }
 }
 
@@ -4583,9 +4647,10 @@ fn present_save_as(doc: &Rc<EditorDoc>, content: String) {
         match outcome {
             Ok(Some(path)) => {
                 if let Some(tab) = current_tab(&doc_for_result) {
-                    // NR-43: the save-as moves the tab's recovery key
-                    // (untitled → path) — the old snapshot is stale now.
-                    let old_key = tab_recovery_key(&tab);
+                    // NR-43: save-as consumes the old recovery identity;
+                    // mark_saved clears the new path key afterwards.
+                    clear_recovery(&tab);
+                    tab.recovery_files.borrow_mut().clear();
                     // UX-07: the thread key moves with it (DEC-0057
                     // §5 — the thread follows the document, the stale
                     // file goes; the NR-43 precedent).
@@ -4603,9 +4668,6 @@ fn present_save_as(doc: &Rc<EditorDoc>, content: String) {
                         eprintln!("[re-gestalt] editor: document graph key move failed: {error}");
                     }
                     *tab.path.borrow_mut() = Some(path);
-                    if let Some(dir) = recovery::recovery_dir() {
-                        recovery::delete_recovery(&dir, &old_key);
-                    }
                     if let Some(dir) = history::history_dir() {
                         let new_history = tab_history_key(&tab);
                         if let Err(e) = history::move_history(&dir, &old_history, &new_history) {
@@ -4690,6 +4752,7 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
         placeholder: placeholder.clone(),
         path: RefCell::new(path),
         dirty: Cell::new(false),
+        recovery_files: RefCell::new(Vec::new()),
         snapshots: RefCell::new(SnapshotStack::default()),
         id,
         graph_session: uuid::Uuid::new_v4().to_string(),
@@ -4917,6 +4980,8 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
 fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
     // NR-43: the closed document is gone by user choice (clean, or
     // discarded past the guard) — its recovery snapshot goes with it.
+    // Clear dirty first so an already scheduled autosave cannot recreate it.
+    tab.dirty.set(false);
     clear_recovery(tab);
     // A closed tab must not leave an unconfirmed request waiting for a
     // decision that can no longer be shown.
