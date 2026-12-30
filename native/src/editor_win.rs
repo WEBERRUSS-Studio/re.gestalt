@@ -4951,9 +4951,12 @@ fn close_tab_now(doc: &Rc<EditorDoc>, tab: &Rc<Tab>) {
     }
     if was_current {
         render_current_proposal(doc);
+        // UX-11: only the current tab's close invalidates the visible
+        // checklist. A background tab's close leaves the current plan alone;
+        // the current-tab repaint still resets the incoming plan surfaces.
+        clear_plan_edits(&doc.plan_edits, true);
+        render_plan(doc);
     }
-    doc.plan_edits.borrow_mut().clear();
-    render_plan(doc);
     // The search state belonged to the closed document.
     close_search(doc);
     if doc.tabs.borrow().is_empty() {
@@ -8424,16 +8427,10 @@ fn refresh_plan_busy_controls(doc: &EditorDoc) {
     }
 }
 
-/// Clear the visible checklist only when the changed buffer belongs to the
-/// current tab (UX-10). A background tab's edit cannot invalidate another
-/// document's anchors; the current tab's own edit still drops its plan.
-/// Returns whether the caller must repaint.
-fn invalidate_plan_for_changed_tab(
-    plan_edits: &RefCell<Vec<ai::ResolvedEdit>>,
-    changed_tab_id: u64,
-    current_tab_id: Option<u64>,
-) -> bool {
-    if !target_matches_current_id(changed_tab_id, current_tab_id) {
+/// Clear the visible checklist when its owner is being invalidated. Returns
+/// whether the caller must repaint; an empty or untouched checklist does not.
+fn clear_plan_edits(plan_edits: &RefCell<Vec<ai::ResolvedEdit>>, should_clear: bool) -> bool {
+    if !should_clear {
         return false;
     }
     let has_edits = !plan_edits.borrow().is_empty();
@@ -8442,6 +8439,20 @@ fn invalidate_plan_for_changed_tab(
     }
     plan_edits.borrow_mut().clear();
     true
+}
+
+/// Clear the visible checklist only when the changed buffer belongs to the
+/// current tab (UX-10). A background tab's edit cannot invalidate another
+/// document's anchors; the current tab's own edit still drops its plan.
+fn invalidate_plan_for_changed_tab(
+    plan_edits: &RefCell<Vec<ai::ResolvedEdit>>,
+    changed_tab_id: u64,
+    current_tab_id: Option<u64>,
+) -> bool {
+    clear_plan_edits(
+        plan_edits,
+        target_matches_current_id(changed_tab_id, current_tab_id),
+    )
 }
 
 /// Paint the checklist (every list change re-renders — the captured row
@@ -12202,7 +12213,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_invalidation_is_scoped_to_the_changed_current_tab() {
+    fn plan_invalidation_is_scoped_to_the_changed_or_closed_current_tab() {
         let planned = ai::PlannedEdit {
             context_before: String::new(),
             old: "old".to_string(),
@@ -12226,6 +12237,15 @@ mod tests {
         let no_current = edits();
         assert!(!invalidate_plan_for_changed_tab(&no_current, 7, None));
         assert_eq!(no_current.borrow().len(), 1);
+
+        // UX-11: closing a background tab must preserve the current plan;
+        // closing the current tab still clears it.
+        let background_close = edits();
+        assert!(!clear_plan_edits(&background_close, false));
+        assert_eq!(background_close.borrow().len(), 1);
+        let current_close = edits();
+        assert!(clear_plan_edits(&current_close, true));
+        assert!(current_close.borrow().is_empty());
 
         // An already empty checklist does not request a repaint.
         let empty = RefCell::new(Vec::new());
