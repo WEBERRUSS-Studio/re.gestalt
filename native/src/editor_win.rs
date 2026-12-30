@@ -4762,8 +4762,9 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
             if tab_for_changed.proposal.borrow().is_some() {
                 drop_proposal(doc, &tab_for_changed, Outcome::Unanswered);
             }
-            if !doc.plan_edits.borrow().is_empty() {
-                doc.plan_edits.borrow_mut().clear();
+            let current_tab_id = current_tab(doc).map(|tab| tab.id);
+            if invalidate_plan_for_changed_tab(&doc.plan_edits, tab_for_changed.id, current_tab_id)
+            {
                 render_plan(doc);
             }
         }
@@ -8421,6 +8422,26 @@ fn refresh_plan_busy_controls(doc: &EditorDoc) {
     for button in doc.plan_apply_buttons.borrow().iter() {
         button.set_sensitive(!busy);
     }
+}
+
+/// Clear the visible checklist only when the changed buffer belongs to the
+/// current tab (UX-10). A background tab's edit cannot invalidate another
+/// document's anchors; the current tab's own edit still drops its plan.
+/// Returns whether the caller must repaint.
+fn invalidate_plan_for_changed_tab(
+    plan_edits: &RefCell<Vec<ai::ResolvedEdit>>,
+    changed_tab_id: u64,
+    current_tab_id: Option<u64>,
+) -> bool {
+    if !target_matches_current_id(changed_tab_id, current_tab_id) {
+        return false;
+    }
+    let has_edits = !plan_edits.borrow().is_empty();
+    if !has_edits {
+        return false;
+    }
+    plan_edits.borrow_mut().clear();
+    true
 }
 
 /// Paint the checklist (every list change re-renders — the captured row
@@ -12178,6 +12199,37 @@ mod tests {
         assert!(!target_matches_current_id(22, Some(33)));
         // Close-before-result: no current source tab means no landing.
         assert!(!target_matches_current_id(22, None));
+    }
+
+    #[test]
+    fn plan_invalidation_is_scoped_to_the_changed_current_tab() {
+        let planned = ai::PlannedEdit {
+            context_before: String::new(),
+            old: "old".to_string(),
+            new: "new".to_string(),
+            context_after: String::new(),
+        };
+        let edits = || RefCell::new(ai::resolve_plan("old", std::slice::from_ref(&planned)));
+
+        // UX-10: editing a background document must not clear the visible
+        // document's checklist; its anchors belong to a different text.
+        let background = edits();
+        assert!(!invalidate_plan_for_changed_tab(&background, 8, Some(7)));
+        assert_eq!(background.borrow().len(), 1);
+
+        // The current tab's own edit still drops its pending plan.
+        let current = edits();
+        assert!(invalidate_plan_for_changed_tab(&current, 7, Some(7)));
+        assert!(current.borrow().is_empty());
+
+        // No current document means there is no visible checklist to clear.
+        let no_current = edits();
+        assert!(!invalidate_plan_for_changed_tab(&no_current, 7, None));
+        assert_eq!(no_current.borrow().len(), 1);
+
+        // An already empty checklist does not request a repaint.
+        let empty = RefCell::new(Vec::new());
+        assert!(!invalidate_plan_for_changed_tab(&empty, 7, Some(7)));
     }
 
     #[test]
