@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # scripts/package-native.sh — the native app's release
 # artifact — a relocatable tarball carrying the binary, the app-grid .desktop
-# entry, the icon and the GSettings schema, plus an install/uninstall pair
-# that honours a PREFIX (default /usr/local).
+# entry, the icon, the GSettings schema and the bundled icon's license text,
+# plus an install/uninstall pair that honours a PREFIX (default /usr/local).
 #
 # No new dependencies: bash + coreutils + tar + git only.
 # Prerequisite: native/target/release/re-gestalt exists — build it first:
@@ -29,13 +29,16 @@ OUT="$ROOT/build/re-gestalt-$VERSION-x86_64.tar.gz"
 rm -rf "$ROOT/build/pkg" "$OUT"
 mkdir -p "$STAGE/bin" "$STAGE/share/applications" \
   "$STAGE/share/icons/hicolor/scalable/apps" \
-  "$STAGE/share/glib-2.0/schemas"
+  "$STAGE/share/glib-2.0/schemas" \
+  "$STAGE/share/doc/re-gestalt"
 
 install -m 0755 "$BIN" "$STAGE/bin/re-gestalt"
 install -m 0644 "$ROOT/native/data/icons/com.gestalt.re.svg" \
   "$STAGE/share/icons/hicolor/scalable/apps/com.gestalt.re.svg"
 install -m 0644 "$ROOT/native/data/com.gestalt.re.gschema.xml" \
   "$STAGE/share/glib-2.0/schemas/com.gestalt.re.gschema.xml"
+install -m 0644 "$ROOT/native/data/icons/LICENSE-lucide.txt" \
+  "$STAGE/share/doc/re-gestalt/LICENSE-lucide.txt"
 
 # The app-grid entry. Exec uses the bare command: the tarball installs the
 # binary into a PREFIX bin dir that lives on PATH, and the ONE Linux trigger
@@ -62,6 +65,7 @@ bin/re-gestalt
 share/applications/com.gestalt.re.desktop
 share/icons/hicolor/scalable/apps/com.gestalt.re.svg
 share/glib-2.0/schemas/com.gestalt.re.gschema.xml
+share/doc/re-gestalt/LICENSE-lucide.txt
 share/re-gestalt.manifest
 EOF
 

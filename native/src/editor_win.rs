@@ -4274,6 +4274,26 @@ fn handle_critique_result(doc: &Rc<EditorDoc>, msg: CritiqueMsg) {
     }
 }
 
+/// Register the bundled Lucide icons with GTK's icon theme. The boolean is
+/// false when the resource bundle or a display is unavailable.
+fn register_lucide_icons() -> bool {
+    static RESOURCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let available = *RESOURCE
+        .get_or_init(|| gtk::gio::resources_register_include!("re-gestalt.gresource").is_ok());
+    if !available {
+        return false;
+    }
+
+    static ICON_PATH: std::sync::Once = std::sync::Once::new();
+    let Some(display) = gtk::gdk::Display::default() else {
+        return false;
+    };
+    ICON_PATH.call_once(|| {
+        gtk::IconTheme::for_display(&display).add_resource_path("/com/gestalt/re/icons");
+    });
+    true
+}
+
 fn build_critique_ui(doc: &Rc<EditorDoc>) {
     let ui = &doc.critique_ui;
     i18n::toggle(&ui.toggle, "Critique");
@@ -4290,12 +4310,29 @@ fn build_critique_ui(doc: &Rc<EditorDoc>) {
     let role_state = doc.critique_role.clone();
     let pick = Rc::new(move |index: usize| role_state.set(index)) as Rc<dyn Fn(usize)>;
     add_toggle_group(&ui.section, &role_msgs, doc.critique_role.get(), pick);
-    i18n::button(&ui.scan, "Scan for findings");
-    i18n::button(&ui.ask, "Ask critic");
-    i18n::button(&ui.clear, "Clear critique report");
-    ui.section.append(&ui.scan);
-    ui.section.append(&ui.ask);
-    ui.section.append(&ui.clear);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let (scan_icon, ask_icon, clear_icon) = if register_lucide_icons() {
+        (
+            "re-gestalt-scan-search-symbolic",
+            "re-gestalt-message-square-text-symbolic",
+            "re-gestalt-eraser-symbolic",
+        )
+    } else {
+        (
+            "system-search-symbolic",
+            "chat-message-new-symbolic",
+            "edit-clear-symbolic",
+        )
+    };
+    ui.scan.set_icon_name(scan_icon);
+    ui.ask.set_icon_name(ask_icon);
+    ui.clear.set_icon_name(clear_icon);
+    i18n::tooltip(&ui.scan, "Scan for findings");
+    i18n::tooltip(&ui.ask, "Ask critic");
+    i18n::tooltip(&ui.clear, "Clear critique report");
+    actions.append(&ui.scan);
+    actions.append(&ui.ask);
+    actions.append(&ui.clear);
     ui.status.set_wrap(true);
     ui.status.set_xalign(0.0);
     ui.status.add_css_class("dim-label");
@@ -4314,6 +4351,7 @@ fn build_critique_ui(doc: &Rc<EditorDoc>) {
     ui.report_scroll.set_max_content_height(240);
     ui.report_scroll.set_child(Some(&ui.report));
     ui.section.append(&ui.report_scroll);
+    ui.section.append(&actions);
     ui.section.set_visible(false);
 
     {

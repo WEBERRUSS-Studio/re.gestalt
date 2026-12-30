@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/com/gestalt/re">
+    <file>icons/re-gestalt-scan-search-symbolic.svg</file>
+    <file>icons/re-gestalt-message-square-text-symbolic.svg</file>
+    <file>icons/re-gestalt-eraser-symbolic.svg</file>
+  </gresource>
+</gresources>
