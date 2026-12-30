@@ -2377,6 +2377,13 @@ fn panel_reveals(has_instruct: bool, has_plan: bool) -> bool {
     has_instruct || has_plan
 }
 
+/// Only the CURRENT tab's selection may reveal the shared panel. A
+/// background tab's selection belongs to another document and must not open
+/// or repaint the current tab's surfaces (UX-13).
+fn selection_reveals_panel(is_current: bool, has_selection: bool, has_plan: bool) -> bool {
+    is_current && panel_reveals(has_selection, has_plan)
+}
+
 /// The pending-proposal signal (UX-05 edge; pure): a proposal that
 /// arrives while the panel is collapsed must not be silent — the toggle
 /// carries the signal (the user opens the panel to act on it). A proposal
@@ -4862,12 +4869,11 @@ fn add_tab(doc: &Rc<EditorDoc>, path: Option<String>, content: &str) -> Rc<Tab> 
             .is_some_and(|(s, e)| e.offset() > s.offset());
         let page_num = doc_for_sel.notebook.page_num(&page_for_sel);
         let is_current = page_num == doc_for_sel.notebook.current_page();
-        let shows_instruct = has && is_current;
         if is_current {
             refresh_instruct_bar_state(&doc_for_sel, has);
+            update_panel_chip(&doc_for_sel);
         }
-        update_panel_chip(&doc_for_sel);
-        if panel_reveals(shows_instruct, doc_for_sel.plan_bar.is_visible()) {
+        if selection_reveals_panel(is_current, has, doc_for_sel.plan_bar.is_visible()) {
             reveal_panel(&doc_for_sel);
         }
     });
@@ -12400,6 +12406,12 @@ mod tests {
         // No flow surface — no reveal (the panel stays as the user left
         // it; the toggle collapses it).
         assert!(!panel_reveals(false, false));
+        // UX-13: the same surface decision is scoped to the CURRENT tab.
+        // A background selection cannot reveal the panel through the plan bar.
+        assert!(selection_reveals_panel(true, true, false));
+        assert!(selection_reveals_panel(true, false, true));
+        assert!(!selection_reveals_panel(false, true, false));
+        assert!(!selection_reveals_panel(false, false, true));
     }
 
     #[test]
